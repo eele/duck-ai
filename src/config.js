@@ -99,9 +99,18 @@ export const DEFAULTS = {
   // it is replying to, and no log line to show why. 1200 ≈ persona + 6 short turns.
   'ctx.chars': { env: 'DUCK_CTX_CHARS', def: 1200, kind: 'int' },
   'steer.mode': { env: 'DUCK_STEER_MODE', def: 'steer' },
-  // Extra stop words. The built-in two (暂停 / wait) are exact by design and are
+  // Extra stop words. The built-in ones are exact by design and are
   // not configurable, because CER is 10.5% and fuzzy interrupts make the duck
   // answer its own speaker.
+  // §5.4 barge-in. With this on the microphone stays open while the duck talks, and the
+  // only thing allowed to act on what it hears in that window is the exact stop-word
+  // whitelist. Off = the old hard half-duplex (mic cut while speaking), which is also
+  // the mode in which "暂停" cannot be heard at all -- that is the trade, stated plainly.
+  'barge.enabled': { env: 'DUCK_BARGE', def: true, kind: 'bool' },
+  // The engine re-emits a partial every frame, so one word would otherwise abort several
+  // generations. 1.5 s also covers the tail guard (D6/D9) so the echo of the word itself
+  // cannot fire twice.
+  'barge.cooldownMs': { env: 'DUCK_BARGE_COOLDOWN', def: 1500, kind: 'int' },
   'steer.aliases': { env: 'DUCK_STEER_ALIASES', def: [], kind: 'list' },
 
   // Sentence-level early release (section 5.3): first cut after a boundary at

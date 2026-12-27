@@ -29,6 +29,8 @@ export class Speaker {
     this.queue = []
     this.running = false
     this.current = null
+    /** True between a halt/stop word and the next turn: nothing may be queued. */
+    this.halted = false
     /** Timestamp (ms) before which the mic must stay closed. */
     this.guardUntil = 0
     this.played = 0
@@ -41,14 +43,18 @@ export class Speaker {
     return this.queue.length
   }
 
-  get busy() {
-    return this.running || this.queue.length > 0
-  }
-
   /** @returns {boolean} accepted (false when the queue is full or nothing to say) */
   enqueue(sentence) {
     const text = String(sentence ?? '').trim()
     if (!text) return false
+    if (this.halted) {
+      // The tail of an answer the user just interrupted. Without this flag the queue
+      // empties, the duck goes quiet for a second, and then keeps talking: the stop
+      // word looked like it worked because the *sentence in flight* was killed.
+      this.dropped++
+      this.log?.warn?.('speaker.enqueue_after_halt', { chars: text.length, dropped: this.dropped })
+      return false
+    }
     if (this.queue.length >= this.maxQueue) {
       this.dropped++
       this.log?.warn?.('speaker.overflow', { dropped: this.dropped, queued: this.queue.length })
@@ -78,7 +84,7 @@ export class Speaker {
   }
 
   async _loop() {
-    while (this.queue.length) {
+    while (this.queue.length && !this.halted) {
       const text = this.queue.shift()
       this.current = text
       const t0 = Date.now()
@@ -134,6 +140,11 @@ export class Speaker {
    * This closes the microphone gate: the measured self-hearing problem is not
    * hypothetical, and a duck answering its own voice should be impossible by
    * construction rather than by tuning a threshold.
+   *
+   * This is the ONE definition. There used to be a `get busy()` above it with different
+   * semantics (no guard window), silently shadowed by this method -- so `speaker.busy`
+   * written as a property returned a function, i.e. always truthy, i.e. the microphone
+   * would never open. Method only.
    */
   busy() {
     return Boolean(this.playing || this.queue.length || Date.now() < this.guardUntil)
@@ -164,6 +175,27 @@ export class Speaker {
     this.guardUntil = Date.now() + Math.round(this.guardS * 1000)
     this.log?.info?.('speaker.stop', { dropped })
     return { dropped }
+  }
+
+  /**
+   * A halt is per turn, so a new turn has to clear it. Explicit because `start()` is
+   * called once per sentence inside a turn -- clearing there would un-halt the turn that
+   * was just stopped, on the very next sentence.
+   */
+  beginTurn() {
+    this.halted = false
+  }
+
+  /**
+   * Stop word (§5.4): kill what is playing, drop what is queued, and refuse the rest of
+   * the turn. The guard window is left in place on purpose -- the room still has to
+   * settle or the echo of this word opens the next turn.
+   */
+  async halt() {
+    this.halted = true
+    const r = await this.stopAll()
+    this.log?.info?.('speaker.halt', { dropped: r.dropped })
+    return { ...r, halted: true }
   }
 
   stats() {

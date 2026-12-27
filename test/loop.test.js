@@ -12,8 +12,12 @@ class FakeAsr {
   constructor() {
     this.gateOpen = () => true
     this.onFinal = null
+    this.onPartial = null
     this.bytes = 0
     this.dropped = 0
+  }
+  partial(text) {
+    return this.onPartial?.({ text })
   }
   feed(b) {
     if (!this.gateOpen()) {
@@ -34,6 +38,13 @@ class FakeSpeaker {
     this.firstAudioMs = firstAudioMs
     this.onFirstAudio = null
     this.spoken = []
+    this.current = null
+    this.halts = 0
+  }
+  async halt() {
+    this.halts++
+    this._busy = false
+    return { dropped: 0, halted: true }
   }
   busy() {
     return this._busy
@@ -61,8 +72,10 @@ class FakeBrain {
     await this.speaker?.play?.(text)
     return { text, sentences: [text], ms: this.delayMs }
   }
-  async interrupt() {
+  async interrupt(text) {
     this.interrupts++
+    this.lastInterrupt = text
+    await this.speaker?.halt?.()
   }
 }
 
@@ -74,14 +87,23 @@ function harness(opts = {}) {
   const asr = new FakeAsr()
   const speaker = new FakeSpeaker(opts.speaker ?? {})
   const brain = new FakeBrain({ ...(opts.brain ?? {}), speaker })
-  const loop = new VoiceLoop({ asr, speaker, brain, aliases: opts.aliases ?? [], maxTurns: opts.maxTurns ?? 0, now })
+  const loop = new VoiceLoop({
+    asr,
+    speaker,
+    brain,
+    aliases: opts.aliases ?? [],
+    maxTurns: opts.maxTurns ?? 0,
+    barge: opts.barge ?? true,
+    bargeCooldownMs: opts.bargeCooldownMs ?? 1500,
+    now,
+  })
   return { asr, speaker, brain, loop }
 }
 
 // half-duplex: the gate is the speaker's own busy state, so while it talks the mic
 // feeds are refused -- and refused loudly, not silently
 {
-  const { asr, loop, speaker } = harness()
+  const { asr, loop, speaker } = harness({ barge: false })
   speaker._busy = false
   assert.equal(asr.gateOpen(), true)
   assert.equal(asr.feed(Buffer.alloc(1920)), true)
@@ -90,6 +112,101 @@ function harness(opts = {}) {
   assert.equal(asr.feed(Buffer.alloc(1920)), false)
   assert.equal(asr.stats().bytes_dropped, 1920, 'drops are counted, not hidden')
   assert.ok(loop, 'loop constructed')
+}
+
+// §5.4: with barge-in the microphone stays open during playback, because a closed
+// microphone cannot hear "暂停" either. What closes is the *decision*, not the audio.
+{
+  const { asr, loop, speaker, brain } = harness()
+  speaker._busy = true
+  assert.equal(asr.gateOpen(), true, 'barge keeps capture open while the duck talks')
+  assert.equal(asr.feed(Buffer.alloc(1920)), true)
+  const turn = await loop.handleFinal({ text: '今天天气怎么样' })
+  assert.equal(turn.kind, 'gated')
+  assert.equal(brain.asks.length, 0, 'a question shouted over an answer is not answered')
+  assert.equal(loop.stats().gated, 1)
+}
+
+// One outburst is one interrupt: the engine re-emits the partial every frame.
+{
+  const { loop, brain, speaker } = harness()
+  speaker._busy = true
+  clock = 5000
+  await loop.handlePartial({ text: '谔' })
+  await loop.handlePartial({ text: '暂停' })
+  await loop.handlePartial({ text: '暂停' })
+  await loop.handlePartial({ text: '暂停' })
+  assert.equal(brain.interrupts, 1, 'cooldown, not one abort per frame')
+  assert.equal(speaker.halts, 1)
+  assert.equal(loop.stats().barges, 1)
+}
+
+// The word does not have to be all of it, or the last of it: "请暂停一下" interrupts.
+// This is why the match runs on the delta of a partial instead of the whole segment.
+{
+  const { loop, brain, speaker } = harness()
+  speaker._busy = true
+  clock = 60000
+  await loop.handlePartial({ text: '请' })
+  await loop.handlePartial({ text: '请暂停' })
+  assert.equal(brain.interrupts, 1, 'the sentence need not end on the word')
+  await loop.handlePartial({ text: '请暂停一下' })
+  assert.equal(brain.interrupts, 1, 'the cooldown still applies')
+}
+
+// Character-by-character partials: the streaming engine emits one character per frame,
+// so a window that only looked at the new characters would see 「暂」 then 「停」 and match
+// neither. Measured on a real worker before it was written down here.
+{
+  const { loop, brain, speaker } = harness()
+  speaker._busy = true
+  clock = 70000
+  for (const t of ['环', '环境', '环境静', '环境静默', '环境静默以']) await loop.handlePartial({ text: t })
+  await loop.handlePartial({ text: '环境静默以暂' })
+  await loop.handlePartial({ text: '环境静默以暂停' })
+  assert.equal(brain.interrupts, 1, 'a word split across two partials still interrupts')
+}
+
+// Partials while idle are ordinary in-flight speech, not interrupts.
+{
+  const { loop, brain } = harness()
+  clock = 9000
+  await loop.handlePartial({ text: '暂停' })
+  assert.equal(brain.interrupts, 0, 'the word belongs to a normal sentence when nothing is playing')
+}
+
+// Echo guard: the whitelist matches the tail of what was heard, so a sentence the duck
+// is itself playing that ends with the word must not count as the person saying it.
+{
+  const { loop, speaker, brain } = harness()
+  speaker._busy = true
+  speaker.current = '你先等一下，暂停'
+  clock = 20000
+  await loop.handlePartial({ text: '你先等一下暂停' })
+  assert.equal(brain.interrupts, 0, 'the duck silencing itself mid-sentence is the worse failure')
+}
+
+// Echo guard is per word: the duck saying 安静 must not make 暂停 unhearable.
+{
+  const { loop, speaker, brain } = harness()
+  speaker._busy = true
+  speaker.current = '这里很安静'
+  clock = 30000
+  await loop.handlePartial({ text: '有人说话暂停' })
+  assert.equal(brain.interrupts, 1)
+}
+
+// Cooldown expiry: a second, later outburst barges again.
+{
+  const { loop, brain } = harness({ bargeCooldownMs: 1500 })
+  clock = 40000
+  const { speaker } = loop
+  speaker._busy = true
+  await loop.handlePartial({ text: 'wait' })
+  speaker._busy = true
+  clock = 42000
+  await loop.handlePartial({ text: 'wait' })
+  assert.equal(brain.interrupts, 2)
 }
 
 // stop word interrupts and does not answer

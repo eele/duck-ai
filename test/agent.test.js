@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SentenceStream, cutSentence, speakable, isVocal, SENTENCE_END } from '../src/agent/textstream.js'
-import { PERSONA, duckify, dejargon, isStopWord } from '../src/agent/persona.js'
+import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn } from '../src/agent/persona.js'
 import { trimContext, duckPayloadMutator, toLlmMessages } from '../src/agent/brain.js'
 import { Speaker } from '../src/speak/speaker.js'
 import { DEFAULTS } from '../src/config.js'
@@ -361,6 +361,42 @@ test('stopAll clears the queue, kills the utterance in flight and keeps the guar
   assert.equal(player.played.length, 1, 'only the sentence that had already started gets spoken')
 })
 
+test('halt: the rest of an interrupted turn never gets spoken', async () => {
+  // stopAll kills the sentence in flight, but the answer is still streaming from the
+  // model while we speak -- so without a halt flag the next sentence simply queues up
+  // and the duck carries talking one second later. The stop word then looks broken in
+  // exactly the way that is hardest to see in a log: everything "succeeded".
+  const player = fakePlayer(20)
+  const sp = new Speaker({ player, guardS: 0 })
+  sp.start()
+  sp.enqueue('正在说的。')
+  await new Promise((r) => setTimeout(r, 5))
+  await sp.halt()
+  assert.equal(sp.enqueue('打断之后才吐出来的句子。'), false, 'the interrupted turn is closed')
+  await sp.idle()
+  assert.deepEqual(player.played, ['正在说的。'])
+  // ...and the next turn is not punished for it.
+  sp.beginTurn()
+  assert.equal(sp.enqueue('新的一句话。'), true)
+  await sp.idle()
+  assert.deepEqual(player.played, ['正在说的。', '新的一句话。'])
+})
+
+test('matchStopWordIn matches the exact characters inside a delta and nothing else', () => {
+  // Barge-in runs on the delta of a partial: the characters heard since the last one.
+  // Windowing aims the match at the person's words instead of the duck's own echo, and it
+  // is still character-exact -- at 10.5% CER anything fuzzier silences the duck in the
+  // middle of ordinary sentences.
+  assert.equal(matchStopWordIn('暂停').word, '暂停')
+  assert.equal(matchStopWordIn('刚才那里暂停').word, '暂停')
+  assert.equal(matchStopWordIn('请暂停一下再说').word, '暂停', 'the word need not be all of it, or the last of it')
+  assert.equal(matchStopWordIn(' wait ').word, 'wait')
+  assert.equal(matchStopWordIn('暂定'), null, 'a near-miss must not interrupt')
+  assert.equal(matchStopWordIn('站立'), null)
+  assert.equal(matchStopWordIn(''), null)
+  assert.equal(matchStopWordIn('你先转站', ['转站']).word, '转站', 'operator aliases work the same way')
+  assert.equal(matchStopWordIn('你先转站'), null, 'an alias only counts when it is configured')
+})
 test('speaker requires a player', () => {
   assert.throws(() => new Speaker({}), /player/)
 })

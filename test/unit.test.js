@@ -5,6 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import zlib from 'node:zlib'
+import { readFileSync } from 'node:fs'
 import { parseDotenv, loadConfig, redacted, DEFAULTS, SECRET_RE } from '../src/config.js'
 import { Logger, sanitize } from '../src/log.js'
 import { uyvyToRgb, resizeRgb, rgbToPng } from '../src/camera/codec.js'
@@ -233,4 +234,24 @@ test('http errors surface the status and the detail', async () => {
   } finally {
     globalThis.fetch = real
   }
+})
+
+test('.env.example only names settings that actually exist', () => {
+  // This file had DUCK_CTX_KEEP_TURNS / DUCK_STOP_MODE / DUCK_CTX_SOFT_LIMIT in it for a
+  // long time. None of those keys exist: the real ones are ctx.window / steer.mode /
+  // ctx.chars. A template nobody can use is worse than no template -- the reader believes
+  // they have configured something.
+  const text = readFileSync(new URL('../.env.example', import.meta.url), 'utf8')
+  const envNames = new Set(Object.values(DEFAULTS).map((d) => d.env).filter(Boolean))
+  const stale = []
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=/)
+    if (!m) continue
+    const name = m[1]
+    if (!name.startsWith('DUCK_')) continue
+    if (!envNames.has(name)) stale.push(name)
+  }
+  assert.deepEqual(stale, [], `.env.example documents settings that do not exist: ${stale.join(', ')}`)
+  // And the reverse direction is worth knowing about, but not worth failing a build on:
+  // many settings are deliberately documented only in config.js.
 })

@@ -11,7 +11,7 @@
  * busy state. There is no threshold to get wrong and no window to re-tune when the
  * volume changes.
  */
-import { isStopWord } from '../agent/persona.js'
+import { isStopWord, matchStopWordIn, normStop, STOP_WORDS } from '../agent/persona.js'
 
 /** Percentile over an unsorted list, nearest-rank. With 20 samples this is honest; with 3 it is theatre. */
 export function percentile(values, p) {
@@ -52,10 +52,21 @@ export class VoiceLoop {
    * @param {{
    *   asr: object, speaker: object, brain: object, log?: object,
    *   aliases?: string[], maxTurns?: number, onTurn?: (t: object) => void,
-   *   now?: () => number
+   *   barge?: boolean, bargeCooldownMs?: number, now?: () => number
    * }} opts
    */
-  constructor({ asr, speaker, brain, log, aliases = [], maxTurns = 0, onTurn, now = () => Date.now() } = {}) {
+  constructor({
+    asr,
+    speaker,
+    brain,
+    log,
+    aliases = [],
+    maxTurns = 0,
+    onTurn,
+    barge = true,
+    bargeCooldownMs = 1500,
+    now = () => Date.now(),
+  } = {}) {
     if (!asr || !speaker || !brain) throw new Error('VoiceLoop needs asr, speaker and brain')
     this.asr = asr
     this.speaker = speaker
@@ -67,12 +78,90 @@ export class VoiceLoop {
     this.now = now
     this.turns = []
     this.interrupted = 0
+    this.barges = 0
+    this.gated = 0
     this.errors = 0
     this.open = false
+    this.barge = Boolean(barge)
+    this.bargeCooldownMs = Math.max(0, Number(bargeCooldownMs) || 0)
+    this._bargeUntil = 0
+    /** Cumulative text of the partial currently being heard, to take its delta. */
+    this._heard = ''
     /** Set when a final arrives; read when that turn's first audio arrives. */
     this._pending = null
-    asr.gateOpen = () => !speaker.busy()
+    // §5.4: with barge-in on, the microphone stays open while the duck talks. Half-duplex
+    // is then enforced where it belongs -- in what is *allowed to act on* what was heard
+    // (see handleFinal's gate and handlePartial) -- not by cutting the audio, because a
+    // cut microphone cannot hear "暂停" either.
+    asr.gateOpen = () => this.barge || !speaker.busy()
     asr.onFinal = (p) => this.handleFinal(p)
+    asr.onPartial = (p) => this.handlePartial(p)
+  }
+
+  /**
+   * Barge-in (plan §5.4): while the duck is talking, partials are matched against the
+   * stop-word whitelist and nothing else. The whitelist is the only thing that can act,
+   * so the duck hearing its own voice off the board speaker cannot start a turn -- at
+   * worst it can silence itself, which is what the echo guard below is for.
+   *
+   * Partials, not finals: a final waits for `refine_pad` (0.6 s) and the refiner, which
+   * puts the §5.4 budget of 0.6 s out of reach before the first character is recognised.
+   * @param {{text?: string}} p
+   */
+  async handlePartial(p) {
+    if (!this.barge || !this.speaker.busy()) {
+      // Idle partials are ordinary in-flight speech: the delta tracker has to restart or
+      // the next utterance inherits the previous one's prefix.
+      this._heard = ''
+      return null
+    }
+    const text = String(p?.text ?? '')
+    if (!text) return null
+    // A partial is the whole segment so far and only grows, so the delta is what arrived
+    // since the last one: the person's words, not the duck's own voice already in the
+    // buffer. Windowing is not fuzziness -- still character-exact, just aimed at the
+    // right characters. A text that does not extend the previous one means the segment
+    // closed and restarted, so start over rather than match against stale context.
+    if (!text.startsWith(this._heard)) this._heard = ''
+    const grew = text.length > this._heard.length
+    const prevLen = this._heard.length
+    // The window is the new characters PLUS the last (longest word - 1) characters of
+    // what we already saw, and that extension is the whole trick: the streaming engine
+    // emits one character at a time, so a strict delta splits 「暂停」 into 「暂」 then
+    // 「停」 and a word-for-word whitelist matches neither -- measured, not theorised.
+    // Re-checking a couple of old characters creates no new matches (they were evaluated
+    // in the previous window) except exactly the ones straddling the boundary.
+    const back = Math.max(...[...STOP_WORDS, ...this.aliases].map((w) => normStop(w).length)) - 1
+    this._heard = text
+    if (!grew) return null
+    const window = text.slice(Math.max(0, prevLen - back))
+    // One interrupt per outburst. The engine re-emits the partial every frame, so with no
+    // cooldown a single "暂停" would abort six generations and flood the log.
+    if (this.now() < this._bargeUntil) return null
+    const hit = matchStopWordIn(window, this.aliases)
+    if (!hit) return null
+    // Echo guard: if the sentence the duck is playing contains that word, what the mic is
+    // most likely hearing is the board speaker. Failing quiet is deliberate -- the
+    // alternative is a duck that silences itself every time it says the word, which is
+    // the worse of the two failures because it cannot finish a sentence.
+    const said = normStop(this.speaker.current)
+    if (hit.word && said.includes(hit.word)) {
+      this.log?.debug?.('loop.barge.echo_ignored', { word: hit.word })
+      return null
+    }
+    this._bargeUntil = this.now() + this.bargeCooldownMs
+    this.barges++
+    this._heard = ''
+    this.log?.info?.('loop.barge', { word: hit.word, partial_chars: text.length, window })
+    try {
+      await this.brain.interrupt(hit.word, this.aliases)
+    } catch (e) {
+      this.errors++
+      this.log?.error?.('loop.barge.failed', { err: String(e?.message ?? e).slice(0, 200) })
+    }
+    this.turns.push({ text: hit.word, kind: 'barge', ttfaMs: -1, at: this.now() })
+    this.onTurn?.(this.turns.at(-1))
+    return this.turns.at(-1)
   }
 
   /**
@@ -81,6 +170,8 @@ export class VoiceLoop {
    */
   async handleFinal(p) {
     const heardAt = this.now()
+    // The segment is over: the next partial starts a fresh one.
+    this._heard = ''
     const decision = turnDecision(p?.text, this.aliases)
     if (decision.kind === 'ignore') {
       this.log?.debug?.('loop.ignore', { reason: decision.reason })
@@ -90,7 +181,7 @@ export class VoiceLoop {
       this.interrupted++
       this.log?.info?.('loop.stop_word', { text: decision.text, turns: this.turns.length })
       try {
-        await this.brain.interrupt()
+        await this.brain.interrupt(decision.text, this.aliases)
       } catch (e) {
         this.errors++
         this.log?.error?.('loop.interrupt_failed', { err: String(e?.message ?? e) })
@@ -98,6 +189,15 @@ export class VoiceLoop {
       this.turns.push({ text: decision.text, kind: 'stop', ttfaMs: -1, at: heardAt })
       this.onTurn?.(this.turns[this.turns.length - 1])
       return this.turns[this.turns.length - 1]
+    }
+
+    // §5.4: the duck is talking, so this utterance is either the whitelist or noise. A
+    // question spoken over an answer is dropped -- the microphone is open to hear "暂停",
+    // not to be answered mid-answer.
+    if (this.speaker.busy()) {
+      this.gated++
+      this.log?.debug?.('loop.gated', { chars: decision.text.length, reason: 'speaker_busy' })
+      return { kind: 'gated', text: decision.text }
     }
 
     // First audio of this turn, relative to when the sentence was handed to us. That
@@ -160,6 +260,8 @@ export class VoiceLoop {
       turns: this.turns.length,
       answers: this.turns.filter((t) => t.kind === 'answer').length,
       stops: this.interrupted,
+      barges: this.barges,
+      gated: this.gated,
       errors: this.errors,
       ttfa_p50: percentile(ttfa, 50),
       ttfa_p95: percentile(ttfa, 95),

@@ -258,7 +258,7 @@ export class DuckBrain {
         // and one measured turn produced eleven chunks -- about fifty seconds of duck
         // answering a two-character mis-hearing. A spoken conversation needs a limit
         // that does not depend on the model behaving.
-        if (this._capped) return
+        if (this._capped || this._halted) return
         sentences.push(s)
         if (this.turnTiming && this.turnTiming.firstSentenceMs < 0) {
           this.turnTiming.firstSentenceMs = Date.now() - this.turnTiming.t0
@@ -279,14 +279,20 @@ export class DuckBrain {
     const startedAt = Date.now()
     const maxSentences = Math.max(1, Number(this.values['speak.maxSentences'] ?? 3))
     this._capped = false
+    // A halt belongs to the turn that was interrupted; the next turn starts clean, and
+    // the speaker has to be told the same thing or it keeps refusing the new sentences.
+    this._halted = false
+    this.speaker.beginTurn?.()
     this.log?.req?.('brain.turn', { turn: this.turnSeq, chars: String(userText ?? '').length, speak, cap: maxSentences })
     try {
       await this.agent.prompt(String(userText ?? ''))
     } catch (e) {
       // Aborting our own generation is the plan working, not a fault. Anything else
       // still has to surface, or a broken turn looks like a short answer.
-      if (!this._capped) throw e
-      this.log?.debug?.('brain.turn.aborted_at_cap', { err: String(e?.message ?? e).slice(0, 120) })
+      if (!this._capped && !this._halted) throw e
+      this.log?.debug?.(this._capped ? 'brain.turn.aborted_at_cap' : 'brain.turn.aborted_at_halt', {
+        err: String(e?.message ?? e).slice(0, 120),
+      })
     } finally {
       // A failed or aborted generation still has to flush what already streamed,
       // otherwise the duck stops mid-word and the operator hears a truncation.
@@ -298,7 +304,7 @@ export class DuckBrain {
     this.lastText = sentences.join('')
     const genMs = Date.now() - startedAt
     let spokenMs = -1
-    if (speak && sentences.length) {
+    if (speak && sentences.length && !this._halted) {
       await this.speaker.idle()
       spokenMs = Date.now() - t0
     }
@@ -330,13 +336,24 @@ export class DuckBrain {
   /**
    * Steer + local stop (decision D3): silence the duck now, then hand the new
    * instruction to the agent. The stop word itself is never spoken about.
+   *
+   * Killing the audio is not enough on its own: the answer is still streaming while we
+   * speak, so without the halt the remaining sentences keep arriving and get queued --
+   * the duck goes silent for exactly as long as it takes to synthesise the next one and
+   * then carries on. Generation is aborted and the turn is closed here.
    * @param {string} text
    */
   async interrupt(text, extraAliases) {
     const stop = isStopWord(text, extraAliases ?? (this.values['steer.aliases'] ?? []).filter(Boolean))
-    const dropped = await this.speaker.stopAll()
-    this.log?.info?.('brain.interrupt', { stop_word: stop, dropped: dropped.dropped })
-    return { stopWord: stop, dropped: dropped.dropped }
+    this._halted = true
+    const dropped = await this.speaker.halt()
+    try {
+      await this.agent.abort?.()
+    } catch (e) {
+      this.log?.warn?.('brain.interrupt.abort', { err: String(e?.message ?? e) })
+    }
+    this.log?.info?.('brain.interrupt', { stop_word: stop, dropped: dropped.dropped, turn: this.turnSeq })
+    return { stopWord: stop, dropped: dropped.dropped, halted: true }
   }
 
   async abort() {

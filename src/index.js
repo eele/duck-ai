@@ -171,8 +171,11 @@ async function main(argv) {
           brain,
           log,
           aliases: cfg.values['steer.aliases'],
+          barge: cfg.values['barge.enabled'],
+          bargeCooldownMs: cfg.values['barge.cooldownMs'],
           onTurn: (t) => {
             if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
+            else if (t.kind === 'barge') process.stdout.write('🤫 闭嘴了（打断词）\n')
           },
         })
         let heard = ''
@@ -238,8 +241,11 @@ async function main(argv) {
         log,
         aliases: cfg.values['steer.aliases'],
         maxTurns: Number(args[2] ?? 0),
+        barge: cfg.values['barge.enabled'],
+        bargeCooldownMs: cfg.values['barge.cooldownMs'],
         onTurn: (t) => {
           if (t.kind === 'stop') process.stdout.write(`🤫 闭嘴了（${t.text}）\n`)
+          else if (t.kind === 'barge') process.stdout.write('🤫 闭嘴了（打断词）\n')
           else if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
         },
       })

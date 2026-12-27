@@ -56,6 +56,8 @@ export function dejargon(text) {
  */
 const STOP_STRIP = /[\s。，、！？!?,.;；:："'"'~～]/g
 const norm = (x) => String(x ?? '').trim().toLowerCase().replace(STOP_STRIP, '')
+/** The same normalisation, exposed so callers can ask "does this contain that word". */
+export const normStop = norm
 
 /**
  * The built-in set (plan §5.4). Exact match only: with a measured CER of 10.5% the
@@ -70,4 +72,36 @@ export function isStopWord(text, extra = []) {
   if (!t) return false
   if (STOP_WORDS.some((w) => norm(w) === t)) return true
   return extra.some((alias) => norm(alias) && norm(alias) === t)
+}
+
+/**
+ * Same characters, but allowed to sit inside a fragment rather than be all of it.
+ *
+ * This exists for barge-in (§5.4) and only for barge-in, and it is meant to be called on
+ * the *delta* of a partial -- the characters recognised since the last one. Two reasons:
+ *
+ *  - while the duck talks, the segment text also carries its own voice off the board
+ *    speaker, so matching the whitelist against the whole segment compares the person
+ *    against a transcript that mostly isn't them;
+ *  - matching only the whole utterance (what `isStopWord` does, correctly, for the idle
+ *    path) would ignore "请暂停一下", because the sentence is not exactly the word.
+ *
+ * Windowing is not fuzziness: still character-exact, no edit distance, no pinyin, no
+ * stems. With CER at 10.5% any actual fuzziness turns ordinary sentences into interrupts,
+ * which is why §5.4 names a handful of words instead of a topic.
+ *
+ * Known cost, stated rather than hidden: a sentence that *contains* a word is enough --
+ * "不要暂停" silences the duck too. During playback nothing else can be heard anyway, so
+ * the whitelist errs towards quietness.
+ *
+ * @returns {{word: string} | null}
+ */
+export function matchStopWordIn(text, extra = []) {
+  const t = norm(text)
+  if (!t) return null
+  for (const raw of [...STOP_WORDS, ...(Array.isArray(extra) ? extra : [])]) {
+    const w = norm(raw)
+    if (w && t.includes(w)) return { word: w }
+  }
+  return null
 }
