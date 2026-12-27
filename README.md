@@ -159,3 +159,19 @@ all checked without a board, a model or a person.
 The board-facing paths are covered with stubs; `test/transport.test.js` checks the
 SSH shim by parsing it and reading back its `probe` output, so a typo that would
 silently disable mux reuse is caught offline.
+
+## English recognition
+
+```bash
+python3 latency/make_en_samples.py        # piper speech, resampled to 16 kHz mono
+DUCK_TURNS_DIR=/tmp/duck_en_samples DUCK_TTS_MODE=none node latency/turns.mjs 8
+```
+
+Measured 2026-12-27 on synthesised speech: 6 usable utterances, 6 recognised
+(`what is the weather today` -> `What is the weatherer today?`, one artefact), TTFA
+P50 537 ms. Synthesised audio covers framing, VAD, both engines and the answer loop;
+it does not cover accent, disfluency or a room, so **human English audio is still
+untested** and a clean run here must not be reported as "English works". piper speaks
+at 22050 Hz and there is no ffmpeg in this sandbox, so the resampling is linear
+interpolation in the generator - it aliases a little above 8 kHz, which is a
+deliberate, stated trade rather than an unknown.
