@@ -128,6 +128,23 @@ export class Board {
     return { text: r.stdout.toString().trim(), code: r.code, ms: r.ms }
   }
 
+  /**
+   * Start a long-lived raw command and hand back the child; the caller owns its
+   * lifetime and must kill it. Used for the microphone stream, open for a whole
+   * conversation.
+   *
+   * It deliberately does NOT take one of the two slots: a capture lasting minutes
+   * would starve every other command behind a semaphore sized for millisecond
+   * requests, and it is one connection rather than a burst, which is what the
+   * WiFi-driver caution (F1) is actually about. Written down so nobody later
+   * "fixes" it into a queue that stalls the duck mid-sentence.
+   */
+  stream(cmd, { label = 'stream' } = {}) {
+    const child = spawn('bash', [SSH_SH, 'bin', cmd], { stdio: ['ignore', 'pipe', 'pipe'], env: this.env })
+    this.log?.req?.('board.stream_start', { label })
+    return child
+  }
+
   async localProbe() {
     const r = await this.run('probe', [], { label: 'probe' })
     return r.stdout.toString().trim()

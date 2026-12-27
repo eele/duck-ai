@@ -43,6 +43,14 @@ export const DEFAULTS = {
   //              measured without audio in the loop.
   'tts.mode': { env: 'DUCK_TTS_MODE', def: 'donald' },
   'transport.playTimeout': { env: 'DUCK_PLAY_TIMEOUT', def: 60, kind: 'float' },
+
+  // Listening. The models live in the sandbox; the board only ever captures.
+  'asr.chunkMs': { env: 'DUCK_ASR_CHUNK', def: 160, kind: 'int' },
+  'asr.frameMs': { env: 'DUCK_ASR_FRAME_MS', def: 60, kind: 'int' },
+  'asr.latencyMs': { env: 'DUCK_ASR_LATENCY', def: 160, kind: 'int' },
+  'asr.python': { env: 'DUCK_ASR_PYTHON', def: 'python3' },
+  'asr.extraArgs': { env: 'DUCK_ASR_ARGS', def: [], kind: 'list' },
+  'listen.seconds': { env: 'DUCK_LISTEN_SECONDS', def: 8, kind: 'float' },
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
 
   'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },

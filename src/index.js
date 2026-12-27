@@ -21,6 +21,8 @@ import { detectMic } from './audio/mic.js'
 import { Speaker } from './speak/speaker.js'
 import { makePlayer } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
+import { isStopWord } from './agent/persona.js'
+import { AsrWorker, Capture, findAsrScript, SOURCE_QUERY } from './listen/asr.js'
 
 const HELP = `duck-ai -- the talking duck's brain
 
@@ -110,6 +112,73 @@ async function main(argv) {
       process.stdout.write(`${r.text}\n`)
       log.info('cli.chat.done', { sentences: r.sentences.length, ms: r.ms, ...brain.stats() })
       return r.sentences.length ? 0 : 6
+    }
+
+    case 'listen': {
+      // One listening window: capture N seconds, recognise, answer out loud. It is
+      // M2's loop reduced to one turn, which is the honest way to bring both
+      // directions up without hiding a self-hearing bug inside a long session.
+      const secs = Number(args[0] ?? cfg.values['listen.seconds'])
+      const found = findAsrScript(cfg.values['transport.pkgDir'])
+      if (!found.script) {
+        log.error('asr.missing', { hint: 'set DUCK_PKG_DIR to the duck package root (the folder containing asr/)' })
+        return 4
+      }
+      log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
+      await warmMux(board, log)
+      const probe = await board.exec(SOURCE_QUERY, { timeout: 15, label: 'mic-source' })
+      const src = (probe.stdout || '').trim().split('\n')[0].trim()
+      if (!src) {
+        log.error('mic.no_source', { stderr: probe.stderr.slice(-200), hint: 'no aic3104 PipeWire input node' })
+        return 4
+      }
+      const speaker = makeSpeaker(cfg, board, log)
+      const brain = new DuckBrain({ values: cfg.values, log, speaker })
+      const asr = new AsrWorker({
+        script: found.script,
+        python: String(cfg.values['asr.python']),
+        chunkMs: Number(cfg.values['asr.chunkMs']),
+        frameMs: Number(cfg.values['asr.frameMs']),
+        extraArgs: cfg.values['asr.extraArgs'],
+        log,
+      })
+      // Half-duplex by construction: the mic is shut while the duck talks and during
+      // the tail guard after it. Self-hearing was measured, so it is gated, not tuned.
+      asr.gateOpen = () => !speaker.busy()
+      const cap = new Capture({
+        board,
+        src,
+        log,
+        latencyMs: Number(cfg.values['asr.latencyMs']),
+        onData: (b) => asr.feed(b),
+      })
+      let heard = ''
+      asr.onFinal = async (p) => {
+        if (!p.text) return
+        heard = p.text
+        process.stdout.write(`\n👂 ${p.text}\n`)
+        if (isStopWord(p.text)) {
+          await brain.interrupt()
+          process.stdout.write('🤫 闭嘴了\n')
+          return
+        }
+        await brain.say(p.text)
+      }
+      process.on('SIGINT', () => {
+        Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {})]).finally(() => process.exit(130))
+      })
+      asr.start()
+      cap.start()
+      process.stdout.write(`🎙  ${src} — 听着（${secs}s），对着鸭子说话\n`)
+      await new Promise((r) => setTimeout(r, secs * 1000))
+      await cap.stop()
+      await speaker.idle() // let a spoken answer finish before the worker goes away
+      await asr.stop()
+      log.info('listen.done', { heard_chars: heard.length, ...asr.stats() })
+      if (!heard) {
+        process.stdout.write('没听到可用的话。看上面 capture.* 与 asr.* 事件：bytes_dropped 非零说明鸭子自己说话占住了窗口；bytes_in 为 0 说明采集没起来。\n')
+      }
+      return 0
     }
 
     case 'look': {

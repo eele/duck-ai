@@ -54,15 +54,20 @@ export function dejargon(text) {
  * through config (steer.extraAliases), never through editing this function.
  * @param {string} text @param {string[]} [extra]
  */
+const STOP_STRIP = /[\s。，、！？!?,.;；:："'"'~～]/g
+const norm = (x) => String(x ?? '').trim().toLowerCase().replace(STOP_STRIP, '')
+
+/**
+ * The built-in set (plan §5.4). Exact match only: with a measured CER of 10.5% the
+ * recogniser mis-hears roughly one character in ten, so fuzzy matching would shut
+ * the duck up in the middle of ordinary sentences. Operators add their own via
+ * `steer.aliases`; nothing here guesses.
+ */
+export const STOP_WORDS = ['闭嘴', '停止', '停下', '安静', '别说了', '闭麦', '暂停', 'wait']
+
 export function isStopWord(text, extra = []) {
-  const t = String(text ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s。，、！？!?,.;；:："'"'~～]/g, '')
+  const t = norm(text)
   if (!t) return false
-  if (t === '暂停' || t === 'wait') return true
-  return extra.some((alias) => {
-    const a = String(alias).trim().toLowerCase().replace(/[\s。，、！？!?,.;；:："'"'~～]/g, '')
-    return a && t === a
-  })
+  if (STOP_WORDS.some((w) => norm(w) === t)) return true
+  return extra.some((alias) => norm(alias) && norm(alias) === t)
 }

@@ -124,6 +124,16 @@ export class Speaker {
     this.log?.info?.('speaker.first_audio', { ms: this.firstAudioMs, basis, chars: String(text ?? '').length })
   }
 
+  /**
+   * True while sound plays, is queued, or the tail guard still covers the room.
+   * This closes the microphone gate: the measured self-hearing problem is not
+   * hypothetical, and a duck answering its own voice should be impossible by
+   * construction rather than by tuning a threshold.
+   */
+  busy() {
+    return Boolean(this.playing || this.queue.length || Date.now() < this.guardUntil)
+  }
+
   /** Wait until the queue is empty and the guard window has passed (M2 uses this). */
   async idle() {
     while (this.running || this.queue.length) await new Promise((r) => setTimeout(r, 40))

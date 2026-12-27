@@ -171,8 +171,10 @@ test('stop word is exact, not fuzzy (CER is 10.5%)', () => {
   assert.equal(isStopWord('暂定'), false, 'a near-miss at 10.5% CER must not interrupt')
   assert.equal(isStopWord('站停'), false)
   assert.equal(isStopWord(''), false)
-  assert.equal(isStopWord('停下', ['停下']), true, 'extra aliases come from config')
-  assert.equal(isStopWord('停下'), false, 'and are not hard-coded')
+  assert.equal(isStopWord('停下'), true, 'plan §5.4 built-ins work with no config at all')
+  assert.equal(isStopWord('嘘', ['嘘']), true, 'operators add their own via steer.aliases')
+  assert.equal(isStopWord('安静地走开'), false, 'exact match only, still')
+  assert.equal(isStopWord('闭嘴', ['嘘']), true)
 })
 
 test('isVocal rejects what a speaker can only whisper', () => {
