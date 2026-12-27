@@ -24,6 +24,8 @@ import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
 import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource } from './listen/asr.js'
+import { makeAsr } from './listen/factory.js'
+import { findVadScript } from './listen/vadWorker.js'
 import { replayWav } from './listen/replay.js'
 
 /** Silence is a stream event: it is what tells the VAD a sentence has finished. */
@@ -183,9 +185,15 @@ async function main(argv) {
       const wavIdx = args.indexOf('--wav')
       const wav = wavIdx > -1 ? String(args[wavIdx + 1] ?? '') : ''
       const secs = Number(args[0] ?? cfg.values['listen.seconds'])
-      const found = findAsrScript(cfg.values['transport.pkgDir'])
+      // Which recogniser runs decides which script has to exist: `local` needs the 1.4 GB
+      // dual engine, `http` needs only the 2 MB VAD (the endpoint detector lives on this
+      // side because the service is never told where a sentence ends).
+      const http = String(cfg.values['asr.backend']) === 'http'
+      const found = http
+        ? findVadScript(cfg.values['transport.pkgDir'])
+        : findAsrScript(cfg.values['transport.pkgDir'])
       if (!found.script) {
-        log.error('asr.missing', { hint: 'set DUCK_PKG_DIR to the duck package root (the folder containing asr/)' })
+        log.error('asr.missing', { backend: cfg.values['asr.backend'], need: http ? 'vad_worker.py' : 'asr_live.py', tried: found.dir, hint: 'set DUCK_PKG_DIR to the duck package root (the folder containing asr/)' })
         return 4
       }
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
@@ -196,14 +204,7 @@ async function main(argv) {
       if (wav) {
         const speaker = makeSpeaker(cfg, board, log)
         const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
-        const asr = new AsrWorker({
-          script: found.script,
-          python: String(cfg.values['asr.python']),
-          chunkMs: Number(cfg.values['asr.chunkMs']),
-          frameMs: Number(cfg.values['asr.frameMs']),
-          extraArgs: cfg.values['asr.extraArgs'],
-          log,
-        })
+        const asr = makeAsr({ cfg, log })
         const loop = new VoiceLoop({
           asr,
           speaker,
@@ -230,6 +231,11 @@ async function main(argv) {
         // Trailing silence in the stream is what closes an utterance: the VAD advances
         // on audio, so an idle pipeline never decides the sentence has ended.
         await replaySilence(asr, 1.2)
+        // The HTTP backend has a request on the wire where the local one has already
+        // printed its line; stopping without this barrier drops the last sentence and the
+        // run looks like it ended normally.
+        const settled = await asr.settle?.({ timeoutMs: 25000 }) ?? { settled: true }
+        if (!settled.settled) log.warn('asr.settle', settled)
         await speaker.idle()
         await new Promise((r) => setTimeout(r, 1500))
         await asr.stop()
@@ -265,14 +271,7 @@ async function main(argv) {
       }
       const speaker = makeSpeaker(cfg, board, log)
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
-      const asr = new AsrWorker({
-        script: found.script,
-        python: String(cfg.values['asr.python']),
-        chunkMs: Number(cfg.values['asr.chunkMs']),
-        frameMs: Number(cfg.values['asr.frameMs']),
-        extraArgs: cfg.values['asr.extraArgs'],
-        log,
-      })
+      const asr = makeAsr({ cfg, log })
       const loop = new VoiceLoop({
         asr,
         speaker,

@@ -10,6 +10,7 @@
 import path from 'node:path'
 import { detectMic } from '../audio/mic.js'
 import { findAsrScript } from '../listen/asr.js'
+import { findVadScript } from '../listen/vadWorker.js'
 import { findDaemonScript } from '../speak/ttsDaemon.js'
 import { ARROW } from '../log.js'
 
@@ -114,6 +115,31 @@ export async function runDoctor(board, camera, cfg, log) {
     `asr=${asrPath ? path.basename(asrPath) : 'missing'} tts=${ttsPath ? path.basename(ttsPath) : 'missing'} `
     + `resident_tts=${v['tts.resident']} pkgDir=${pkgDir || 'unset (set DUCK_PKG_DIR)'}`,
   )
+
+  // 6b. which recogniser answers, and whether it is reachable. The default backend is
+  // a network service, so the failure an operator actually hits is "the duck stopped
+  // answering" with nothing in the board's log. One GET on /health says which side died.
+  const vadName = (() => {
+    try { return findVadScript(pkgDir).script ? path.basename(findVadScript(pkgDir).script) : 'missing' } catch { return 'missing' }
+  })()
+  if (v['asr.backend'] === 'http') {
+    let note = 'unreachable'
+    let status = FAIL
+    try {
+      const ctl = new AbortController()
+      const timer = setTimeout(() => ctl.abort(), 4000)
+      const res = await fetch(String(v['asr.api.url']).replace(/\/transcribe.*$/, '') + '/health', { signal: ctl.signal })
+      clearTimeout(timer)
+      const j = res.ok ? JSON.parse(await res.text()) : {}
+      status = j?.model_loaded ? OK : WARN
+      note = `model_loaded=${j?.model_loaded ?? '?'} devices=${JSON.stringify(j?.cuda_devices ?? [])} language=${v['asr.api.language']}`
+    } catch (e) {
+      note = `probe failed: ${String(e?.message ?? e).slice(0, 70)}`
+    }
+    push('asr.backend', status, `http ${v['asr.api.url']} :: ${note} :: vad=${vadName} margin=${v['asr.api.prerollMs']}/${v['asr.api.tailMs']}ms barge_in=off(partial 停词需 asr.backend=local)`)
+  } else {
+    push('asr.backend', OK, `local (asr_live.py 双引擎) :: vad=${vadName}`)
+  }
 
   // 7. servo state, reported only. Servo stays unpowered until the user says the
   //    battery swap happened (decision D10).

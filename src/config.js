@@ -82,6 +82,41 @@ export const DEFAULTS = {
   'asr.maxSpeech': { env: 'DUCK_ASR_MAX_SPEECH', def: 15, kind: 'float' },
   'asr.refine': { env: 'DUCK_ASR_REFINE', def: true, kind: 'bool' },
 
+  // Which recogniser answers a turn. `http` is the default: the Qwen3-ASR service got
+  // 3.9 % CER on the 10-sentence reference corpus against this project's own dual
+  // engine's 10.0 %, and it costs the Zero no compute. `local` is the fallback for a
+  // network outage -- and it is also the only backend that can produce partial results,
+  // so barge-in on a stop word needs it (see asrHttp.js).
+  'asr.backend': { env: 'DUCK_ASR_BACKEND', def: 'http', enum: ['http', 'local'] },
+  'asr.api.url': { env: 'DUCK_ASR_API_URL', def: 'http://asr-host-redacted:8080/transcribe' },
+  // auto is right for this duck (it hears both languages and the model is told to
+  // decide); zh/en are there because a misdetected language brings the wrong script.
+  'asr.api.language': { env: 'DUCK_ASR_API_LANG', def: 'auto', enum: ['auto', 'zh', 'en'] },
+  'asr.api.timeoutMs': { env: 'DUCK_ASR_API_TIMEOUT', def: 15000, kind: 'int' },
+  // Audio leaving this machine is sliced at the VAD's own boundaries plus these margins
+  // and nothing else: no gain, no denoise, no resample, no correction of the returned
+  // text. The margins are the anti-truncation contract. Measured on the reference corpus,
+  // the VAD's edges sit ~0.4 s *inside* the real speech (it reported 6.27-8.93 s for a
+  // sentence that ran 5.67-9.53 s), so a request cut at the VAD's own numbers loses the
+  // first and the last syllable. 0.5 s each side is the margin the 3.9 % CER measurement
+  // was taken with.
+  'asr.api.prerollMs': { env: 'DUCK_ASR_PREROLL', def: 500, kind: 'int' },
+  'asr.api.tailMs': { env: 'DUCK_ASR_TAIL', def: 500, kind: 'int' },
+  // One spoken sentence arrives as several VAD marks whenever the speaker pauses for
+  // breath (the corpus's digit string splits into four). Windows closer than this are
+  // sent as one request; it must stay >= preroll + tail - 0.3 for the overlap to merge.
+  'asr.api.mergeMs': { env: 'DUCK_ASR_MERGE', def: 700, kind: 'int' },
+  // Long audio is where the service starts repeating its own opening sentences, so a
+  // runaway mark is cut rather than sent whole.
+  'asr.api.maxSeconds': { env: 'DUCK_ASR_MAXSEC', def: 20, kind: 'int' },
+  // How far back the raw capture ring can reach for a slice. Must exceed
+  // preroll + tail + maxSeconds, or windows fail to slice out of it (loudly -- see
+  // asr.http.slice).
+  'asr.api.keepSeconds': { env: 'DUCK_ASR_KEEPSEC', def: 90, kind: 'int' },
+  'vad.threshold': { env: 'DUCK_VAD_THRESHOLD', def: 0.5, kind: 'float' },
+  'vad.minSpeech': { env: 'DUCK_VAD_MINSPEECH', def: 0.1, kind: 'float' },
+  'vad.frameMs': { env: 'DUCK_VAD_FRAME_MS', def: 60, kind: 'int' },
+
   'llm.base': { env: 'DUCK_LLM_BASE', def: 'http://192.0.2.7:6086/v1' },
   'llm.model': { env: 'DUCK_LLM_MODEL', def: 'qwen3.8-flash-next' },
   'llm.key': { env: 'DUCK_LLM_KEY', def: 'EMPTY', kind: 'secret' },
@@ -336,6 +371,24 @@ export function validate(cfg) {
   if (!['off', 'grab', 'webrtc'].includes(String(v['camera.backend']))) {
     problems.push(`camera.backend ${v['camera.backend']} invalid; using off`)
     v['camera.backend'] = 'off'
+  }
+  if (!['http', 'local'].includes(String(v['asr.backend']))) {
+    problems.push(`asr.backend ${v['asr.backend']} invalid; using local (the backend that has always been here)`)
+    v['asr.backend'] = 'local'
+  }
+  if (!['auto', 'zh', 'en'].includes(String(v['asr.api.language']))) {
+    // Sending a language the service does not know gets a 400 on every single turn, so
+    // this is corrected before anything is asked of the network.
+    problems.push(`asr.api.language ${v['asr.api.language']} invalid; using auto`)
+    v['asr.api.language'] = 'auto'
+  }
+  // The ring is the only place the audio still exists when a window is ready. If it is
+  // shorter than the deepest window it can be asked for, every request fails to slice
+  // and the duck hears nothing it could answer with. Fails loudly, then fixes the number.
+  const need = (v['asr.api.prerollMs'] + v['asr.api.tailMs']) / 1000 + v['asr.api.maxSeconds']
+  if (v['asr.api.keepSeconds'] < need) {
+    problems.push(`asr.api.keepSeconds ${v['asr.api.keepSeconds']} < preroll+tail+maxSeconds ${need.toFixed(1)}s: windows would fail to slice; using ${Math.ceil(need + 5)}`)
+    v['asr.api.keepSeconds'] = Math.ceil(need + 5)
   }
   if (String(v['log.file']) !== 'off') {
     problems.push('log.file is forced off in this build (requirement F14: console only)')

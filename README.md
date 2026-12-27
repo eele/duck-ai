@@ -48,6 +48,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `look [问题]` | take a frame and describe what is in it | works with `DUCK_CAMERA_BACKEND=grab` |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
+| `asr backend` | which recogniser answers a turn: `http` (Qwen3-ASR service) or `local` (on-board dual engine) | works, `http` is the default since 2026-12-29 |
 | `start [轮数] [输入]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> asr worker -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37 |
 
 ### Listening
@@ -72,6 +73,52 @@ recogniser can read. Two conditions are not optional:
   SCO uplink goes to zero 2-3 s after it comes up (pipewire #2689). `listen`/`start`
   refuse to start a headset capture without it instead of recording convincing
   silence.
+
+### Recogniser backend
+
+Two engines are available and one config key picks between them.
+
+| | `asr.backend=http` (default) | `asr.backend=local` |
+| --- | --- | --- |
+| recogniser | `POST http://asr-host-redacted:8080/transcribe` | X-ASR streaming + SenseVoice refine, in this process |
+| CER on the 10-sentence reference corpus | **3.9 %** | 10.0 % |
+| load on this machine | one 2 MB Silero VAD | 1.4 GB of models |
+| partial results while you talk | none (one-shot endpoint) | yes |
+| barge-in on a stop word | **not available** | yes |
+| who decides the sentence ended | `asr/scripts/vad_worker.py`, here | `asr_live.py`, here |
+
+The service is stateless per request: it is never told where a sentence started or ended,
+so the endpoint detector stays on this side either way. What HTTP mode changes is
+everything after that decision:
+
+- **the audio is raw.** No gain, no denoise, no resample, no filter, no correction of the
+  returned text. What leaves is the capture buffer sliced at the VAD's boundaries plus
+  `asr.api.prerollMs` / `asr.api.tailMs`, wrapped in a 44-byte WAV header (the service
+  answers HTTP 400 to headerless PCM).
+- **the margins are load-bearing.** Measured on the reference corpus, the VAD reports
+  6.27-8.93 s for a sentence that actually ran 5.67-9.53 s. Cutting at the VAD's own
+  numbers loses the first and last syllable, so the default margins are 500 ms each side
+  and unit tests assert the padded bytes are in the request, not that the config exists.
+- **one utterance can arrive as several requests.** `asr.api.mergeMs` (default 700 ms)
+  decides how far apart two VAD marks may be and still count as one sentence. Measured at
+  1x over the reference corpus: 700 ms -> 17 finals for 10 sentences, which stitches fine
+  for prose but destroys a digit string; 2600 ms -> 5 finals and the digit string comes
+  back whole, at the cost of 2.7 s of endpoint waiting per turn. Prose: leave the default.
+  Dictating numbers: `DUCK_ASR_MERGE=2600`.
+
+```bash
+export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck     # where asr/ and vad_worker.py live
+node src/index.js listen --wav /tmp/take.wav        # recording -> ASR -> LLM -> duck voice
+node src/index.js start                             # the live loop, same backend
+DUCK_ASR_BACKEND=local node src/index.js start      # fall back to the local engine
+```
+
+`node latency/http_asr_run.mjs <wav> [--truth f.json] [--limit 63.5] [--realtime|--fast]`
+drives the whole HTTP path over a recording with no mocks (real VAD worker, real service)
+and scores it. Two things it will tell you about itself: `--fast` is unpaced, which makes
+every `mergeMs` look merged and every latency number optimistic, and the reference
+recording contains a second take that the truth file does not annotate, so scoring
+everything against a 62 s truth would score one transcription twice.
 
 ### Eyes
 
