@@ -1,0 +1,245 @@
+/**
+ * Configuration resolution: process env > .env (repo) > config.json > defaults.
+ *
+ * Every value carries the source it came from, because `duck-ai start` must print
+ * the effective config at boot (requirement F11 + F14) and a wrong SSH host or
+ * volume is far easier to spot when the output also says where it was set.
+ * Secrets are masked in that dump and in every log line (F14: only the console is
+ * a sink, so anything printed can end up pasted into a bug report).
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { fileURLToPath } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/**
+ * Key -> environment variable + default.
+ * kind: int|float|bool controls string coercion.
+ * env is the documented primary name (see .env.example); envAlias lists the
+ * legacy names the shell scripts already use, so one export works for both.
+ */
+export const DEFAULTS = {
+  'board.host': { env: 'DUCK_HOST', def: 'board-host-redacted' },
+  'board.user': { env: 'DUCK_USER', def: 'REDACTED-BOARD-LOGIN' },
+  'board.port': { env: 'DUCK_SSH_PORT', def: 22, kind: 'int' },
+  'board.sshPassword': { env: 'DUCK_SSH_PASSWORD', def: '', kind: 'secret' },
+  'board.askpass': { env: 'DUCK_ASKPASS', def: '' },
+
+  'audio.volume': { env: 'DUCKVOL', def: 0.6, kind: 'float' },
+  'audio.mic': { env: 'DUCK_MIC', def: 'auto' },
+  'audio.boardDir': { env: 'DUCK_BOARD_TMPFS_DIR', def: '/run/user/1000/duck-ai' },
+  'audio.guardS': { env: 'DUCK_GUARD_S', def: 0.5, kind: 'float' },
+  'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
+
+  'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },
+  'asr.chunk': { env: 'DUCK_ASR_CHUNK', def: 160, kind: 'int' },
+  'asr.minSilence': { env: 'DUCK_ASR_MIN_SILENCE', def: 0.35, kind: 'float' },
+  'asr.maxSpeech': { env: 'DUCK_ASR_MAX_SPEECH', def: 15, kind: 'float' },
+  'asr.refine': { env: 'DUCK_ASR_REFINE', def: true, kind: 'bool' },
+
+  'llm.base': { env: 'DUCK_LLM_BASE', def: 'http://192.0.2.7:6086/v1' },
+  'llm.model': { env: 'DUCK_LLM_MODEL', def: 'qwen3.8-flash-next' },
+  'llm.key': { env: 'DUCK_LLM_KEY', def: 'EMPTY', kind: 'secret' },
+  'llm.maxTokens': { env: 'DUCK_LLM_MAX_TOKENS', def: 96, kind: 'int' },
+  'llm.temperature': { env: 'DUCK_LLM_TEMPERATURE', def: 0.3, kind: 'float' },
+  'llm.reasoning': { env: 'DUCK_LLM_REASONING', def: 'none' },
+  'llm.timeout': { env: 'DUCK_LLM_TIMEOUT', def: 20, kind: 'float' },
+
+  'ctx.window': { env: 'DUCK_CTX_WINDOW', def: 6, kind: 'int' },
+  'ctx.chars': { env: 'DUCK_CTX_CHARS', def: 300, kind: 'int' },
+  'steer.mode': { env: 'DUCK_STEER_MODE', def: 'steer' },
+
+  'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'off' },
+  'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },
+  'camera.jpegQuality': { env: 'DUCK_CAMERA_JPEG_Q', def: 80, kind: 'int' },
+  'camera.cropZoom': { env: 'DUCK_CAMERA_CROP', def: 1, kind: 'int' },
+
+  'servo.enabled': { env: 'DUCK_SERVO_ENABLED', def: false, kind: 'bool' },
+  'servo.bus': { env: 'DUCK_SERVO_BUS', def: 3, kind: 'int' },
+  'servo.neckId': { env: 'DUCK_SERVO_NECK_ID', def: 7, kind: 'int' },
+  'servo.turnId': { env: 'DUCK_SERVO_TURN_ID', def: 1, kind: 'int' },
+
+  'transport.scriptsDir': { env: 'DUCK_SCRIPTS_DIR', def: '' },
+  'transport.mux': { env: 'DUCK_SSH_MUX', def: true, kind: 'bool' },
+  'transport.cmTtl': { env: 'DUCK_CM_TTL', def: 600, kind: 'int' },
+  'transport.cmdTimeout': { env: 'DUCK_CMD_TIMEOUT', def: 8, kind: 'float' },
+
+  'control.host': { env: 'DUCK_CONTROL_HOST', def: '127.0.0.1' },
+  'control.port': { env: 'DUCK_CONTROL_PORT', def: 8788, kind: 'int' },
+
+  'log.level': { env: 'DUCK_LOG_LEVEL', def: 'info' },
+  'log.file': { env: 'DUCK_LOG_FILE', def: 'off' },
+}
+
+/** Legacy env names kept working because the shell scripts already use them. */
+const ENV_ALIAS = {
+  DUCK_ASKPASS: 'board.askpass',
+  DUCK_CONNECT_TIMEOUT: 'transport.connectTimeout',
+  HOST: 'board.host',
+  DUCK_SCRIPTS: 'transport.scriptsDir',
+}
+
+/** Extra keys that have no default but are still read from env. */
+const EXTRA_ENV = {
+  'transport.connectTimeout': { env: 'DUCK_CONNECT_TIMEOUT', def: 5, kind: 'int' },
+}
+
+const KEY_MAP = new Map()
+for (const [key, spec] of Object.entries(DEFAULTS)) {
+  KEY_MAP.set(key, spec)
+  if (spec.env) KEY_MAP.set(spec.env, { ...spec, _key: key })
+}
+for (const [key, spec] of Object.entries(EXTRA_ENV)) {
+  KEY_MAP.set(key, spec)
+  if (spec.env) KEY_MAP.set(spec.env, { ...spec, _key: key })
+}
+for (const [envName, key] of Object.entries(ENV_ALIAS)) {
+  const spec = KEY_MAP.get(key)
+  if (spec) KEY_MAP.set(envName, { ...spec, _key: key })
+}
+
+export const SECRET_RE = /(password|passwd|secret|token|apikey|api_key|llm\.key|askpass)$/i
+
+function coerce(spec, raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  const s = String(raw).trim()
+  switch (spec.kind) {
+    case 'int': {
+      const n = parseInt(s, 10)
+      return Number.isFinite(n) ? n : undefined
+    }
+    case 'float': {
+      const n = parseFloat(s)
+      return Number.isFinite(n) ? n : undefined
+    }
+    case 'bool':
+      return ['1', 'true', 'yes', 'on'].includes(s.toLowerCase())
+    case 'secret':
+      return s
+    default:
+      return s
+  }
+}
+
+/** Trivial .env reader (no dependency): KEY=value, # comments, optional export. */
+export function parseDotenv(text) {
+  const out = {}
+  for (const lineRaw of text.split(/\r?\n/)) {
+    const line = lineRaw.trim()
+    if (!line || line.startsWith('#')) continue
+    const m = /^(?:export\s+)?([A-Za-z0-9_.]+)[ \t]*=[ \t]*(.*)$/.exec(line)
+    if (!m) continue
+    let value = m[2]
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length > 1) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length > 1)
+    ) {
+      value = value.slice(1, -1)
+    }
+    out[m[1]] = value
+  }
+  return out
+}
+
+function configFilePath() {
+  return process.env.DUCK_AI_CONFIG || path.join(os.homedir(), '.config', 'duck-ai', 'config.json')
+}
+
+/**
+ * @param {{file?: Record<string,any>, env?: Record<string,string>, quiet?: boolean}} [opts]
+ */
+export function loadConfig(opts = {}) {
+  const env = opts.env ?? process.env
+  const values = {}
+  /** @type {Record<string, 'env'|'.env'|'config.json'|'default'>} */
+  const sources = {}
+
+  for (const [key, spec] of Object.entries(DEFAULTS)) {
+    values[key] = spec.def
+    sources[key] = 'default'
+  }
+  for (const [key, spec] of Object.entries(EXTRA_ENV)) {
+    if (!(key in values)) {
+      values[key] = spec.def
+      sources[key] = 'default'
+    }
+  }
+
+  const fileEnv = path.join(HERE, '..', '.env')
+  const dotenv = fs.existsSync(fileEnv) ? parseDotenv(fs.readFileSync(fileEnv, 'utf8')) : {}
+
+  let fileVals = opts.file
+  if (!fileVals && fs.existsSync(configFilePath())) {
+    try {
+      fileVals = JSON.parse(fs.readFileSync(configFilePath(), 'utf8'))
+    } catch (e) {
+      if (!opts.quiet) process.stderr.write(`config: cannot parse ${configFilePath()}: ${e.message}\n`)
+    }
+  }
+
+  const apply = (key, raw, source) => {
+    const spec = KEY_MAP.get(key)
+    if (!spec) return false
+    const v = coerce(spec, raw)
+    if (v === undefined) return false
+    const real = spec._key ?? key
+    values[real] = v
+    // Keep the exact variable/file key, not just the layer: a wrong volume that
+    // says "env:DUCKVOL" is fixable in one second, one that says "env" is not.
+    sources[real] = source === 'env' || source === '.env' ? `${source}:${key}` : source
+    return true
+  }
+
+  if (fileVals) for (const [k, v] of Object.entries(fileVals)) apply(k, v, 'config.json')
+  for (const [k, v] of Object.entries(dotenv)) apply(k, v, '.env')
+  for (const [k, v] of Object.entries(env)) apply(k, v, 'env')
+
+  const problems = validate({ values })
+  return { values, sources, problems }
+}
+
+/** Hard guardrails. A violation is a bug in the config, not a tuning opinion. */
+export function validate(cfg) {
+  const problems = []
+  const v = cfg.values
+  if (v['asr.minSilence'] < 0.35) {
+    problems.push(`asr.minSilence ${v['asr.minSilence']} < 0.35 (decision D6: the tail point cannot go below this)`)
+    v['asr.minSilence'] = 0.35
+  }
+  if (v['audio.volume'] <= 0 || v['audio.volume'] > 1) {
+    problems.push(`audio.volume ${v['audio.volume']} out of (0,1]; using 0.6`)
+    v['audio.volume'] = 0.6
+  }
+  if (!String(v['audio.boardDir']).startsWith('/run/')) {
+    problems.push(`audio.boardDir ${v['audio.boardDir']} is not under /run -- that would write to the SD card`)
+    v['audio.boardDir'] = '/run/user/1000/duck-ai'
+  }
+  if (!['off', 'grab', 'webrtc'].includes(String(v['camera.backend']))) {
+    problems.push(`camera.backend ${v['camera.backend']} invalid; using off`)
+    v['camera.backend'] = 'off'
+  }
+  if (String(v['log.file']) !== 'off') {
+    problems.push('log.file is forced off in this build (requirement F14: console only)')
+    v['log.file'] = 'off'
+  }
+  if (!/^https?:\/\//.test(String(v['llm.base']))) {
+    problems.push(`llm.base ${v['llm.base']} is not a URL`)
+  }
+  return problems
+}
+
+/** Config with secrets masked, ready for the boot dump. */
+export function redacted(cfg) {
+  const out = {}
+  for (const [k, val] of Object.entries(cfg.values)) {
+    const spec = KEY_MAP.get(k)
+    const isSecret = spec?.kind === 'secret' || SECRET_RE.test(k)
+    out[k] = isSecret ? (val ? '***' : '') : val
+  }
+  return out
+}
+
+/** Which config keys came from somewhere other than their default. */
+export const CONFIG_SOURCES = new Set(['env', '.env', 'config.json'])

@@ -1,0 +1,6 @@
+# Runtime state and secrets. There is deliberately NO logs/ entry here:
+# the server prints everything to the console and writes no log files (requirement F14).
+.env
+.state/
+node_modules/
+*.log

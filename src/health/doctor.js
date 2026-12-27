@@ -1,0 +1,122 @@
+/**
+ * `duck-ai doctor` -- eight read-only checks, in the order the plan fixed them.
+ *
+ * Nothing here writes to the board. In this build the server has no automated
+ * restart (decision D7: the operator starts it by hand), so doctor is also the
+ * single place to answer "is the venv / the model / the board still there after
+ * a sandbox restart". That makes it more important than a usual health check,
+ * which is why it is console-only and prints why each item failed.
+ */
+import { detectMic } from '../audio/mic.js'
+import { ARROW } from '../log.js'
+
+const OK = 'ok'
+const WARN = 'warn'
+const FAIL = 'fail'
+
+/**
+ * @param {import('../transport/pool.js').Board} board
+ * @param {import('../camera/capture.js').Camera} camera
+ * @param {{values: Record<string, any>}} cfg
+ * @param {import('../log.js').Logger} log
+ */
+export async function runDoctor(board, camera, cfg, log) {
+  const results = []
+  const v = cfg.values
+  const push = (name, status, note, extra = {}) => {
+    results.push({ name, status, note, ...extra })
+    log.log(status === OK ? 'info' : status === WARN ? 'warn' : 'error', `doctor.${name}`, { status, note, ...extra })
+  }
+
+  // 1. board reachability
+  const t0 = Date.now()
+  const probe = await board.exec('echo __DUCK_OK__', { label: 'doctor.probe', timeoutMs: 10_000 })
+  const reachable = probe.text.includes('__DUCK_OK__')
+  push('board.ssh', reachable ? OK : FAIL, reachable ? `round trip ${probe.ms}ms` : probe.text.slice(0, 80) || 'ssh failed')
+  if (!reachable) {
+    push('board.mic', WARN, 'skipped: board unreachable')
+    push('audio.keepalive', WARN, 'skipped')
+    push('audio.sink', WARN, 'skipped')
+    push('llm.endpoint', WARN, 'skipped')
+    push('workers', WARN, 'skipped')
+    push('servo.state', WARN, 'skipped')
+    push('camera.path', WARN, 'skipped')
+    return summarize(results)
+  }
+
+  // mux warm-up happens as a side effect of the check above; report the config.
+  push('transport.mux', v['transport.mux'] ? OK : WARN, `mux=${v['transport.mux'] ? 'on' : 'off'} ttl=${v['transport.cmTtl']}s`)
+
+  // 2. microphone: headset first, onboard fallback (F4)
+  const mic = await detectMic(board)
+  push(
+    'board.mic',
+    mic.mic === 'airpods' ? OK : mic.mic === 'onboard' ? WARN : FAIL,
+    mic.note,
+    { mic: mic.mic, bluez: mic.bluez || '-', onboard: mic.onboard || '-' },
+  )
+
+  // 3. SCO keepalive: without it the headset upstream goes silent after 2-3s.
+  // The bracket trick stops pgrep from matching the remote `bash -c` command line
+  // that contains this very pattern -- without it this check always said "running"
+  // even with nothing running, which is the worst possible kind of pass.
+  const ka = await board.exec(
+    "pgrep -af '[b]t_keepalive' | head -2; test -f /tmp/duck_bt_keep.pid && echo PIDFILE_PRESENT",
+    { label: 'doctor.keepalive' },
+  )
+  const kaOn = /bt_keepalive|PIDFILE_PRESENT/.test(ka.text)
+  push('audio.keepalive', kaOn ? OK : WARN, kaOn ? 'running' : 'not running (headset mic will die after ~3s)')
+
+  // 4. playback sink: the node id changes across wireplumber restarts, so we read
+  //    it instead of hard-coding it (B12: it was 36 this boot).
+  const RTD = 'export XDG_RUNTIME_DIR=/run/user/1000; '
+  // The default sink is marked with '*' in wpctl's Sinks block. Its id changes
+  // after every wireplumber restart (36 on this boot), which is exactly why the
+  // playback path reads it instead of hard-coding it (finding B12).
+  const sink = await board.exec(
+    RTD + `wpctl status 2>&1 | awk '/Sinks:/{f=1;next} /Sink endpoints:/{f=0} f' | head -4`,
+    { label: 'doctor.sink' },
+  )
+  const sinkId = /\*\s+(\d+)/.exec(sink.text.replace(/\r/g, ''))?.[1] ?? ''
+  push('audio.sink', sinkId ? OK : FAIL, `default_sink_node=${sinkId || 'none'} :: ${sink.text.replace(/\s+/g, ' ').trim().slice(0, 90)}`)
+
+  // 5. LLM endpoint
+  let llm = { status: WARN, note: '' }
+  try {
+    const ctl = new AbortController()
+    const timer = setTimeout(() => ctl.abort(), 4000)
+    const res = await fetch(String(v['llm.base']).replace(/\/$/, '') + '/models', { signal: ctl.signal })
+    clearTimeout(timer)
+    llm = res.ok
+      ? { status: OK, note: `HTTP ${res.status}` }
+      : { status: WARN, note: `HTTP ${res.status}` }
+  } catch (e) {
+    llm = { status: FAIL, note: `unreachable: ${e.name}` }
+  }
+  push('llm.endpoint', llm.status, `${llm.note} model=${v['llm.model']} reasoning=${v['llm.reasoning']}`)
+
+  // 6. python workers: ASR/TTS resident workers arrive with the voice loop.
+  push('workers', WARN, 'asr/tts workers not built yet (milestone M1/M2)')
+
+  // 7. servo state, reported only. Servo stays unpowered until the user says the
+  //    battery swap happened (decision D10).
+  const servo = await board.exec('robotctl system info 2>&1 | head -3', { label: 'doctor.servo' })
+  push(
+    'servo.state',
+    v['servo.enabled'] ? WARN : OK,
+    `servo.enabled=${v['servo.enabled'] ? '1 (movements allowed!)' : '0'} :: ${servo.text.replace(/\s+/g, ' ').slice(0, 90)}`,
+  )
+
+  // 8. camera path. A failure here is not fatal: the duck reports honestly that
+  //    its eyes are not connected instead of inventing a description.
+  const cam = await camera.health()
+  push('camera.path', cam.ok ? OK : WARN, `backend=${cam.backend} :: ${(cam.note || '').slice(0, 110)}`)
+
+  return summarize(results)
+}
+
+function summarize(results) {
+  const fails = results.filter((r) => r.status === FAIL)
+  const warns = results.filter((r) => r.status === WARN)
+  return { results, ok: fails.length === 0, fails: fails.length, warns: warns.length }
+}
