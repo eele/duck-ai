@@ -133,12 +133,15 @@ for (const pick of picks.list) {
     ttfa_eos: eos,
     overlap,
     gen_ms: turn.genMs,
+    first_delta_ms: turn.firstDeltaMs,
+    first_sentence_ms: turn.firstSentenceMs,
     sentences: turn.sentences,
     audio_s: turn.audioS,
   })
   console.log(
     `  #${String(rows.length).padStart(2)}  tts_final=${String(turn.ttfaMs).padStart(5)}ms  eos=${String(eos).padStart(5)}ms  ` +
-      `gen=${String(turn.genMs).padStart(5)}ms  sentences=${String(turn.sentences).padStart(2)}${overlap ? '  (轮次重叠,eos 作废)' : ''}  “${turn.text}”`,
+      `gen=${String(turn.genMs).padStart(5)}ms  首字=${String(turn.firstDeltaMs).padStart(5)}ms  ` +
+      `首句=${String(turn.firstSentenceMs).padStart(5)}ms  sentences=${String(turn.sentences).padStart(2)}${overlap ? '  (轮次重叠,eos 作废)' : ''}  “${turn.text}”`,
   )
 }
 
@@ -168,6 +171,13 @@ const stat = {
   ttfa_eos_p50: percentile(eoss, 50),
   ttfa_eos_p95: percentile(eoss, 95),
   ttfa_eos_max: eoss.length ? Math.max(...eoss) : -1,
+  // The tail question in one line: is the 10 s turn the model's first token, or our
+  // sentence splitter waiting for punctuation? Same units as ttfa, counted from the
+  // moment brain.say was handed the text.
+  first_delta_p50: percentile(rows.map((r) => r.first_delta_ms).filter((x) => x >= 0), 50),
+  first_delta_p95: percentile(rows.map((r) => r.first_delta_ms).filter((x) => x >= 0), 95),
+  first_sentence_p50: percentile(rows.map((r) => r.first_sentence_ms).filter((x) => x >= 0), 50),
+  first_sentence_p95: percentile(rows.map((r) => r.first_sentence_ms).filter((x) => x >= 0), 95),
   gen_p50: percentile(rows.map((r) => r.gen_ms), 50),
   targets: { p50_ms: 1600, p95_ms: 2600 },
   tts_mode: String(cfg.values['tts.mode']),

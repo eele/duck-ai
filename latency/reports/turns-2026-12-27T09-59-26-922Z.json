@@ -1,0 +1,108 @@
+{
+  "turns": 6,
+  "cold": {
+    "ttfa_final": 1909,
+    "gen_ms": 997
+  },
+  "warm_ttfa_final_p50": 943,
+  "warm_ttfa_final_p95": 1190,
+  "warm_ttfa_final_max": 1190,
+  "skipped": 2,
+  "errors": 0,
+  "ttfa_final_p50": 943,
+  "ttfa_final_p95": 1909,
+  "ttfa_final_max": 1909,
+  "ttfa_eos_p50": 3552,
+  "ttfa_eos_p95": 4423,
+  "ttfa_eos_max": 4423,
+  "first_delta_p50": 288,
+  "first_delta_p95": 440,
+  "first_sentence_p50": 451,
+  "first_sentence_p95": 770,
+  "gen_p50": 565,
+  "targets": {
+    "p50_ms": 1600,
+    "p95_ms": 2600
+  },
+  "tts_mode": "board",
+  "rows": [
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "给你一起发。",
+      "ttfa_final": 1909,
+      "ttfa_eos": 3998,
+      "overlap": false,
+      "gen_ms": 997,
+      "first_delta_ms": 440,
+      "first_sentence_ms": 770,
+      "sentences": 2,
+      "audio_s": 2.75
+    },
+    {
+      "file": "0001_t6.15-9.15_vadpad_我你对他们家人后行.wav",
+      "asked": "我你对他们家人后行",
+      "heard": "Me first name.",
+      "ttfa_final": 886,
+      "ttfa_eos": 3717,
+      "overlap": false,
+      "gen_ms": 414,
+      "first_delta_ms": 195,
+      "first_sentence_ms": 247,
+      "sentences": 2,
+      "audio_s": 2.39
+    },
+    {
+      "file": "0002_t13.25-17.15_vadpad_请你描述一下当前的环境.wav",
+      "asked": "请你描述一下当前的环境",
+      "heard": "The.",
+      "ttfa_final": 943,
+      "ttfa_eos": 4423,
+      "overlap": false,
+      "gen_ms": 565,
+      "first_delta_ms": 287,
+      "first_sentence_ms": 451,
+      "sentences": 1,
+      "audio_s": 3.57
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "你そ。",
+      "ttfa_final": 1190,
+      "ttfa_eos": 3552,
+      "overlap": false,
+      "gen_ms": 542,
+      "first_delta_ms": 320,
+      "first_sentence_ms": 542,
+      "sentences": 1,
+      "audio_s": 3.64
+    },
+    {
+      "file": "0003_t24.45-27.13_vadpad_这是什么颜色.wav",
+      "asked": "这是什么颜色",
+      "heard": "He.",
+      "ttfa_final": 887,
+      "ttfa_eos": 3275,
+      "overlap": false,
+      "gen_ms": 586,
+      "first_delta_ms": 370,
+      "first_sentence_ms": 423,
+      "sentences": 2,
+      "audio_s": 2.55
+    },
+    {
+      "file": "0001_t1.06-3.83_vadpad_今天天气怎么样嗯.wav",
+      "asked": "今天天气怎么样嗯",
+      "heard": "The.",
+      "ttfa_final": 954,
+      "ttfa_eos": 3543,
+      "overlap": false,
+      "gen_ms": 901,
+      "first_delta_ms": 288,
+      "first_sentence_ms": 455,
+      "sentences": 3,
+      "audio_s": 2.42
+    }
+  ]
+}

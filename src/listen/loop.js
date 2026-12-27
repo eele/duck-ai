@@ -125,13 +125,24 @@ export class VoiceLoop {
       heardAt,
       ttfaMs: firstAudioMs,
       sentences: result?.sentences?.length ?? 0,
-      genMs: result?.ms ?? -1,
+      // Generation time, not turn time: `ms` includes waiting for the duck to stop
+      // speaking, and logging it as gen_ms turned 4 s of audio into "slow model".
+      genMs: result?.gen_ms ?? result?.ms ?? -1,
+      firstDeltaMs: result?.first_delta_ms ?? -1,
+      firstSentenceMs: result?.first_sentence_ms ?? -1,
       turnMs: this.now() - t0,
       audioS: p?.audioS ?? -1,
       refineMs: p?.refineMs ?? -1,
     }
     this.turns.push(turn)
-    this.log?.info?.('loop.turn', { ttfa_ms: turn.ttfaMs, sentences: turn.sentences, gen_ms: turn.genMs, chars: turn.text.length })
+    this.log?.info?.('loop.turn', {
+      ttfa_ms: turn.ttfaMs,
+      sentences: turn.sentences,
+      gen_ms: turn.genMs,
+      first_delta_ms: turn.firstDeltaMs,
+      first_sentence_ms: turn.firstSentenceMs,
+      chars: turn.text.length,
+    })
     this.onTurn?.(turn)
     this._pending = null
     return turn

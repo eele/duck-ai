@@ -186,7 +186,12 @@ export class DuckBrain {
   _onEvent(event) {
     if (event?.type === 'message_update') {
       const inner = event.assistantMessageEvent
-      if (inner?.type === 'text_delta' && this.stream) this.stream.push(inner.delta ?? '')
+      if (inner?.type === 'text_delta' && this.stream) {
+        this.stream.push(inner.delta ?? '')
+        if (inner.delta?.length && this.turnTiming && this.turnTiming.firstDeltaMs < 0) {
+          this.turnTiming.firstDeltaMs = Date.now() - this.turnTiming.t0
+        }
+      }
       return
     }
     if (event?.type === 'turn_end' || event?.type === 'agent_end') {
@@ -204,6 +209,12 @@ export class DuckBrain {
   async say(userText, opts = {}) {
     const speak = opts.speak !== false
     const t0 = Date.now()
+    // Per-turn stopwatch. `first_delta` is when the model produced anything at all and
+    // `first_sentence` is when we had something we could start saying: the gap between
+    // them is the sentence-splitter's cost, the gap before `first_delta` is the model's.
+    // Without these two, "the tail is the LLM" was a guess about 10 s turns that could
+    // equally have been the splitter or the queue.
+    this.turnTiming = { t0, firstDeltaMs: -1, firstSentenceMs: -1 }
     this.turnSeq++
     this.turns++
     /** @type {string[]} */
@@ -223,6 +234,9 @@ export class DuckBrain {
         // that does not depend on the model behaving.
         if (this._capped) return
         sentences.push(s)
+        if (this.turnTiming && this.turnTiming.firstSentenceMs < 0) {
+          this.turnTiming.firstSentenceMs = Date.now() - this.turnTiming.t0
+        }
         opts.onSentence?.(s)
         if (speak) {
           this.speaker.start() // overlap: play while the rest is still being thought
@@ -266,6 +280,8 @@ export class DuckBrain {
       turn: this.turnSeq,
       sentences: sentences.length,
       gen_ms: genMs,
+      first_delta_ms: this.turnTiming?.firstDeltaMs ?? -1,
+      first_sentence_ms: this.turnTiming?.firstSentenceMs ?? -1,
       total_ms: Date.now() - t0,
       speak_ms: spokenMs,
       capped: this._capped,
@@ -274,6 +290,12 @@ export class DuckBrain {
       text: this.lastText,
       sentences,
       ms: Date.now() - t0,
+      // Generation only. Callers that log "gen_ms" from `ms` were including the wait
+      // for the duck to finish speaking, which made a 10 s turn look like a slow model
+      // when part of it was audio playing.
+      gen_ms: genMs,
+      first_delta_ms: this.turnTiming?.firstDeltaMs ?? -1,
+      first_sentence_ms: this.turnTiming?.firstSentenceMs ?? -1,
       spoken: speak && sentences.length > 0,
       truncated: this._capped,
     }
