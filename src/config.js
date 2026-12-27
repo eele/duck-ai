@@ -31,6 +31,10 @@ export const DEFAULTS = {
   'audio.mic': { env: 'DUCK_MIC', def: 'auto' },
   'audio.boardDir': { env: 'DUCK_BOARD_TMPFS_DIR', def: '/run/user/1000/duck-ai' },
   'audio.guardS': { env: 'DUCK_GUARD_S', def: 0.5, kind: 'float' },
+  // donald = synthesize and play; synth-only = synthesize only (--no-play, same
+  // cost minus the speaker, for latency runs); none = do not touch the board at
+  // all, which is how the model and the splitter get measured without audio.
+  'tts.mode': { env: 'DUCK_TTS_MODE', def: 'donald' },
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
 
   'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },
@@ -46,10 +50,24 @@ export const DEFAULTS = {
   'llm.temperature': { env: 'DUCK_LLM_TEMPERATURE', def: 0.3, kind: 'float' },
   'llm.reasoning': { env: 'DUCK_LLM_REASONING', def: 'none' },
   'llm.timeout': { env: 'DUCK_LLM_TIMEOUT', def: 20, kind: 'float' },
+  'llm.contextWindow': { env: 'DUCK_LLM_CONTEXT_WINDOW', def: 32768, kind: 'int' },
 
   'ctx.window': { env: 'DUCK_CTX_WINDOW', def: 6, kind: 'int' },
   'ctx.chars': { env: 'DUCK_CTX_CHARS', def: 300, kind: 'int' },
   'steer.mode': { env: 'DUCK_STEER_MODE', def: 'steer' },
+  // Extra stop words. The built-in two (暂停 / wait) are exact by design and are
+  // not configurable, because CER is 10.5% and fuzzy interrupts make the duck
+  // answer its own speaker.
+  'steer.aliases': { env: 'DUCK_STEER_ALIASES', def: [], kind: 'list' },
+
+  // Sentence-level early release (section 5.3): first cut after a boundary at
+  // >= firstMin chars, or after a comma once >= commaMin chars have arrived.
+  // Two thresholds on purpose: a full stop releases at >=4 chars, a comma only
+  // at >=8 (and only after >=12 have arrived) -- see textstream.js.
+  'speak.hardMin': { env: 'DUCK_SPEAK_HARD_MIN', def: 4, kind: 'int' },
+  'speak.firstMin': { env: 'DUCK_SPEAK_FIRST_MIN', def: 8, kind: 'int' },
+  'speak.commaMin': { env: 'DUCK_SPEAK_COMMA_MIN', def: 12, kind: 'int' },
+  'speak.maxChars': { env: 'DUCK_SPEAK_MAX_CHARS', def: 40, kind: 'int' },
 
   'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'off' },
   'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },
@@ -117,6 +135,9 @@ function coerce(spec, raw) {
       const n = parseFloat(s)
       return Number.isFinite(n) ? n : undefined
     }
+    case 'list':
+      // One env var holding several values: comma separated, empty means none.
+      return s.split(/[,，]/).map((x) => x.trim()).filter(Boolean)
     case 'bool':
       return ['1', 'true', 'yes', 'on'].includes(s.toLowerCase())
     case 'secret':

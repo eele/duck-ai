@@ -1,0 +1,272 @@
+/**
+ * The brain: pi-agent-core wired to the local endpoint and to the speaker.
+ *
+ * Two decisions are enforced here rather than left to the caller:
+ *
+ *   - thinking is switched off on the wire. The endpoint is a reasoning-capable
+ *     model and measured 0.54-0.82 s with thinking off against 4.3-18.8 s with it
+ *     on (requirement F3), and a 4-second pause in the middle of a spoken answer
+ *     is not a latency problem but a different product. pi-ai does not send the
+ *     Qwen switch, so the payload hook below adds both `reasoning_effort: null`
+ *     and `chat_template_kwargs.enable_thinking: false`.
+ *   - context is trimmed by count and by characters (level L1 of §8). The endpoint
+ *     has a small window and a spoken conversation never needs more than the last
+ *     few exchanges; growing history also slows first token, which is the number
+ *     we are actually optimising.
+ */
+import { Agent } from '@earendil-works/pi-agent-core'
+import { createModels, createProvider } from '@earendil-works/pi-ai'
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
+import { PERSONA, duckify, isStopWord } from './persona.js'
+import { SentenceStream } from './textstream.js'
+
+/**
+ * Describe the self-hosted endpoint as a pi-ai provider.
+ * The endpoint is plain internal HTTP with an empty key, so auth resolves to
+ * "configured" without any credential (a keyless local server, pi-ai's own case).
+ * @param {{values: Record<string, any>}} cfg
+ */
+export function buildModels({ values }) {
+  const base = String(values['llm.base']).replace(/\/$/, '')
+  const model = {
+    id: String(values['llm.model']),
+    name: String(values['llm.model']),
+    api: 'openai-completions',
+    provider: 'duck-local',
+    baseUrl: base,
+    // Images are accepted by this exact model (decision D1), which is why the
+    // vision path can reuse one endpoint instead of a second VLM service.
+    reasoning: false,
+    input: ['text', 'image'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: Number(values['llm.contextWindow'] || 32768),
+    maxTokens: Number(values['llm.maxTokens']),
+  }
+  // The transport requires a *non-empty* key string even though this server
+  // ignores the credential: an empty auth object fails with "No API key for
+  // provider". Whatever llm.key holds ("EMPTY" is the convention for these
+  // servers) is sent as a bearer token and discarded server-side.
+  const key = String(values['llm.key'] || 'EMPTY')
+  const provider = createProvider({
+    id: 'duck-local',
+    name: 'Duck local endpoint',
+    baseUrl: base,
+    auth: {
+      apiKey: {
+        name: 'Duck local endpoint',
+        resolve: async () => ({
+          auth: { apiKey: key },
+          // Never invent a key: with no configured value this endpoint still needs
+          // the placeholder, so resolution always succeeds by design.
+          source: 'duck-ai config (llm.key)',
+        }),
+      },
+    },
+    models: [model],
+    api: openAICompletionsApi(),
+  })
+  const models = createModels()
+  models.setProvider(provider)
+  return { models, model: models.getModel('duck-local', model.id) ?? model }
+}
+
+/**
+ * Level L1 context trim: last N exchanges, and never more than `maxChars`.
+ * Pure and cheap so it can run before every request (the plan budgets <5 ms).
+ * @param {Array<{role: string, content: any}>} messages
+ * @param {{keepTurns?: number, maxChars?: number}} [opts]
+ */
+export function trimContext(messages, opts = {}) {
+  const keepTurns = Math.max(1, Number(opts.keepTurns ?? 6))
+  const maxChars = Math.max(200, Number(opts.maxChars ?? 300))
+  const list = Array.isArray(messages) ? messages : []
+  // One "turn" is a user message plus its answer.
+  const kept = list.slice(-keepTurns * 2)
+  const size = (ms) =>
+    ms.reduce((n, m) => {
+      if (typeof m?.content === 'string') return n + m.content.length
+      if (Array.isArray(m?.content)) return n + m.content.reduce((k, p) => k + String(p?.text ?? '').length, 0)
+      return n
+    }, 0)
+  // Drop from the front until inside the budget, but always keep the newest pair
+  // even if it is oversized on its own -- cutting the message being answered
+  // would make the answer meaningless rather than cheaper.
+  let out = kept
+  while (out.length > 2 && size(out) > maxChars) out = out.slice(1)
+  return out
+}
+
+/**
+ * Which state messages are conversation. pi seeds the persona as a leading
+ * `system` message inside state.messages, so that role has to survive here: dropping
+ * it fails silently and looks, from outside, like the persona file was never read.
+ * Everything else (UI-only notifications, status rows, custom types) is not
+ * conversation and must not be sent.
+ * @param {Array<{role?: string}>} messages
+ */
+export function toLlmMessages(messages) {
+  const KEEP = ['system', 'user', 'assistant', 'toolResult']
+  return (Array.isArray(messages) ? messages : []).filter((m) => KEEP.includes(m?.role))
+}
+
+/**
+ * Outgoing payload fixups for this endpoint, as a pure function so the three
+ * quirks below are testable without a server.
+ * @param {Record<string, any>} values
+ */
+export function duckPayloadMutator(values) {
+  const maxTokens = Number(values['llm.maxTokens'])
+  return (payload) => {
+    if (!payload || typeof payload !== 'object') return undefined
+    const p = /** @type {Record<string, any>} */ (payload)
+    // 1. The endpoint is not a real OpenAI server: it wants max_tokens and
+    //    rejects max_completion_tokens.
+    if (p.max_completion_tokens !== undefined) {
+      p.max_tokens = p.max_tokens ?? p.max_completion_tokens
+      delete p.max_completion_tokens
+    }
+    p.max_tokens = p.max_tokens ?? maxTokens
+    // 2. Reasoning off, stated two ways because this server reads the Qwen-style
+    //    flag and ignores nothing else: 0.54-0.82s vs 4.3-18.8s measured.
+    p.reasoning_effort = null
+    p.chat_template_kwargs = { ...(p.chat_template_kwargs ?? {}), enable_thinking: false }
+    // 3. Streaming on: the whole point is to speak before the reply is finished.
+    p.stream = true
+    return p
+  }
+}
+
+export class DuckBrain {
+  /**
+   * @param {{values: Record<string, any>, log?: any, speaker: import('../speak/speaker.js').Speaker,
+   *          agent?: object, models?: any, model?: object}} deps
+   */
+  constructor({ values, log, speaker, agent, models, model }) {
+    this.values = values
+    this.log = log
+    this.speaker = speaker
+    /** @type {SentenceStream|null} */
+    this.stream = null
+    this.turnSeq = 0
+    this.lastText = ''
+    this.turns = 0
+
+    const built = models && model ? { models, model } : buildModels({ values })
+    this.models = built.models
+    this.model = built.model
+
+    this.agent =
+      agent ??
+      new Agent({
+        initialState: {
+          systemPrompt: PERSONA,
+          model: this.model,
+          thinkingLevel: 'off',
+          tools: [],
+        },
+        sessionId: `duck-${Date.now()}`,
+        // Keep the spoken window small (F11 config: ctx.window / ctx.chars).
+        transformContext: async (messages) =>
+          trimContext(messages, { keepTurns: Number(values['ctx.window']), maxChars: Number(values['ctx.chars']) }),
+        convertToLlm: toLlmMessages,
+        streamFn: (model, context, options) =>
+          this.models.streamSimple(model, context, {
+            ...options,
+            temperature: Number(this.values['llm.temperature']),
+            maxTokens: Number(this.values['llm.maxTokens']),
+            onPayload: duckPayloadMutator(this.values),
+          }),
+      })
+
+    this.agent.subscribe?.((event) => this._onEvent(event))
+  }
+
+  _onEvent(event) {
+    if (event?.type === 'message_update') {
+      const inner = event.assistantMessageEvent
+      if (inner?.type === 'text_delta' && this.stream) this.stream.push(inner.delta ?? '')
+      return
+    }
+    if (event?.type === 'turn_end' || event?.type === 'agent_end') {
+      // Nothing to do: prompt() resolving is the completion signal, and the
+      // sentence stream is flushed there, not here, so ordering stays sane.
+    }
+  }
+
+  /**
+   * Ask something and let the answer be spoken as it is produced.
+   * @param {string} userText
+   * @param {{speak?: boolean, onSentence?: (s: string) => void}} [opts]
+   * @returns {Promise<{text: string, sentences: string[], ms: number, spoken: boolean}>}
+   */
+  async say(userText, opts = {}) {
+    const speak = opts.speak !== false
+    const t0 = Date.now()
+    this.turnSeq++
+    this.turns++
+    /** @type {string[]} */
+    const sentences = []
+    this.stream = new SentenceStream({
+      transform: duckify,
+      hardMin: Number(this.values['speak.hardMin'] ?? 4),
+      firstMin: Number(this.values['speak.firstMin'] ?? 8),
+      commaMin: Number(this.values['speak.commaMin'] ?? 12),
+      maxChars: Number(this.values['speak.maxChars'] ?? 40),
+      log: this.log,
+      onSentence: (s) => {
+        sentences.push(s)
+        opts.onSentence?.(s)
+        if (speak) {
+          this.speaker.start() // overlap: play while the rest is still being thought
+          this.speaker.enqueue(s)
+        }
+      },
+    })
+    const startedAt = Date.now()
+    this.log?.req?.('brain.turn', { turn: this.turnSeq, chars: String(userText ?? '').length, speak })
+    try {
+      await this.agent.prompt(String(userText ?? ''))
+    } finally {
+      // A failed or aborted generation still has to flush what already streamed,
+      // otherwise the duck stops mid-word and the operator hears a truncation.
+      // end() reports the tail through onSentence like any other sentence, so the
+      // return value must NOT be enqueued again -- that would say it twice.
+      this.stream.end()
+      this.stream = null
+    }
+    this.lastText = sentences.join('')
+    const genMs = Date.now() - startedAt
+    let spokenMs = -1
+    if (speak && sentences.length) {
+      await this.speaker.idle()
+      spokenMs = Date.now() - t0
+    }
+    this.log?.res?.('brain.turn', { turn: this.turnSeq, sentences: sentences.length, gen_ms: genMs, total_ms: Date.now() - t0, speak_ms: spokenMs })
+    return { text: this.lastText, sentences, ms: Date.now() - t0, spoken: speak && sentences.length > 0 }
+  }
+
+  /**
+   * Steer + local stop (decision D3): silence the duck now, then hand the new
+   * instruction to the agent. The stop word itself is never spoken about.
+   * @param {string} text
+   */
+  async interrupt(text, extraAliases) {
+    const stop = isStopWord(text, extraAliases ?? (this.values['steer.aliases'] ?? []).filter(Boolean))
+    const dropped = await this.speaker.stopAll()
+    this.log?.info?.('brain.interrupt', { stop_word: stop, dropped: dropped.dropped })
+    return { stopWord: stop, dropped: dropped.dropped }
+  }
+
+  async abort() {
+    try {
+      await this.agent.abort?.()
+    } catch (e) {
+      this.log?.warn?.('brain.abort.failed', { err: String(e?.message ?? e) })
+    }
+    return this.speaker.stopAll()
+  }
+
+  stats() {
+    return { turns: this.turns, model: this.model?.id, ...this.speaker.stats() }
+  }
+}

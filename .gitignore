@@ -4,3 +4,6 @@
 .state/
 node_modules/
 *.log
+
+# local probes, not part of the package
+scratch/

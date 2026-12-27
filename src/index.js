@@ -11,9 +11,6 @@
  * Subcommands that are not implemented yet exit with a code and say so instead of
  * pretending: an early exit is honest, a stub that returns success is not.
  */
-import { spawn } from 'node:child_process'
-import path from 'node:path'
-import fs from 'node:fs'
 import { loadConfig, redacted, CONFIG_SOURCES } from './config.js'
 import { Logger } from './log.js'
 import { Board } from './transport/pool.js'
@@ -21,12 +18,16 @@ import { Camera } from './camera/capture.js'
 import { runDoctor } from './health/doctor.js'
 import { LlmClient, SYSTEM_PROMPT } from './llm/client.js'
 import { detectMic } from './audio/mic.js'
+import { Speaker } from './speak/speaker.js'
+import { makeHostPlayer } from './speak/hostTts.js'
+import { DuckBrain } from './agent/brain.js'
 
 const HELP = `duck-ai -- the talking duck's brain
 
   duck-ai doctor            eight read-only checks (board, mic, SCO, sink, LLM, workers, servo, camera)
-  duck-ai say "<text>"      speak through the existing host TTS path (warm-up 3-6s, see B17)
-  duck-ai look [question]   grab a frame and describe it (needs DUCK_CAMERA_BACKEND != off)
+  duck-ai say "<text>"      speak one line through the queue (warm-up 3-6s, see B17)
+  duck-ai chat "<text>"     ask the brain and speak the answer as it streams (M1)
+  duck-ai look [question]   grab a frame and describe it (needs a camera backend)
   duck-ai ask "<text>"      one question to the LLM, printed to console, no voice
   duck-ai status            effective config + mic + mux summary
   duck-ai start             the full voice loop (milestone M2 -- reports what is missing)
@@ -87,8 +88,26 @@ async function main(argv) {
       const text = args.join(' ')
       if (!text) { log.error('cli.usage', { hint: 'duck-ai say "<text>"' }); return 2 }
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
-      const rc = await speakViaHostScript(text, cfg, log)
-      return rc
+      // One-shot speech through the same queue the voice loop uses, so what the
+      // operator tests here is the thing that runs in service (minus the model).
+      const speaker = makeSpeaker(cfg, board, log)
+      speaker.start()
+      speaker.enqueue(text)
+      await speaker.idle()
+      log.info('cli.say.done', speaker.stats())
+      return speaker.stats().played > 0 ? 0 : 5
+    }
+
+    case 'chat': {
+      const text = args.join(' ')
+      if (!text) { log.error('cli.usage', { hint: 'duck-ai chat "<text>"' }); return 2 }
+      log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
+      const speaker = makeSpeaker(cfg, board, log)
+      const brain = new DuckBrain({ values: cfg.values, log, speaker })
+      const r = await brain.say(text)
+      process.stdout.write(`${r.text}\n`)
+      log.info('cli.chat.done', { sentences: r.sentences.length, ms: r.ms, ...brain.stats() })
+      return r.sentences.length ? 0 : 6
     }
 
     case 'look': {
@@ -115,9 +134,9 @@ async function main(argv) {
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
       const r = await runDoctor(board, camera, cfg, log)
       log.error('start.not_ready', {
-        missing: 'asr worker (M1) and turn loop (M2)',
+        missing: 'asr worker (M1 listening side) and the turn loop (M2)',
         doctor_ok: r.ok,
-        hint: 'M0 ships transport/health/CLI only; the voice loop arrives in M1/M2',
+        hint: 'use `duck-ai chat "..."` for the text loop; the microphone loop arrives in M2',
       })
       return 3
     }
@@ -142,31 +161,13 @@ async function main(argv) {
 }
 
 /**
- * M0 playback path: reuse speak/scripts/run_donald.sh instead of a new synth.
- * It measures 3-6s for the first utterance (piper model load + one-time
- * /root/.config dir creation, see B17); a resident worker removes that in M1.
- * The script is pure ASCII and expects to be called with `bash` because files on
- * the C: mount have no executable bit.
+ * Speech pipeline for one-shot commands: host TTS player behind the sentence
+ * queue. Kept in one place because the guard window and the stop semantics must be
+ * identical whether a human typed the text or the model produced it.
  */
-function speakViaHostScript(text, cfg, log) {
-  const dir = process.env.DUCK_PKG_DIR || path.resolve(process.cwd(), '..')
-  const script = path.join(dir, 'speak', 'scripts', 'run_donald.sh')
-  if (!fs.existsSync(script)) {
-    log.error('tts.script_missing', { script, hint: 'set DUCK_PKG_DIR to the duck package root' })
-    return Promise.resolve(4)
-  }
-  log.req('tts.speak', { chars: text.length, vol: cfg.values['audio.volume'], engine: 'run_donald.sh' })
-  return new Promise((resolve) => {
-    const t0 = Date.now()
-    const child = spawn('bash', [script, '-t', text, '--vol', String(cfg.values['audio.volume'])], {
-      stdio: ['ignore', 'inherit', 'inherit'],
-      env: process.env,
-    })
-    child.on('close', (code) => {
-      log.res('tts.speak', { ms: Date.now() - t0, exit: code })
-      resolve(code ?? 1)
-    })
-  })
+function makeSpeaker(cfg, board, log) {
+  const player = makeHostPlayer(cfg, { board })
+  return new Speaker({ player, log, guardS: Number(cfg.values['audio.guardS']) })
 }
 
 main(process.argv.slice(2)).then(

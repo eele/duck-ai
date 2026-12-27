@@ -1,0 +1,315 @@
+/**
+ * M1 acceptance tests: pi event stream -> spoken sentences.
+ *
+ * The plan asked for fifteen segmentation cases including mixed Chinese/English,
+ * punctuation-only text and runaways with no punctuation at all. Those are here,
+ * plus the persona word filter, the exact stop word, the context trim and the
+ * playback queue -- all with no board, no network and no model.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { SentenceStream, cutSentence, speakable, isVocal, SENTENCE_END } from '../src/agent/textstream.js'
+import { PERSONA, duckify, dejargon, isStopWord } from '../src/agent/persona.js'
+import { trimContext, duckPayloadMutator, toLlmMessages } from '../src/agent/brain.js'
+import { Speaker } from '../src/speak/speaker.js'
+import { DEFAULTS } from '../src/config.js'
+
+const OPTS = { hardMin: 4, firstMin: 8, commaMin: 12, maxChars: 40 }
+
+/** Feed a stream in fixed-size deltas, the way a token stream actually arrives. */
+function collect(chunks, opts = {}) {
+  const got = []
+  const s = new SentenceStream({ ...OPTS, onSentence: (x) => got.push(x), ...opts })
+  for (const c of chunks) s.push(c)
+  // end() notifies onSentence like any other release, so `got` already holds the
+  // tail -- appending s.end()'s return value here would double-count it.
+  s.end()
+  return { got, stream: s }
+}
+
+// --- the fifteen segmentation cases ------------------------------------------
+
+test('1. two plain chinese sentences split at the full stop', () => {
+  const { got } = collect(['今天天气很好。我们出去走走吧。'])
+  assert.deepEqual(got, ['今天天气很好。', '我们出去走走吧。'])
+})
+
+test('2. a two-character first sentence is held, not squeaked out', () => {
+  const { got } = collect(['好的。'])
+  assert.deepEqual(got, ['好的。'], 'end() flushes it; it must not become a 2-char utterance on its own')
+  const held = new SentenceStream({ ...OPTS })
+  assert.deepEqual(held.push('好的。'), [], 'below firstMin the boundary alone must not release')
+})
+
+test('3. mixed chinese and english splits on both punctuation kinds', () => {
+  const { got } = collect(['The duck is hungry. 我想吃鱼。'])
+  assert.deepEqual(got, ['The duck is hungry.', '我想吃鱼。'])
+})
+
+test('4. an ascii dot inside a version number is not a sentence end', () => {
+  const { got } = collect(['模型是 v1.6 版本，温度是 0.3 度。'])
+  assert.equal(got.length, 1, 'v1.6 and 0.3 must survive as one utterance')
+  assert.match(got[0], /v1\.6/)
+  assert.match(got[0], /0\.3/)
+})
+
+test('5. punctuation-only text is dropped, not synthesised', () => {
+  const { got, stream } = collect(['。。。！\n'])
+  assert.deepEqual(got, [])
+  assert.ok(stream.dropped >= 1)
+})
+
+test('6. emoji-only text is dropped', () => {
+  const { got, stream } = collect(['👍🎉'])
+  assert.deepEqual(got, [])
+  assert.ok(stream.dropped >= 1)
+})
+
+test('7. markdown decoration never reaches the speaker', () => {
+  assert.equal(speakable('**很好的想法**！'), '很好的想法！')
+  assert.equal(speakable('- 第一行\n- 第二行'), '第一行 第二行')
+  assert.equal(speakable('见 [文档](http://x.y)'), '见 文档')
+  assert.equal(speakable('代码 `foo` 和 ```block```'), '代码 foo 和')
+})
+
+test('8. a runaway without punctuation is cut at maxChars', () => {
+  const { got, stream } = collect(['啊'.repeat(50)])
+  assert.ok(got[0].length >= 20 && got[0].length <= OPTS.maxChars, `cut at ${got[0].length}`)
+  const total = got.reduce((n, s) => n + s.length, 0) + stream.buffered.length
+  assert.equal(total, 50, 'a hard cut may not lose characters')
+})
+
+test('9. a runaway with a comma is cut at the comma, not mid-phrase', () => {
+  const text = '一'.repeat(30) + '，' + '二'.repeat(20)
+  const cut = cutSentence(text, { ...OPTS, first: true })
+  assert.equal(cut.sentence.endsWith('，'), true)
+  assert.equal(cut.sentence.length, 31)
+})
+
+test('10. the first release may use a comma once enough text has arrived', () => {
+  // No full stop anywhere: without the comma rule the duck would sit silent
+  // until the model finished, which is the TTFA failure this exists to avoid.
+  const { got } = collect(['我今天去了一个很大的公园，里面真的有很多很多鸭子'])
+  assert.equal(got[0], '我今天去了一个很大的公园，', 'starts speaking at the comma instead of waiting for the period')
+})
+
+test('11. an unfinished reply is flushed at the end, exactly once', () => {
+  const got = []
+  const s = new SentenceStream({ ...OPTS, onSentence: (x) => got.push(x) })
+  assert.deepEqual(s.push('这句话没有说完'), [])
+  assert.deepEqual(s.end(), ['这句话没有说完'])
+  assert.deepEqual(got, ['这句话没有说完'], 'the tail must not be delivered twice')
+})
+
+test('12. one character at a time gives the same sentences as one big delta', () => {
+  const text = '第一句话挺长的哦。第二句也差不多长。第三句短。'
+  const whole = collect([text]).got
+  const drip = collect(text.split('')).got
+  assert.deepEqual(drip, whole)
+  assert.equal(drip.length, 3)
+})
+
+test('13. nothing is released after the stream closed', () => {
+  const s = new SentenceStream({ ...OPTS })
+  s.end()
+  assert.deepEqual(s.push('后来的话。'), [])
+})
+
+test('14. every released sentence fits the speakable budget', () => {
+  const text = '这句话非常非常长。'.repeat(20)
+  const { got } = collect([text])
+  assert.ok(got.length >= 5)
+  for (const s of got) assert.ok(s.length <= OPTS.maxChars + 2, `too long: ${s.length}`)
+})
+
+test('15. the camera word is replaced at the exit, whatever the model said', () => {
+  const { got } = collect(['我用摄像头看一下前面。My camera sees a cup.'])
+  assert.equal(got.some((s) => /摄像头/.test(s)), false)
+  assert.equal(got.some((s) => /camera/i.test(s)), false)
+  assert.match(got[0], /我的眼睛/)
+  assert.match(got[1], /eyes/)
+})
+
+test('16. the callback carries the sentence index and the elapsed time', () => {
+  const seen = []
+  const s = new SentenceStream({ ...OPTS, onSentence: (x, meta) => seen.push([x, meta.index]) })
+  s.push('第一句说完了。第二句也说完了。')
+  assert.deepEqual(seen.map((x) => x[1]), [1, 2])
+})
+
+test('17. the boundary set excludes the colon-heavy english period in URLs', () => {
+  assert.equal(SENTENCE_END.test('.'), false)
+  assert.equal(SENTENCE_END.test('。'), true)
+  assert.equal(SENTENCE_END.test('；'), true)
+})
+
+// --- persona and filters ----------------------------------------------------
+
+test('persona forbids the words that would break the illusion', () => {
+  assert.match(PERSONA, /永远不说"摄像头"/)
+  assert.match(PERSONA, /我的眼睛/)
+  assert.match(PERSONA, /眼睛不通/)
+  assert.match(PERSONA, /不超过三句/)
+})
+
+test('duckify covers both languages and collapses its own doubling', () => {
+  assert.equal(duckify('我的摄像头坏了'), '我的眼睛坏了')
+  assert.equal(duckify('我的我的眼睛'), '我的眼睛')
+  assert.match(duckify('Camera is blocked'), /Eyes is blocked/)
+  assert.doesNotMatch(duckify('cameraman'), /eyesman/)
+})
+
+test('dejargon softens backend words', () => {
+  assert.doesNotMatch(dejargon('token 用完了'), /token/)
+  assert.doesNotMatch(dejargon('分辨率是 640'), /分辨率/)
+})
+
+test('stop word is exact, not fuzzy (CER is 10.5%)', () => {
+  assert.equal(isStopWord('暂停'), true)
+  assert.equal(isStopWord(' 暂停 。'), true)
+  assert.equal(isStopWord('WAIT'), true)
+  assert.equal(isStopWord('暂定'), false, 'a near-miss at 10.5% CER must not interrupt')
+  assert.equal(isStopWord('站停'), false)
+  assert.equal(isStopWord(''), false)
+  assert.equal(isStopWord('停下', ['停下']), true, 'extra aliases come from config')
+  assert.equal(isStopWord('停下'), false, 'and are not hard-coded')
+})
+
+test('isVocal rejects what a speaker can only whisper', () => {
+  assert.equal(isVocal('。。。'), false)
+  assert.equal(isVocal('👍'), false)
+  assert.equal(isVocal('嘎'), true)
+  assert.equal(isVocal('A'), true)
+})
+
+// --- context trim (level L1) ------------------------------------------------
+
+test('trimContext keeps the last exchanges and respects the char budget', () => {
+  const msgs = []
+  for (let i = 0; i < 12; i++) msgs.push({ role: 'user', content: `第${i}问${'x'.repeat(60)}` }, { role: 'assistant', content: `第${i}答` })
+  const trimmed = trimContext(msgs, { keepTurns: 3, maxChars: 300 })
+  assert.ok(trimmed.length <= 6)
+  assert.equal(trimmed.at(-1).content, '第11答')
+  assert.ok(trimmed.length >= 2)
+})
+
+test('trimContext never cuts the message currently being answered', () => {
+  const huge = [{ role: 'user', content: 'y'.repeat(5000) }, { role: 'assistant', content: 'ok' }]
+  assert.equal(trimContext(huge, { keepTurns: 1, maxChars: 200 }).length, 2)
+  assert.deepEqual(trimContext([], { keepTurns: 2 }), [])
+})
+
+// --- payload fixups ---------------------------------------------------------
+
+test('payload keeps max_tokens, kills reasoning, turns streaming on', () => {
+  const mut = duckPayloadMutator({ 'llm.maxTokens': 96 })
+  const out = mut({ max_completion_tokens: 128, messages: [] })
+  assert.equal(out.max_completion_tokens, undefined, 'the endpoint rejects the newer parameter name')
+  assert.equal(out.max_tokens, 128, 'an explicit value from pi-ai wins over our default')
+  assert.equal(out.reasoning_effort, null)
+  assert.equal(out.chat_template_kwargs.enable_thinking, false)
+  assert.equal(out.stream, true)
+  assert.equal(mut(null), undefined, 'non-objects are left alone')
+  assert.equal(mut(42), undefined)
+  assert.equal(mut({}).max_tokens, 96)
+})
+
+test('the persona message survives the conversion to LLM messages', () => {
+  // Regression: an over-narrow role filter silently deleted the system message and
+  // the duck answered as a generic assistant instead of as the duck.
+  const msgs = [
+    { role: 'system', content: PERSONA },
+    { role: 'user', content: '你是谁' },
+    { role: 'assistant', content: '我是鸭' },
+    { role: 'notification', content: 'ui only' },
+    { role: 'toolResult', content: 'ok' },
+    undefined,
+  ]
+  const kept = toLlmMessages(msgs)
+  assert.equal(kept.length, 4)
+  assert.equal(kept[0].role, 'system', 'the persona must be the first message sent')
+  assert.equal(kept.some((m) => m?.role === 'notification'), false)
+  assert.deepEqual(toLlmMessages(undefined), [])
+})
+
+// --- playback queue ---------------------------------------------------------
+
+const fakePlayer = (delayMs = 5) => {
+  const played = []
+  let aborts = 0
+  return {
+    played,
+    get aborts() {
+      return aborts
+    },
+    async play(text) {
+      await new Promise((r) => setTimeout(r, delayMs))
+      played.push(text)
+      return { ok: true, ms: delayMs }
+    },
+    async abort() {
+      aborts++
+    },
+  }
+}
+
+test('speaker plays in order and reports first audio', async () => {
+  const player = fakePlayer(5)
+  const sp = new Speaker({ player, guardS: 0.05 })
+  sp.start()
+  for (const s of ['第一句。', '第二句。', '第三句。']) sp.enqueue(s)
+  await sp.idle()
+  assert.deepEqual(player.played, ['第一句。', '第二句。', '第三句。'])
+  assert.ok(sp.firstAudioMs >= 0)
+  assert.equal(sp.stats().played, 3)
+  assert.ok(sp.guardUntil > Date.now() - 1000, 'the mic guard window must be armed after speech')
+})
+
+test('whitespace is not speech and an overrun queue drops instead of growing', () => {
+  // A player whose promise never settles stands in for the duck talking at length,
+  // which is exactly when the model can outrun the speaker.
+  const started = []
+  const sp = new Speaker({ player: { async play(t) { started.push(t); return await new Promise(() => {}) } }, maxQueue: 2 })
+  assert.equal(sp.enqueue('   '), false, 'blank sentences must not cost a synthesis call')
+  assert.equal(sp.enqueue('一'), true, 'taken by the drain loop immediately')
+  assert.equal(sp.enqueue('二'), true)
+  assert.equal(sp.enqueue('三'), true)
+  assert.equal(sp.enqueue('四'), false, 'the queue must stay bounded while the speaker is busy')
+  assert.equal(sp.stats().dropped, 1)
+})
+
+test('sentences enqueued after start() still play (the loop restarts)', async () => {
+  // Regression: start() before the first sentence used to leave the queue with no
+  // drainer, and idle() waited forever.
+  const played = []
+  const sp = new Speaker({ player: { async play(t) { played.push(t); return { ok: true, ms: 1 } } }, guardS: 0 })
+  sp.start()
+  sp.enqueue('第一句。')
+  sp.enqueue('第二句。')
+  await Promise.race([
+    sp.idle(),
+    new Promise((_, rej) => setTimeout(() => rej(new Error('idle never resolved')), 1500)),
+  ])
+  assert.deepEqual(played, ['第一句。', '第二句。'])
+  assert.ok(sp.firstAudioMs >= 0)
+})
+
+test('stopAll clears the queue, kills the utterance in flight and keeps the guard', async () => {
+  const player = fakePlayer(20)
+  const sp = new Speaker({ player, guardS: 0.2 })
+  sp.start()
+  sp.enqueue('正在说的。')
+  sp.enqueue('还没排上的。')
+  sp.enqueue('也排不上。')
+  await new Promise((r) => setTimeout(r, 5))
+  const { dropped } = await sp.stopAll()
+  assert.equal(dropped, 2)
+  assert.equal(player.aborts, 1)
+  assert.ok(sp.guardUntil > Date.now(), 'after a stop the mic still needs its rest, or the stop echoes')
+  await sp.idle()
+  assert.equal(player.played.length, 1, 'only the sentence that had already started gets spoken')
+})
+
+test('speaker requires a player', () => {
+  assert.throws(() => new Speaker({}), /player/)
+})
