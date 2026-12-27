@@ -16,13 +16,14 @@
  *   - mediad holds /dev/video0 (rkisp_mainpath) exclusively while running, so a
  *     plain v4l2 grab fails with EBUSY while it is up.
  *
- * Consequence: a capture is either invasive (backend `grab`: stop mediad, grab
- * one frame, start mediad -- which briefly drops the vendor remote view) or a
- * WebRTC consumer (backend `webrtc`, the non-invasive target, lands in M4).
- * The default is therefore `off`: the duck says honestly that its eyes are not
- * connected instead of silently restarting a vendor service.
+ * Consequence: the chosen path is a WebRTC consumer (backend `webrtc`, decision
+ * D2', media plane in M4). `grab` stays as a manual emergency tool -- it stops
+ * mediad, so it briefly drops the vendor remote view -- and no automatic path uses
+ * it. The default is `off`: the duck says honestly that its eyes are not connected
+ * instead of silently restarting a vendor service.
  */
 import { uyvyToRgb, resizeRgb, rgbToPng } from './codec.js'
+import { SignallingClient, signallingUrl } from './signalling.js'
 import zlib from 'node:zlib'
 
 const FRAME_W = 640
@@ -59,7 +60,9 @@ export class Camera {
       return { ok: false, backend: 'off', ms: Date.now() - t0, reason: 'no capture backend enabled (DUCK_CAMERA_BACKEND=off)' }
     }
     if (this.backend === 'webrtc') {
-      return { ok: false, backend: 'webrtc', ms: Date.now() - t0, reason: 'webrtc backend not implemented yet (milestone M4)' }
+      // Honest and specific: the signalling half works (doctor probes it), the media
+      // half (ICE/DTLS/SRTP + H.264) is the M4 work item.
+      return { ok: false, backend: 'webrtc', ms: Date.now() - t0, reason: 'signalling works, media plane (ICE/DTLS/SRTP + H.264 decode) lands in milestone M4' }
     }
     if (this.backend === 'grab') {
       const r = await this._grabByRestart(req)
@@ -111,17 +114,51 @@ export class Camera {
     return { ok: true, png, width: small.width, height: small.height, backend: 'grab', ms: Date.now() - t0 }
   }
 
-  /** One-frame capability check for `doctor`; never fatal. */
+  /**
+   * Read-only signalling handshake against mediad (decision D2'). It stops at the
+   * offer and never answers, so it cannot disturb the vendor viewer -- which is the
+   * whole reason the camera path may be probed at any moment, including while
+   * somebody is watching the duck through the official page.
+   * @returns {Promise<{ok: boolean, producer?: any, offer?: any, reason?: string, ms: number}>}
+   */
+  async probeSignalling({ reuse = true } = {}) {
+    if (reuse && this.signalProbe) return this.signalProbe
+    const host = String(this.cfg['board.host'] || '')
+    const url = signallingUrl(host, Number(this.cfg['camera.signalPort'] || 8443))
+    const client = new SignallingClient({ url, log: this.log, timeoutMs: Math.round(Number(this.cfg['camera.signalTimeout'] || 8) * 1000) })
+    const r = await client.probe()
+    this.signalProbe = r
+    return r
+  }
+
+  /** Capability check for `doctor`; never fatal. */
   async health() {
-    if (this.backend === 'off') return { ok: false, backend: 'off', note: 'disabled by config' }
-    if (this.backend === 'webrtc') return { ok: false, backend: 'webrtc', note: 'not implemented (M4)' }
-    const who = await this.board.exec('ls -l /dev/video0 2>&1 | head -1', { label: 'camera.dev' })
-    const listener = await this.board.exec('ss -tlnp 2>/dev/null | grep -c ":8443"', { label: 'camera.webrtc-port' })
+    const p = await this.probeSignalling()
+    if (!p.ok) {
+      // `summary` stays for humans, `fields` for the console renderer: one long
+      // string gets clipped, structured fields never do.
+      return { ok: false, backend: this.backend, summary: `signalling: ${p.reason}`, fields: { reason: p.reason, detail: p.errorDetail ?? '', ms: p.ms } }
+    }
+    const meta = p.producer?.meta ?? {}
+    const lan = (p.offer?.candidates ?? []).find((c) => c.protocol === 'UDP' && !/^127\./.test(c.address))
+    const fields = {
+      producer: meta.name ?? '?',
+      release: meta.release ?? '?',
+      api: `v${meta.api_version ?? '?'}`,
+      codec: p.offer?.preferredVideoEncoding ?? 'none',
+      pt: p.offer?.preferredVideoPt ?? '-',
+      pli: (p.offer?.videoFeedback ?? []).includes('nack pli'),
+      lan: lan ? `${lan.address}:${lan.port}` : 'NONE',
+      dc: p.offer?.hasDatachannel ? 'yes' : 'no',
+      ms: p.ms,
+    }
+    // A consumer that cannot reach a non-loopback candidate could never connect,
+    // which is the one fact that decides whether M4 is worth building at all.
     return {
-      ok: false,
+      ok: this.backend === 'webrtc',
       backend: this.backend,
-      note: `mediad holds /dev/video0; :8443 listeners=${listener.text}`,
-      dev: who.text.slice(0, 80),
+      summary: lan ? 'signalling healthy, media plane pending (M4)' : 'signalling healthy but NO LAN candidate: remote consumer impossible',
+      fields,
     }
   }
 }

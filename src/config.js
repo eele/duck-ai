@@ -55,6 +55,9 @@ export const DEFAULTS = {
   'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },
   'camera.jpegQuality': { env: 'DUCK_CAMERA_JPEG_Q', def: 80, kind: 'int' },
   'camera.cropZoom': { env: 'DUCK_CAMERA_CROP', def: 1, kind: 'int' },
+  // mediad's signalling is plain ws on 8443 (not wss): see src/camera/signalling.js.
+  'camera.signalPort': { env: 'DUCK_CAMERA_SIGNAL_PORT', def: 8443, kind: 'int' },
+  'camera.signalTimeout': { env: 'DUCK_CAMERA_SIGNAL_TIMEOUT', def: 8, kind: 'float' },
 
   'servo.enabled': { env: 'DUCK_SERVO_ENABLED', def: false, kind: 'bool' },
   'servo.bus': { env: 'DUCK_SERVO_BUS', def: 3, kind: 'int' },

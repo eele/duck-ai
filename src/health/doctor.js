@@ -110,7 +110,7 @@ export async function runDoctor(board, camera, cfg, log) {
   // 8. camera path. A failure here is not fatal: the duck reports honestly that
   //    its eyes are not connected instead of inventing a description.
   const cam = await camera.health()
-  push('camera.path', cam.ok ? OK : WARN, `backend=${cam.backend} :: ${(cam.note || '').slice(0, 110)}`)
+  push('camera.path', cam.ok ? OK : WARN, `${cam.backend}: ${cam.summary}`, cam.fields ?? {})
 
   return summarize(results)
 }
