@@ -17,7 +17,7 @@
 import { Agent } from '@earendil-works/pi-agent-core'
 import { createModels, createProvider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
-import { PERSONA, duckify, isStopWord, detectLang, langDirective } from './persona.js'
+import { PERSONA, duckify, isStopWord, detectLang, langDirective, visionDirective, wantsLook } from './persona.js'
 import { SentenceStream } from './textstream.js'
 
 /**
@@ -167,7 +167,7 @@ export class DuckBrain {
    * @param {{values: Record<string, any>, log?: any, speaker: import('../speak/speaker.js').Speaker,
    *          agent?: object, models?: any, model?: object}} deps
    */
-  constructor({ values, log, speaker, agent, models, model }) {
+  constructor({ values, log, speaker, agent, models, model, camera }) {
     this.values = values
     this.log = log
     this.speaker = speaker
@@ -182,6 +182,10 @@ export class DuckBrain {
     this.answerLang = 'zh'
     /** Answers that came back in the wrong language. A count, not a fix. */
     this.langMismatch = 0
+    /** @type {''|'seen'|'failed'} what the model is told about its eyes this turn */
+    this.visionState = ''
+    /** @type {{grab: (req?: object) => Promise<any>}|null} the duck's eyes, when wired up */
+    this.camera = camera ?? null
 
     const built = models && model ? { models, model } : buildModels({ values })
     this.models = built.models
@@ -197,23 +201,12 @@ export class DuckBrain {
           tools: [],
         },
         sessionId: `duck-${Date.now()}`,
-        // Keep the spoken window small (F11 config: ctx.window / ctx.chars).
-        transformContext: async (messages) => {
-          // §5.5 trimming first, then the per-turn language directive (F5) -- and the
-          // directive goes in as a `system` message, which trimContext now never drops.
-          // It lives here rather than in the persona because the persona is built once
-          // for the session, and because appending it to the user message would leave it
-          // in the conversation history forever.
-          const kept = trimContext(messages, {
-            keepTurns: Number(values['ctx.window']),
-            maxChars: Number(values['ctx.chars']),
-          })
-          // `hintSpent` is decided in say(), not here: this hook only runs on the real
-          // Agent path, and a fake-agent test would then never see the flag -- a field
-          // that is only set by the integration path is a field nobody can test.
-          const hint = values['lang.directive'] === false ? '' : langDirective(this.answerLang)
-          return hint ? [{ role: 'system', content: hint }, ...kept] : kept
-        },
+        // Keep the spoken window small (F11 config: ctx.window / ctx.chars). A method on
+        // the brain rather than an inline closure, because the inline version could only
+        // be exercised through a real Agent: with the fake agent in the unit tests the
+        // hint was never even called, and "the directive reaches the model" was a claim
+        // about code no test had run.
+        transformContext: (messages) => this.transformContext(messages),
         convertToLlm: toLlmMessages,
         streamFn: (model, context, options) =>
           this.models.streamSimple(model, context, {
@@ -225,6 +218,35 @@ export class DuckBrain {
       })
 
     this.agent.subscribe?.((event) => this._onEvent(event))
+  }
+
+  /**
+   * Everything that reshapes the conversation on the way to the model: the §5.5 trim,
+   * then this turn's hints. Hints go in as `system` messages because trimContext never
+   * drops system, and appending them to the user turn would leave them in the history
+   * forever.
+   */
+  async transformContext(messages) {
+    const values = this.values
+    const kept = trimContext(messages, {
+      keepTurns: Number(values['ctx.window']),
+      maxChars: Number(values['ctx.chars']),
+    })
+    // `hintSpent` is decided in say(), not here: this hook only runs on the real Agent
+    // path, and a fake-agent test would then never see the flag -- a field that is only
+    // set by the integration path is a field nobody can test.
+    const hints = []
+    if (values['lang.directive'] !== false) {
+      const h = langDirective(this.answerLang)
+      if (h) hints.push({ role: 'system', content: h })
+    }
+    // `visionState` is set per turn in say(): 'seen' (a frame is attached), 'failed' (a
+    // look was asked for and did not work) or ''. The 'failed' case is the one that
+    // matters -- told it has eyes and handed nothing to look at, a model describes the
+    // room from the conversation and sounds certain of it.
+    const vh = visionDirective(this.visionState)
+    if (vh) hints.push({ role: 'system', content: vh })
+    return hints.length ? [...hints, ...kept] : kept
   }
 
   _onEvent(event) {
@@ -308,7 +330,49 @@ export class DuckBrain {
     this.speaker.beginTurn?.()
     this.log?.req?.('brain.turn', { turn: this.turnSeq, chars: String(userText ?? '').length, speak, cap: maxSentences })
     try {
-      await this.agent.prompt(String(userText ?? ''))
+      // The look happens before the question is asked, because "what do you see?" has
+      // exactly one honest answer and it is not in the text.
+      let image = opts.image ?? null
+      this.visionState = image ? 'seen' : ''
+      // An image the caller supplied still has to be size-checked, or a 2 MB frame from a
+      // `look` command turns the request into an endpoint error and the duck answers from
+      // memory while believing it saw something.
+      if (!image && this.camera && this.values['vision.enabled'] !== false && this.values['vision.auto'] !== false && wantsLook(userText)) {
+        const t = Date.now()
+        const got = await this.camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+        if (got?.ok && got.image) {
+          image = got.image
+          this.visionState = 'seen'
+          this.log?.info?.('brain.look', { ms: Date.now() - t, bytes: image.bytes, backend: got.backend, rotated: image.rotated ?? 0 })
+        } else {
+          this.visionState = 'failed'
+          this.log?.warn?.('brain.look.fail', { ms: Date.now() - t, reason: got?.reason ?? 'no frame', backend: got?.backend })
+        }
+      } else if (!image && this.values['vision.enabled'] !== false && !this.camera && wantsLook(userText)) {
+        // No camera wired at all (backend off): still tell the model not to invent,
+        // otherwise the persona's "我的眼睛" turns into a confident hallucination.
+        this.visionState = 'failed'
+      }
+      if (image && image.bytes > Number(this.values['vision.maxBytes'] ?? 400000)) {
+        this.log?.warn?.('brain.look.too_big', { bytes: image.bytes, max: Number(this.values['vision.maxBytes'] ?? 400000) })
+        image = null
+        this.visionState = 'failed'
+      }
+      // A rejected frame must be rejected before the prompt is assembled: building the
+      // message first and dropping the picture afterwards leaves the image in the payload
+      // and only the bookkeeping says it was refused.
+      const prompt = image && this.values['vision.enabled'] !== false
+        ? [{
+            role: 'user',
+            timestamp: Date.now(),
+            // pi-ai's ImageContent: base64 in `data`, media type in `mimeType`.
+            content: [
+              { type: 'text', text: String(userText ?? '') },
+              { type: 'image', data: image.data, mimeType: image.mimeType ?? 'image/jpeg' },
+            ],
+          }]
+        : String(userText ?? '')
+      await this.agent.prompt(prompt)
     } catch (e) {
       // Aborting our own generation is the plan working, not a fault. Anything else
       // still has to surface, or a broken turn looks like a short answer.

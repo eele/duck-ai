@@ -144,3 +144,34 @@ export function langDirective(lang) {
   }
   return ''
 }
+
+/**
+ * What to tell the model about its eyes on this turn.
+ *
+ * Two failure modes and this addresses both. With no frame attached, a model that has
+ * been told it has eyes will happily describe the room from the conversation — a
+ * confident description of something it cannot see, which is the worst thing a camera
+ * that is unplugged can produce. With a frame attached, it needs to know the picture is
+ * there and that it came from its own eyes, or it will treat it as somebody else's photo
+ * and answer about "your photo".
+ */
+export function visionDirective(state) {
+  if (state === 'seen') {
+    return 'Attached to this message is one frame from your own eyes, taken just now. Describe what is actually in it; if something is unclear, say it is unclear.'
+  }
+  if (state === 'failed') {
+    return 'Your eyes are not working right now: no frame could be taken for this message. If the user asks what you see, admit it in duck style instead of describing anything.'
+  }
+  return ''
+}
+
+/**
+ * Does this utterance ask about the surroundings? Crude on purpose: this is a keyword
+ * gate in front of a ~1s camera grab, not a classifier. A missed keyword costs a duck
+ * that says it did not look; a false positive costs one wasted frame.
+ */
+const LOOK_WORDS = /(看见|看到|看到什么|看什么|看看|瞧|眼前|面前|样子| surroundings|what do you see|what can you see|describe (what|your)|look at|do you see|can you see)/i
+
+export function wantsLook(text) {
+  return LOOK_WORDS.test(String(text ?? ''))
+}

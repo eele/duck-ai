@@ -138,10 +138,34 @@ export const DEFAULTS = {
   'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'off' },
   'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },
   'camera.jpegQuality': { env: 'DUCK_CAMERA_JPEG_Q', def: 80, kind: 'int' },
+  // The sensor sits a quarter turn off and mediad does not correct it -- the vendor page
+  // rotates in CSS. 0 keeps the raw geometry (and looks sideways).
+  'camera.rotate': { env: 'DUCK_CAMERA_ROTATE', def: 90, kind: 'int' },
+  'camera.width': { env: 'DUCK_CAMERA_WIDTH', def: 640, kind: 'int' },
+  'camera.height': { env: 'DUCK_CAMERA_HEIGHT', def: 360, kind: 'int' },
+  'camera.grabOut': { env: 'DUCK_CAMERA_GRAB_OUT', def: '/tmp/duck_snap.jpg' },
+  // Auto-look: a question that asks about the surroundings grabs a frame first. The
+  // persona tells the model it has eyes, and a model with no image to look at will
+  // describe its memory of the room instead -- so this is a keyword gate, not a hint.
+  'vision.enabled': { env: 'DUCK_VISION', def: true, kind: 'bool' },
+  'vision.auto': { env: 'DUCK_VISION_AUTO', def: true, kind: 'bool' },
+  'vision.maxBytes': { env: 'DUCK_VISION_MAX_BYTES', def: 400000, kind: 'int' },
   'camera.cropZoom': { env: 'DUCK_CAMERA_CROP', def: 1, kind: 'int' },
   // mediad's signalling is plain ws on 8443 (not wss): see src/camera/signalling.js.
   'camera.signalPort': { env: 'DUCK_CAMERA_SIGNAL_PORT', def: 8443, kind: 'int' },
   'camera.signalTimeout': { env: 'DUCK_CAMERA_SIGNAL_TIMEOUT', def: 8, kind: 'float' },
+  // M4 media plane. The host defaults to the SSH host because the duck's camera is the
+  // duck's camera; overriding it is for a board reached somewhere else.
+  'camera.host': { env: 'DUCK_CAMERA_HOST', def: '' },
+  'camera.ffmpeg': { env: 'DUCK_FFMPEG', def: '' },
+  'camera.python': { env: 'DUCK_CAMERA_FFMPEG_PYTHON', def: 'python3' },
+  'camera.maxEdge': { env: 'DUCK_CAMERA_MAX_EDGE', def: 640, kind: 'int' },
+  'camera.quality': { env: 'DUCK_CAMERA_JPEG_Q2', def: 4, kind: 'int' },
+  // Frames collected before decoding: the newest frame is the answer to "what do you see
+  // *now*", and one frame is also usually a fragment.
+  'camera.settleFrames': { env: 'DUCK_CAMERA_SETTLE_FRAMES', def: 12, kind: 'int' },
+  'camera.waitMs': { env: 'DUCK_CAMERA_WAIT_MS', def: 9000, kind: 'int' },
+  'camera.decodeTimeoutMs': { env: 'DUCK_CAMERA_DECODE_TIMEOUT', def: 6000, kind: 'int' },
 
   'servo.enabled': { env: 'DUCK_SERVO_ENABLED', def: false, kind: 'bool' },
   'servo.bus': { env: 'DUCK_SERVO_BUS', def: 3, kind: 'int' },

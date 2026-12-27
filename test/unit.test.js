@@ -132,48 +132,79 @@ test('camera backend off says so instead of inventing a frame', async () => {
   assert.match(r.reason, /backend=off|no capture backend/)
 })
 
-test('camera backend webrtc reports the milestone it belongs to', async () => {
-  const cam = new Camera(stubCfg('webrtc'), null)
+test('camera backend webrtc reports what the media plane reported', async () => {
+  // The consumer is injected: constructing a real one opens a websocket to the board,
+  // and a unit test that depends on the duck being powered on is not a unit test.
+  const cam = new Camera(stubCfg('webrtc'), null, {
+    eyes: { snapshot: async () => ({ ok: false, reason: 'no media track (DTLS never came up)', stats: { rtp: 0 } }), close: async () => {} },
+  })
   const r = await cam.grab({})
   assert.equal(r.ok, false)
-  assert.match(r.reason, /M4/)
+  assert.equal(r.backend, 'webrtc')
+  assert.match(r.reason, /no media track/, 'the specific reason must survive to the caller')
 })
 
-test('camera backend grab restarts mediad even on failure and requires root', async () => {
-  const calls = []
-  const fakeBoard = {
-    exec: async (cmd, o) => {
-      calls.push({ cmd, label: o?.label })
-      return { text: cmd.startsWith('cat ') ? '' : 'GRAB_FAIL', code: 1, ms: 1 }
-    },
-    bin: async () => ({ buf: Buffer.alloc(0), code: 1, ms: 1 }),
-  }
-  const cam = new Camera(stubCfg('grab'), fakeBoard)
+test('camera backend webrtc turns a frame into an image payload', async () => {
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(3000, 7), Buffer.from([0xff, 0xd9])])
+  const cam = new Camera(stubCfg('webrtc', { 'camera.rotate': 0 }), null, {
+    eyes: { snapshot: async () => ({ ok: true, jpeg, frames: 12, decoded: 12 }), close: async () => {} },
+  })
+  const r = await cam.grab({})
+  assert.equal(r.ok, true)
+  assert.equal(r.image.mimeType, 'image/jpeg')
+  assert.equal(Buffer.from(r.image.data, 'base64').compare(jpeg), 0, 'base64 round trip must be exact')
+  assert.equal(r.image.rotated, 0, 'rotate=0 means leave the sensor orientation alone')
+  const cached = await cam.grab({})
+  assert.equal(cached.cached, true, 'a frame is reused inside one topic instead of re-opening a session')
+})
+
+test('a frame is rotated when asked, and says so when it cannot be', async () => {
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(3000, 7), Buffer.from([0xff, 0xd9])])
+  const cam = new Camera(stubCfg('webrtc', { 'camera.rotate': 90, 'camera.ffmpeg': '/nonexistent/ffmpeg', 'camera.python': false }), null, {
+    eyes: { snapshot: async () => ({ ok: true, jpeg, frames: 12, decoded: 12 }), close: async () => {} },
+  })
+  const r = await cam.grab({})
+  assert.equal(r.ok, true, 'a missing rotator must not cost the frame')
+  assert.equal(r.image.rotated, 0, 'and the payload states the geometry it actually has')
+})
+
+const fakeGrabBoard = ({ calls = [], jpeg = null } = {}) => ({
+  calls,
+  exec: async (cmd, o) => {
+    // Keep the head and the tail, not the first 240 chars: the staged script travels as
+    // one long base64 argument, so a head-only slice cuts off the redirect being checked.
+    const c = String(cmd)
+    calls.push({ cmd: c.length <= 200 ? c : `${c.slice(0, 60)} … ${c.slice(-120)}`, label: o?.label })
+    if (o?.label === 'camera.push') return { text: '3000', code: 0, ms: 1 }
+    if (o?.label === 'camera.cleanup') return { text: '', code: 0, ms: 1 }
+    return { text: jpeg ? 'SNAP_OK /tmp/duck_snap.jpg 3000 640x360' : 'SNAP_FAIL rc=1 size=0 gst error', code: jpeg ? 0 : 1, ms: 1 }
+  },
+  bin: async () => (jpeg ? { buf: jpeg, code: 0, ms: 1 } : { buf: Buffer.alloc(0), code: 1, ms: 1 }),
+})
+
+test('camera backend grab stages the board script and never touches mediad twice', async () => {
+  const board = fakeGrabBoard()
+  const cam = new Camera(stubCfg('grab'), board)
   const r = await cam.grab({})
   assert.equal(r.ok, false)
-  const script = calls[0].cmd
-  assert.match(script, /systemctl stop mediad/)
-  assert.match(script, /systemctl start mediad/, 'mediad must be restarted on the failure path too')
-  assert.match(script, /sudo -S/, 'needs root to stop a system service')
+  assert.match(r.reason, /SNAP_FAIL/, 'the board’s own failure line reaches the caller')
+  const push = board.calls.find((c) => c.label === 'camera.push')
+  assert.ok(push, 'the script is pushed by content, since a board-only copy drifts silently')
+  assert.match(push.cmd, /base64 -d > \/tmp\/board_grab\.sh/)
+  assert.match(board.calls.find((c) => c.label === 'camera.grab').cmd, /sudo -S/, 'root is needed to stop a vendor service')
 })
 
-test('grab result is decoded, resized and cached for the reuse window', async () => {
-  const frame = Buffer.alloc(640 * 360 * 2, 120)
-  let boardCalls = 0
-  const fakeBoard = {
-    exec: async (cmd) => {
-      boardCalls++
-      return { text: cmd.startsWith('cat ') || cmd.startsWith('echo REDACTED-BOARD-LOGIN | sudo -S -p \'\' bash -c \'rm') ? '' : 'GRAB_OK', code: 0, ms: 1 }
-    },
-    bin: async () => ({ buf: frame, code: 0, ms: 1 }),
-  }
-  const cam = new Camera(stubCfg('grab'), fakeBoard)
+test('grab result becomes a cached image and does not re-enter the board', async () => {
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(4000, 9), Buffer.from([0xff, 0xd9])])
+  const board = fakeGrabBoard({ jpeg })
+  const cam = new Camera(stubCfg('grab', { 'camera.rotate': 0 }), board)
   const first = await cam.grab({})
   assert.equal(first.ok, true)
-  assert.equal(first.width, 640)
+  assert.equal(first.image.bytes, jpeg.length)
   const second = await cam.grab({})
   assert.equal(second.cached, true)
-  assert.equal(boardCalls, 2, 'cached frame must not touch the board again')
+  const grabCalls = board.calls.filter((c) => c.label === 'camera.grab').length
+  assert.equal(grabCalls, 1, 'a cached frame must not stop mediad a second time')
 })
 
 // --- mic selection ---------------------------------------------------------

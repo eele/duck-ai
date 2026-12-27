@@ -74,6 +74,29 @@ async function main(argv) {
       process.stdout.write(HELP)
       return 0
 
+    case 'look': {
+      // The camera path on its own, because "the camera works" and "the duck describes
+      // what it sees" are two claims and only the second one is the feature. Ask the
+      // question a person would ask; the auto-look gate in the brain takes the frame.
+      const question = args.join(' ').trim() || '你现在看到了什么？'
+      // Grabbed here rather than left to the brain's keyword gate: this command *is* the
+      // look, so it must not depend on the phrasing matching, nor on vision.auto.
+      const shot = await camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+      const speaker = await makeSpeaker(cfg, log, board, { noMux: true })
+      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
+      const before = brain.turns
+      const said = await brain.say(question, shot?.ok && shot.image ? { image: shot.image } : {})
+      if (brain.visionState !== 'seen') {
+        log.warn('look.no_frame', { state: brain.visionState, reason: shot?.reason, question })
+        process.stdout.write(`(没拍到画面:${brain.visionState || 'not asked'};下面是没有画面时的回答)\n`)
+      }
+      // say() returns a report object, not the text; lastText is the assembled answer.
+      // Speaking is already handled inside say() (the injected speaker), so there is no
+      // second play call here -- a second one would say the sentence twice.
+      process.stdout.write(`${brain.lastText || '(空)'}\n`)
+      return before === brain.turns - 1 ? 0 : 1
+    }
+
     case 'doctor': {
       const r = await runDoctor(board, camera, cfg, log)
       log.info('doctor.summary', { ok: r.ok, fail: r.fails, warn: r.warns })
@@ -130,7 +153,7 @@ async function main(argv) {
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
       await warmMux(board, log)
       const speaker = makeSpeaker(cfg, board, log)
-      const brain = new DuckBrain({ values: cfg.values, log, speaker })
+      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const r = await brain.say(text)
       process.stdout.write(`${r.text}\n`)
       log.info('cli.chat.done', { sentences: r.sentences.length, ms: r.ms, ...brain.stats() })
@@ -156,7 +179,7 @@ async function main(argv) {
       // This is how the answer half gets tested without a person and a VAD agreeing.
       if (wav) {
         const speaker = makeSpeaker(cfg, board, log)
-        const brain = new DuckBrain({ values: cfg.values, log, speaker })
+        const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
         const asr = new AsrWorker({
           script: found.script,
           python: String(cfg.values['asr.python']),
@@ -225,7 +248,7 @@ async function main(argv) {
         }
       }
       const speaker = makeSpeaker(cfg, board, log)
-      const brain = new DuckBrain({ values: cfg.values, log, speaker })
+      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const asr = new AsrWorker({
         script: found.script,
         python: String(cfg.values['asr.python']),

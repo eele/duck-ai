@@ -45,7 +45,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `say` | speak text; each sentence goes through the play queue, same as a real turn | works |
 | `chat` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s with `DUCK_TTS_MODE=board` |
 | `listen [秒] [输入] [轮数]` | one listening window: hear -> think -> answer out loud | works; `--wav 文件` replays a recording instead of using the mic |
-| `look` | grab a frame and describe it | needs `DUCK_CAMERA_BACKEND=grab` |
+| `look [问题]` | take a frame and describe what is in it | works with `DUCK_CAMERA_BACKEND=grab` |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
 | `start [轮数] [输入]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works; `start` is `listen` without a window, not a second loop |
@@ -72,6 +72,64 @@ recogniser can read. Two conditions are not optional:
   SCO uplink goes to zero 2-3 s after it comes up (pipewire #2689). `listen`/`start`
   refuse to start a headset capture without it instead of recording convincing
   silence.
+
+### Eyes
+
+The duck has one camera and two ways to get a picture out of it. They differ in what
+they cost the rest of the house.
+
+| backend | what it touches | cost |
+| --- | --- | --- |
+| `grab` (works today) | stops the vendor `mediad`, takes 4 frames, starts it again | the vendor web viewer blinks for about a second; ~2.2 s per frame |
+| `webrtc` (built, unverified on the wire) | opens a media session to `mediad` on `:8443`, nothing is stopped | no side effect at all; needs a machine on the LAN |
+
+`grab` is the default-off working path because it only needs SSH, which this project
+already has. `webrtc` is the target: `mediad` offers, we answer, the H.264 depacketizer
+(`src/camera/h264.js`) reassembles frames and ffmpeg decodes one to JPEG. Its signalling
+and SDP are verified against the live `mediad`; the media plane has never completed a
+DTLS handshake, because the sandbox this is developed in has no LAN address of its own
+(only `172.17.0.1/31`) to advertise in its ICE candidates. It is not a code bug and it
+needs ~10 minutes on a machine that holds a `192.168.x` address to settle.
+
+Manual run, from a shell in the repo:
+
+```bash
+cd /c/Users/ele/Tea/home/duck/duck-ai
+export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck       # where asr/ and speak/ live
+export DUCK_CAMERA_BACKEND=grab                      # eyes on; `off` is the default
+
+node src/index.js doctor                             # check SSH, LLM, camera
+node src/index.js look                               # take one frame, describe it
+node src/index.js look 我左手边是什么                   # same, with a question
+node src/index.js ask 把音量调到六十                     # text only, no camera involved
+node src/index.js start                              # the voice loop, eyes attached
+```
+
+In `start`, a question that asks about the surroundings (`看到`, `看看`, `what can you
+see`, ...) takes a frame before the question is asked; everything else does not. That is
+a keyword gate in front of a 2.2-second capture that restarts a vendor service, so it
+errs toward not looking: a missed keyword costs a duck that says it did not look, a false
+positive costs one wasted frame.
+
+What it sees right now (verified against a real frame, not a fixture): a wardrobe, a
+bed with heart-patterned bedding, a white box, purple curtains - answered in Chinese or
+English to match the question, in duck voice when the speaker is on.
+
+Three things the eye does that are easy to miss:
+
+- **The frame is rotated.** The sensor sits a quarter turn off and `mediad` does not
+  correct it; the vendor page fixes it in CSS, which corrects the picture for a human
+  and leaves a vision model looking at a sideways room. `DUCK_CAMERA_ROTATE` (`90`)
+  rotates on our side, in degrees (`0`/`90`/`180`/`270`) rather than ffmpeg's transpose
+  indices. A missing ffmpeg costs the rotation, not the frame - and the log says so.
+- **A failed look is announced as failed.** If no frame arrives, the model is told in
+  as many words that its eyes are not working, so it says so. Without that line, a model
+  that has been told it has eyes describes the room from the conversation and sounds
+  completely sure of itself, which is worse than being blind.
+- **The first frames off a cold sensor are under-exposed.** `scripts/board_grab.sh`
+  takes 4 buffers (~130 ms) and keeps the last, because the auto-exposure loop needs
+  those frames to converge. `num-buffers=1` gets a black picture that looks like a bug
+  in the camera code.
 
 ### Latency regression
 
@@ -114,6 +172,15 @@ The knobs that matter most:
   it has to stay stable over many turns first.
 - `DUCK_LISTEN_INPUT` (`auto`) - `auto` tries the headset then the built-in mic;
   `onboard` / `airpods` force one.
+- `DUCK_CAMERA_BACKEND` (`off`) - `grab` restarts the vendor `mediad` per frame,
+  `webrtc` is the non-invasive target (see Eyes). `off` means the duck is told it cannot
+  see, which is not the same as it having no opinion about what it sees.
+- `DUCK_CAMERA_ROTATE` (`90`) - degrees, applied before the shrink to
+  `DUCK_CAMERA_MAX_EDGE` (`640`). `0` keeps the sensor's sideways geometry on purpose.
+- `DUCK_VISION` (`true`), `DUCK_VISION_AUTO` (`true`) - the first is the whole feature,
+  the second only the "this question is about the room" keyword gate. `look` ignores both
+  gates for the frame it asks for, and still refuses to send a frame over
+  `DUCK_VISION_MAX_BYTES` (`400000`).
 - `DUCK_SPEAK_MAX_SENTENCES` (`3`) - a hard per-turn sentence budget. The persona asks
   politely for at most three and the model ignores it; a person waiting for a reply
   needs a ceiling that holds regardless of what the model decides.

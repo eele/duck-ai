@@ -4,17 +4,6 @@
   "description": "Real-time voice brain for the duck robot (靓仔 / guy): pi-agent-core server, ASR/TTS workers, camera and head tools",
   "type": "module",
   "bin": {
-    "duck-ai": "src/index.js"
-  },
-  "scripts": {
-    "test": "node --test"
-  },
-  "private": true,
-  "license": "UNLICENSED",
-  "engines": {
-    "node": ">=22"
-  },
-  "bin": {
     "duck-ai": "./src/index.js"
   },
   "scripts": {
@@ -22,9 +11,15 @@
     "doctor": "node src/index.js doctor",
     "test": "node --test"
   },
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.6.0",
     "@earendil-works/pi-ai": "1.6.0",
-    "@earendil-works/pi-schema": "1.6.0"
+    "@earendil-works/pi-schema": "1.6.0",
+    "werift": "^0.29.4"
   }
 }

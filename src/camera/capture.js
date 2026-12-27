@@ -16,32 +16,48 @@
  *   - mediad holds /dev/video0 (rkisp_mainpath) exclusively while running, so a
  *     plain v4l2 grab fails with EBUSY while it is up.
  *
- * Consequence: the chosen path is a WebRTC consumer (backend `webrtc`, decision
- * D2', media plane in M4). `grab` stays as a manual emergency tool -- it stops
- * mediad, so it briefly drops the vendor remote view -- and no automatic path uses
- * it. The default is `off`: the duck says honestly that its eyes are not connected
- * instead of silently restarting a vendor service.
+ * Consequence: two backends, and the honest reason each exists.
+ *
+ *   `webrtc`  a real consumer (signalling + ICE + DTLS + SRTP + H.264 + decode, see
+ *             consume.js). Non-invasive: mediad is untouched and the vendor viewer keeps
+ *             working. It needs an address on the duck's network -- and a caller behind a
+ *             point-to-point link (this project's own container had only 172.17.0.1/31)
+ *             can complete signalling and never complete ICE, because mediad cannot send
+ *             back to an address it was never given. That failure is diagnosed by name in
+ *             `health()` rather than reported as a timeout.
+ *   `grab`    stops mediad for ~1s and takes a JPEG on the board (scripts/board_grab.sh).
+ *             Works from anywhere that has SSH. Costs the vendor viewer for a second, so
+ *             no automatic path uses it unless it was asked for.
+ *
+ * Default is `off`: the duck says honestly that its eyes are not connected rather than
+ * silently restarting a vendor service.
  */
-import { uyvyToRgb, resizeRgb, rgbToPng } from './codec.js'
 import { SignallingClient, signallingUrl } from './signalling.js'
-import zlib from 'node:zlib'
+import { Eyes } from './consume.js'
+import { rotateJpeg, findFfmpeg } from './decode.js'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
 
-const FRAME_W = 640
-const FRAME_H = 360
-const BOARD_FRAME = '/tmp/duck_frame.uyvy'
+const REPO = dirname(dirname(dirname(fileURLToPath(import.meta.url))))
+const GRAB_SCRIPT = join(REPO, 'scripts', 'board_grab.sh')
 
 export class Camera {
   /**
    * @param {{values: Record<string, any>, log?: import('../log.js').Logger}} cfg
    * @param {import('../transport/pool.js').Board} board
+   * @param {{eyes?: object}} [deps] test seam: `eyes` stands in for the WebRTC consumer,
+   *   which otherwise opens a real websocket to the board the moment it is constructed.
    */
-  constructor({ values, log }, board) {
+  constructor({ values, log }, board, deps = {}) {
     this.cfg = values
     this.log = log
     this.board = board
     this.backend = String(values['camera.backend'] || 'off')
     /** @type {{png: Buffer, at: number, backend: string}|null} */
     this.cache = null
+    /** @type {any} */
+    this._eyes = deps.eyes ?? null
     this.cacheTtlMs = 6000 // optimization A12: reuse a frame inside one topic
   }
 
@@ -54,64 +70,139 @@ export class Camera {
     const t0 = Date.now()
     if (this.cache && !req.force && Date.now() - this.cache.at < this.cacheTtlMs) {
       if (this.log) this.log.info('camera.hit', { backend: this.backend, age_ms: Date.now() - this.cache.at })
-      return { ok: true, png: this.cache.png, backend: this.backend, ms: Date.now() - t0, cached: true }
+      return { ok: true, image: this.cache.image, backend: this.backend, ms: Date.now() - t0, cached: true }
     }
     if (this.backend === 'off') {
       return { ok: false, backend: 'off', ms: Date.now() - t0, reason: 'no capture backend enabled (DUCK_CAMERA_BACKEND=off)' }
     }
     if (this.backend === 'webrtc') {
-      // Honest and specific: the signalling half works (doctor probes it), the media
-      // half (ICE/DTLS/SRTP + H.264) is the M4 work item.
-      return { ok: false, backend: 'webrtc', ms: Date.now() - t0, reason: 'signalling works, media plane (ICE/DTLS/SRTP + H.264 decode) lands in milestone M4' }
+      const r = await this._grabByWebRtc(req)
+      if (r.ok) this.cache = { image: r.image, at: Date.now(), backend: this.backend }
+      return r
     }
     if (this.backend === 'grab') {
       const r = await this._grabByRestart(req)
-      if (r.ok) {
-        this.cache = { png: r.png, at: Date.now(), backend: this.backend }
-        if (this.log) {
-          // Never print base64: size and geometry only (F14 sanitisation rule).
-          this.log.res('camera.frame', { backend: 'grab', bytes: r.png.length, w: r.width, h: r.height, ms: Date.now() - t0 })
-        }
-      }
+      if (r.ok) this.cache = { image: r.image, at: Date.now(), backend: this.backend }
       return r
     }
     return { ok: false, backend: this.backend, ms: Date.now() - t0, reason: `unknown backend ${this.backend}` }
   }
 
   /**
-   * Invasive capture. Requires root: stopping a system service and writing to the
-   * camera node cannot be done as the login user. mediad is restarted on every
-   * path, including failure, because leaving the vendor viewer down would be a
-   * worse outcome than a blurry frame.
+   * Non-invasive capture: answer mediad's offer, take ~12 frames, decode the newest.
+   */
+  async _grabByWebRtc(req) {
+    const t0 = Date.now()
+    const host = String(this.cfg['camera.host'] || this.cfg['board.host'] || '')
+    if (!this._eyes) {
+      this._eyes = new Eyes({
+        host,
+        port: Number(this.cfg['camera.signalPort'] || 8443),
+        log: this.log,
+        ffmpeg: String(this.cfg['camera.ffmpeg'] || '') || undefined,
+        python: String(this.cfg['camera.python'] || 'python3'),
+        maxEdge: Number(this.cfg['camera.maxEdge'] || 640),
+        quality: Math.max(2, Math.min(31, Math.round(33 - Number(this.cfg['camera.jpegQuality'] || 80) / 4))),
+        timeoutMs: Number(this.cfg['camera.waitMs'] || 9000),
+        settleFrames: Number(this.cfg['camera.settleFrames'] || 12),
+      })
+    }
+    const r = await this._eyes.snapshot({ timeoutMs: req.waitMs, decodeTimeoutMs: Number(this.cfg['camera.decodeTimeoutMs'] || 6000) })
+    if (!r.ok) {
+      this.lastError = r.reason
+      this.log?.error?.('camera.webrtc.fail', { reason: r.reason, stats: r.stats, ms: Date.now() - t0 })
+      return { ok: false, backend: 'webrtc', ms: Date.now() - t0, reason: r.reason, stats: r.stats }
+    }
+    const image = await this._orient(r.jpeg, 'webrtc')
+    this.log?.res?.('camera.frame', { backend: 'webrtc', bytes: image.bytes, frames: r.frames, decoded: r.decoded, ms: Date.now() - t0 })
+    return { ok: true, image, backend: 'webrtc', ms: Date.now() - t0 }
+  }
+
+  /**
+   * Invasive capture: run scripts/board_grab.sh on the board and cat the JPEG back.
+   *
+   * The script is pushed by content (base64 in one command) instead of scp because the
+   * board transport here is exec/bin only, and because a script that exists only on the
+   * board drifts silently the moment someone edits the repo copy.
+   *
+   * mediad is restarted by the script on every exit path, including a killed one.
    */
   async _grabByRestart(req) {
     const t0 = Date.now()
-    const sudo = (s) => `echo REDACTED-BOARD-LOGIN | sudo -S -p '' bash -c '${s.replace(/'/g, "'\\''")}'`
-    const gst = `gst-launch-1.0 -q v4l2src device=/dev/video0 num-buffers=3 ` +
-      `! video/x-raw,format=UYVY,width=${FRAME_W},height=${FRAME_H},framerate=30/1 ` +
-      `! multifilesink location=${BOARD_FRAME} max-files=1`
-    // num-buffers=3 then max-files=1: the first frames off a cold ISP are often
-    // dark because 3A has not converged, so we take a late buffer instead.
-    const script =
-      `systemctl stop mediad; sleep 0.4; ` +
-      `rm -f ${BOARD_FRAME}; ${gst} >/dev/null 2>&1; rc=$?; ` +
-      `systemctl start mediad; sleep 0.3; ` +
-      `test $rc -eq 0 -a -s ${BOARD_FRAME} && echo GRAB_OK || echo GRAB_FAIL`
-    const r = await this.board.exec(sudo(script), { label: 'camera.grab', timeoutMs: 45_000 })
-    if (!r.text.includes('GRAB_OK')) {
-      if (this.log) this.log.error('camera.grab.fail', { exit: r.code, out: r.text.slice(0, 160), ms: Date.now() - t0 })
-      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `grab failed: ${r.text.slice(0, 120) || 'no frame'}` }
+    const out = String(this.cfg['camera.grabOut'] || '/tmp/duck_snap.jpg')
+    const w = Number(this.cfg['camera.width'] || 640)
+    const h = Number(this.cfg['camera.height'] || 360)
+    const q = Number(this.cfg['camera.jpegQuality'] || 80)
+    const sudo = (cmd) => `echo REDACTED-BOARD-LOGIN | sudo -S -p '' bash -c '${cmd.replace(/'/g, "'\\''")}'`
+    let script
+    try {
+      script = readFileSync(GRAB_SCRIPT, 'utf8')
+    } catch (e) {
+      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `board_grab.sh missing at ${GRAB_SCRIPT}: ${e?.message ?? e}` }
     }
-    const raw = await this.board.bin(`cat ${BOARD_FRAME}`, { label: 'camera.fetch', timeoutMs: 30_000 })
-    void this.board.exec(sudo(`rm -f ${BOARD_FRAME}`), { label: 'camera.cleanup' })
-    if (raw.code !== 0 || raw.buf.length < FRAME_W * FRAME_H * 2) {
-      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `frame short: ${raw.buf.length}B` }
+    const put = await this.board.exec(
+      `echo ${Buffer.from(script).toString('base64')} | base64 -d > /tmp/board_grab.sh && wc -c < /tmp/board_grab.sh`,
+      { label: 'camera.push', timeout: 30 },
+    )
+    if (put.code !== 0) {
+      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `cannot stage board_grab.sh: ${put.text.slice(0, 120)}` }
     }
-    const rgb = uyvyToRgb(raw.buf.subarray(0, FRAME_W * FRAME_H * 2), FRAME_W, FRAME_H)
-    const small = resizeRgb(rgb, FRAME_W, FRAME_H, { cropZoom: req.cropZoom ?? 1, maxEdge: 640 })
-    const png = rgbToPng(zlib, small.rgb, small.width, small.height)
+    const r = await this.board.exec(sudo(`bash /tmp/board_grab.sh ${out} ${w} ${h} ${q}`), { label: 'camera.grab', timeout: 60 })
+    if (!r.text.includes('SNAP_OK')) {
+      this.lastError = r.text.slice(0, 160)
+      this.log?.error?.('camera.grab.fail', { exit: r.code, out: r.text.slice(0, 200), ms: Date.now() - t0 })
+      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `grab failed: ${r.text.slice(0, 140) || 'no frame'}` }
+    }
+    const got = await this.board.bin(`cat ${out}`, { label: 'camera.fetch', timeout: 30 })
+    void this.board.exec(sudo(`rm -f ${out}`), { label: 'camera.cleanup' })
+    if (got.code !== 0 || got.buf.length < 2000) {
+      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `frame short: ${got.buf.length}B` }
+    }
+    const image = await this._orient(got.buf, 'grab')
     this.lastError = null
-    return { ok: true, png, width: small.width, height: small.height, backend: 'grab', ms: Date.now() - t0 }
+    this.log?.res?.('camera.frame', { backend: 'grab', bytes: image.bytes, rotated: image.rotated, ms: Date.now() - t0 })
+    return { ok: true, image, backend: 'grab', ms: Date.now() - t0 }
+  }
+
+  /**
+   * The sensor is mounted a quarter turn off, and mediad does not correct it -- the
+   * vendor page does it in CSS (`transform: rotate(90deg)`), which is why the official
+   * viewer looks upright and everything that consumes the stream raw does not.
+   *
+   * A vision model reads a rotated scene well enough to describe it, so this is not a
+   * correctness requirement for the answer; it is a correctness requirement for the
+   * saved JPEG anyone opens later, and for crop/point reasoning. When ffmpeg is absent
+   * the frame is returned unrotated and says so, because "quietly shipped the wrong
+   * geometry" is how this bug was originally found.
+   */
+  async _orient(jpeg, backend) {
+    const deg = Number(this.cfg['camera.rotate'] ?? 90)
+    const image = { data: jpeg.toString('base64'), mimeType: 'image/jpeg', bytes: jpeg.length }
+    if (!deg) return { ...image, rotated: 0 }
+    this._ff ??= findFfmpeg({ ffmpegPath: String(this.cfg['camera.ffmpeg'] || '') || undefined, python: String(this.cfg['camera.python'] || 'python3'), log: this.log })
+    if (!this._ff) {
+      this.log?.warn?.('camera.rotate.skipped', { deg, why: 'no ffmpeg found; frame stays in the sensor orientation' })
+      return { ...image, rotated: 0 }
+    }
+    if (![90, 180, 270].includes(deg)) {
+      this.log?.warn?.('camera.rotate.invalid', { deg, hint: 'use 0, 90, 180 or 270' })
+      return { ...image, rotated: 0 }
+    }
+    // Both camera paths hand us a JPEG at this point -- the WebRTC consumer decodes the
+    // stream itself -- so this rotates a picture rather than decoding a video.
+    const r = await rotateJpeg(jpeg, {
+      ffmpeg: this._ff.path,
+      maxEdge: Number(this.cfg['camera.maxEdge'] || 640),
+      quality: 4,
+      rotate: deg,
+      timeoutMs: Number(this.cfg['camera.decodeTimeoutMs'] || 6000),
+      log: this.log,
+    })
+    if (!r.ok) {
+      this.log?.warn?.('camera.rotate.failed', { deg, reason: r.reason })
+      return { ...image, rotated: 0 }
+    }
+    return { data: r.jpeg.toString('base64'), mimeType: 'image/jpeg', bytes: r.jpeg.length, rotated: deg }
   }
 
   /**
@@ -157,7 +248,9 @@ export class Camera {
     return {
       ok: this.backend === 'webrtc',
       backend: this.backend,
-      summary: lan ? 'signalling healthy, media plane pending (M4)' : 'signalling healthy but NO LAN candidate: remote consumer impossible',
+      summary: lan
+        ? 'signalling healthy; a consumer from this machine can attempt ICE'
+        : 'signalling healthy but mediad advertises only loopback: check the board network',
       fields,
     }
   }

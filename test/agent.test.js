@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SentenceStream, cutSentence, speakable, isVocal, SENTENCE_END } from '../src/agent/textstream.js'
-import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn, detectLang, langDirective } from '../src/agent/persona.js'
+import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn, detectLang, langDirective, visionDirective, wantsLook } from '../src/agent/persona.js'
 import { trimContext, duckPayloadMutator, toLlmMessages, DuckBrain } from '../src/agent/brain.js'
 import { Speaker } from '../src/speak/speaker.js'
 import { DEFAULTS } from '../src/config.js'
@@ -529,6 +529,8 @@ test('tts.mode decides the player, and an unusable fast path degrades out loud',
  */
 function fakeBrain(text, opts = {}) {
   const spoken = []
+  /** Everything handed to agent.prompt: a string, or a message list when a frame rides along. */
+  const prompts = []
   const speaker = {
     start: () => {},
     stop: () => {},
@@ -545,17 +547,19 @@ function fakeBrain(text, opts = {}) {
     values: opts.values ?? { ...DUCKBRAIN_VALUES },
     log: { info() {}, warn() {}, debug() {}, error() {}, req() {}, res() {} },
     speaker,
+    camera: opts.camera ?? null,
     agent: {
       subscribe: () => {},
       steer: () => {},
       abort: () => {},
-      prompt: async () => {
+      prompt: async (p) => {
+        prompts.push(p)
         for (const ch of text) brain._onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: ch } })
         brain._onEvent({ type: 'turn_end' })
       },
     },
   })
-  return { brain, spoken }
+  return { brain, spoken, prompts }
 }
 
 const DUCKBRAIN_VALUES = {
@@ -610,4 +614,77 @@ test('langDirective only costs prefill on the English path', () => {
   const en = langDirective('en')
   assert.ok(en.includes('English'), 'and says so in so many words')
   assert.ok(en.includes('my eyes'), 'the camera rule applies in English too, not just Chinese')
+})
+
+// --- eyes: does the duck see, and does it know whether it saw? -------------
+const jpegImage = () => ({ data: Buffer.from([0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]).toString('base64'), mimeType: 'image/jpeg', bytes: 7, rotated: 1 })
+
+test('look detection catches the question without swallowing ordinary ones', () => {
+  assert.equal(wantsLook('你现在看到了什么'), true)
+  assert.equal(wantsLook('看看你面前是什么'), true)
+  assert.equal(wantsLook('what can you see right now'), true)
+  assert.equal(wantsLook('今天天气怎么样'), false)
+  assert.equal(wantsLook('把音量调大一点'), false)
+  assert.equal(wantsLook(''), false)
+})
+
+test('a model with no frame is told to admit it, not to describe the room', () => {
+  assert.equal(visionDirective(''), '')
+  assert.match(visionDirective('failed'), /not working|admit/i)
+  assert.match(visionDirective('seen'), /your own eyes/)
+})
+
+test('a look question attaches the frame to the prompt as an image part', async () => {
+  const { brain, prompts } = fakeBrain('嘎,我看见一个杯子。', { camera: { grab: async () => ({ ok: true, backend: 'grab', image: jpegImage() }) } })
+  await brain.say('你现在看到了什么')
+  assert.equal(brain.visionState, 'seen')
+  const prompt = prompts[0]
+  assert.ok(Array.isArray(prompt), 'a prompt with a picture is a message list, not a string')
+  assert.equal(prompt[0].role, 'user')
+  const parts = prompt[0].content
+  assert.equal(parts.find((p) => p.type === 'text').text, '你现在看到了什么')
+  assert.equal(parts.find((p) => p.type === 'image').mimeType, 'image/jpeg', 'pi-ai wants mimeType next to base64 data')
+})
+
+test('a failed look is reported to the model instead of answered from imagination', async () => {
+  const { brain, prompts } = fakeBrain('嘎,我看不见。', { camera: { grab: async () => ({ ok: false, reason: 'mediad would not stop' }) } })
+  await brain.say('你现在看到了什么')
+  assert.equal(brain.visionState, 'failed')
+  assert.equal(typeof prompts[0], 'string', 'no image part when there is no image')
+  const ctx = await brain.transformContext([])
+  const systems = ctx.filter((m) => m.role === 'system').map((m) => m.content).join('\n')
+  assert.match(systems, /not working|admit/i, 'the model must be told the frame is missing, or it describes the room from memory')
+})
+
+test('without a camera the duck is still told not to invent what it sees', async () => {
+  const { brain } = fakeBrain('嘎。')
+  await brain.say('你现在看到了什么')
+  assert.equal(brain.visionState, 'failed', 'backend=off is still "cannot see", not "no opinion"')
+})
+
+test('a frame handed in by the caller counts as seeing', async () => {
+  // The `look` command grabs explicitly and passes the picture in; if visionState only
+  // followed the auto-grab path, the model would be told its eyes were broken *with a
+  // photo in front of it* and would answer "我看不见" -- which is exactly what it did.
+  const { brain, prompts } = fakeBrain('嘎,看见个杯子。')
+  await brain.say('这是什么', { image: jpegImage() })
+  assert.equal(brain.visionState, 'seen')
+  assert.ok(Array.isArray(prompts[0]))
+  assert.equal(prompts[0][0].role, 'user')
+  assert.ok(Array.isArray(prompts[0][0].content))
+})
+
+test('a frame that is too big to send is not quietly sent anyway', async () => {
+  const { brain, prompts } = fakeBrain('嘎。')
+  const big = { ...jpegImage(), bytes: 5_000_000 }
+  await brain.say('这是什么', { image: big })
+  assert.equal(brain.visionState, 'failed')
+  assert.equal(typeof prompts[0], 'string', 'oversize means no image part, not a truncated one')
+})
+
+test('a look that is not asked for costs no camera call', async () => {
+  let grabs = 0
+  const { brain } = fakeBrain('嘎,音量六十。', { camera: { grab: async () => { grabs++; return { ok: true, image: jpegImage() } } } })
+  await brain.say('把音量调到六十')
+  assert.equal(grabs, 0, 'a frame costs about a second and the vendor viewer blinks: only pay it for a question about the room')
 })

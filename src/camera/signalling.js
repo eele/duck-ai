@@ -210,6 +210,129 @@ export class SignallingClient {
    * @returns {Promise<{ok: boolean, reason?: string, producer?: any, offer?: any, ms: number,
    *                    sessionId?: string, selfPeerId?: string, errorDetail?: string}>}
    */
+  /**
+   * Long-lived session for M4: stays open, hands the offer to a caller that answers it,
+   * and relays ICE in both directions.
+   *
+   * The shape of every frame here was read off the vendor console page and confirmed
+   * against a live session (see the file header): `{type:"peer", sessionId, sdp:{type,
+   * sdp}}` and `{type:"peer", sessionId, ice:{candidate, sdpMLineIndex}}`. Both the
+   * `sessionId` on every frame and the `producer`'s peerId on startSession are required;
+   * a frame without the session id is ignored by mediad without any error back, which is
+   * the single most confusing failure this file can produce.
+   *
+   * @param {{onOffer?: (sdp: string, parsed: object) => void, onIce?: (c: {candidate: string, sdpMLineIndex?: number}) => void,
+   *          onEnd?: (info: {reason: string}) => void, onDc?: (ws: any) => void}} handlers
+   * @returns {Promise<{sessionId: string, producerId: string, offer: string, parsed: object,
+   *                    sendAnswer: (sdp: string) => void, sendIce: (c: string, index?: number) => void,
+   *                    close: () => void, ms: number}>}
+   */
+  consumeSession(handlers = {}) {
+    const t0 = Date.now()
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let sessionId = null
+      let producerId = null
+      let offer = null
+      let parsed = null
+      let ws = null
+      const fail = (reason, detail) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try { ws?.close() } catch { /* gone */ }
+        reject(Object.assign(new Error(reason), { reason, detail, ms: Date.now() - t0 }))
+      }
+      const timer = setTimeout(() => fail(`no offer within ${this.timeoutMs}ms`), this.timeoutMs)
+
+      const sendFrame = (msg) => {
+        if (!ws || ws.readyState > 1) return
+        ws.send(JSON.stringify(msg))
+      }
+      const controller = {
+        get sessionId() {
+          return sessionId
+        },
+        sendAnswer(sdp) {
+          sendFrame({ type: 'peer', sessionId, sdp: { type: 'answer', sdp } })
+        },
+        sendIce(candidate, sdpMLineIndex = 0) {
+          // The candidate goes out in the browser's own `a=candidate:...` form minus the
+          // `a=`; mediad accepts the raw attribute string.
+          sendFrame({ type: 'peer', sessionId, ice: { candidate, sdpMLineIndex } })
+        },
+        close() {
+          if (sessionId) sendFrame({ type: 'endSession', sessionId })
+          try { ws?.close() } catch { /* gone */ }
+        },
+      }
+
+      try {
+        ws = new this.WebSocketImpl(this.url)
+      } catch (e) {
+        fail(`cannot open websocket: ${e?.message ?? e}`)
+        return
+      }
+      this.ws = ws
+
+      ws.addEventListener?.('error', () => fail(`no answer from ${this.url} (plain ws, not wss)`))
+      ws.addEventListener?.('close', (ev) => {
+        handlers.onEnd?.({ reason: `signalling closed (code=${ev?.code ?? '?'})` })
+        if (!settled) fail('signalling closed before the offer')
+      })
+      ws.addEventListener?.('message', (ev) => {
+        let msg
+        try {
+          msg = JSON.parse(ev.data)
+        } catch {
+          return // a non-JSON frame is somebody else's problem, not a reason to die
+        }
+        switch (msg.type) {
+          case 'welcome':
+            this.selfPeerId = msg.peerId
+            sendFrame({ type: 'list' })
+            break
+          case 'list': {
+            const p = (msg.producers ?? [])[0]
+            if (!p) return fail('no producers registered by mediad')
+            producerId = p.id
+            sendFrame({ type: 'startSession', peerId: p.id })
+            break
+          }
+          case 'sessionStarted':
+            sessionId = msg.sessionId
+            break
+          case 'peer':
+            if (msg.sdp?.sdp && msg.sdp.type === 'offer' && !offer) {
+              offer = msg.sdp.sdp
+              parsed = parseOffer(offer)
+              sessionId ??= msg.sessionId
+              if (!sessionId) return fail('offer arrived without a sessionId')
+              handlers.onOffer?.(offer, parsed)
+              // The offer is enough to answer; ICE arrives after and is relayed live.
+              if (!settled) {
+                settled = true
+                clearTimeout(timer)
+                resolve({ ...controller, sessionId, producerId, offer, parsed, ms: Date.now() - t0 })
+              }
+            } else if (msg.ice?.candidate) {
+              handlers.onIce?.({ candidate: msg.ice.candidate, sdpMLineIndex: msg.ice.sdpMLineIndex ?? 0 })
+            }
+            break
+          case 'endSession':
+            handlers.onEnd?.({ reason: 'ended by mediad' })
+            if (!settled) fail('mediad ended the session before the offer')
+            break
+          case 'error':
+            fail('server error', JSON.stringify(msg.details ?? msg).slice(0, 200))
+            break
+          default:
+            break
+        }
+      })
+    })
+  }
+
   probe(onMessage) {
     const t0 = Date.now()
     return new Promise((resolve) => {
