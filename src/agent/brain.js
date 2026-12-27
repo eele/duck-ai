@@ -150,6 +150,8 @@ export class DuckBrain {
     this.turnSeq = 0
     this.lastText = ''
     this.turns = 0
+    /** Turns cut short by the sentence budget (see speak.maxSentences). */
+    this.cappedTurns = 0
 
     const built = models && model ? { models, model } : buildModels({ values })
     this.models = built.models
@@ -214,18 +216,37 @@ export class DuckBrain {
       maxChars: Number(this.values['speak.maxChars'] ?? 40),
       log: this.log,
       onSentence: (s) => {
+        // Past the cap the sentence is dropped rather than spoken, and generation is
+        // aborted. The persona asks for at most three sentences; the model ignores it,
+        // and one measured turn produced eleven chunks -- about fifty seconds of duck
+        // answering a two-character mis-hearing. A spoken conversation needs a limit
+        // that does not depend on the model behaving.
+        if (this._capped) return
         sentences.push(s)
         opts.onSentence?.(s)
         if (speak) {
           this.speaker.start() // overlap: play while the rest is still being thought
           this.speaker.enqueue(s)
         }
+        if (speak && sentences.length >= maxSentences) {
+          this._capped = true
+          this.cappedTurns++
+          this.log?.info?.('brain.turn.capped', { turn: this.turnSeq, cap: maxSentences })
+          this.abort()
+        }
       },
     })
     const startedAt = Date.now()
-    this.log?.req?.('brain.turn', { turn: this.turnSeq, chars: String(userText ?? '').length, speak })
+    const maxSentences = Math.max(1, Number(this.values['speak.maxSentences'] ?? 3))
+    this._capped = false
+    this.log?.req?.('brain.turn', { turn: this.turnSeq, chars: String(userText ?? '').length, speak, cap: maxSentences })
     try {
       await this.agent.prompt(String(userText ?? ''))
+    } catch (e) {
+      // Aborting our own generation is the plan working, not a fault. Anything else
+      // still has to surface, or a broken turn looks like a short answer.
+      if (!this._capped) throw e
+      this.log?.debug?.('brain.turn.aborted_at_cap', { err: String(e?.message ?? e).slice(0, 120) })
     } finally {
       // A failed or aborted generation still has to flush what already streamed,
       // otherwise the duck stops mid-word and the operator hears a truncation.
@@ -241,8 +262,21 @@ export class DuckBrain {
       await this.speaker.idle()
       spokenMs = Date.now() - t0
     }
-    this.log?.res?.('brain.turn', { turn: this.turnSeq, sentences: sentences.length, gen_ms: genMs, total_ms: Date.now() - t0, speak_ms: spokenMs })
-    return { text: this.lastText, sentences, ms: Date.now() - t0, spoken: speak && sentences.length > 0 }
+    this.log?.res?.('brain.turn', {
+      turn: this.turnSeq,
+      sentences: sentences.length,
+      gen_ms: genMs,
+      total_ms: Date.now() - t0,
+      speak_ms: spokenMs,
+      capped: this._capped,
+    })
+    return {
+      text: this.lastText,
+      sentences,
+      ms: Date.now() - t0,
+      spoken: speak && sentences.length > 0,
+      truncated: this._capped,
+    }
   }
 
   /**

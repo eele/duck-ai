@@ -166,10 +166,19 @@ export function makeBoardPlayer({ values, log, board, script, synth: synthOverri
     /** Stop the current utterance: kill pw-play on the board and trust nothing. */
     async abort() {
       try {
-        const r = await board.exec('pkill -f "pw-play /tmp/" && echo KILLED || echo NONE', { timeoutMs: 8000, label: 'tts.abort' })
-        const killed = /KILLED/.test(r.text ?? '')
-        log?.info?.('tts.abort', { killed, ms: r.ms })
-        return { killed, reason: killed ? 'pw-play killed' : (r.text ?? '').slice(-60) }
+        // The bracket keeps pkill from matching the very shell that runs it: the
+        // remote command line contains the pattern, so a plain -f match kills the
+        // session that is answering us and ssh reports 255. Seen in the 20-turn run.
+        const r = await board.exec('pkill -f "[p]w-play /tmp/" ; echo DONE_$?', { timeout: 10, label: 'tts.abort' })
+        const code = /DONE_(\d+)/.exec(r.text ?? '')
+        const killed = code && (code[1] === '0' || code[1] === '1') && r.code === 0
+        log?.info?.('tts.abort', { exit: r.code, pkill: code ? code[1] : 'n/a', ms: r.ms })
+        // pkill exits 1 when nothing matched: silence is a legitimate answer, an ssh
+        // failure is not, and the two must not look the same in the log.
+        return {
+          killed: code?.[1] === '0',
+          reason: r.code === 0 ? (code?.[1] === '0' ? 'pw-play killed' : 'nothing playing') : `ssh exit=${r.code}`,
+        }
       } catch (e) {
         return { killed: false, reason: String(e?.message ?? e) }
       }

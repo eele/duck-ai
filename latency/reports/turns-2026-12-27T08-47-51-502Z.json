@@ -1,0 +1,191 @@
+{
+  "turns": 15,
+  "cold": {
+    "ttfa_final": 2160,
+    "gen_ms": 10878
+  },
+  "warm_ttfa_final_p50": 1613,
+  "warm_ttfa_final_p95": 2337,
+  "warm_ttfa_final_max": 2337,
+  "skipped": 5,
+  "errors": 0,
+  "ttfa_final_p50": 1630,
+  "ttfa_final_p95": 2337,
+  "ttfa_final_max": 2337,
+  "ttfa_eos_p50": 4249,
+  "ttfa_eos_p95": 5750,
+  "ttfa_eos_max": 5750,
+  "gen_p50": 3315,
+  "targets": {
+    "p50_ms": 1600,
+    "p95_ms": 2600
+  },
+  "tts_mode": "board",
+  "rows": [
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "给你一起发。",
+      "ttfa_final": 2160,
+      "ttfa_eos": 4249,
+      "overlap": false,
+      "gen_ms": 10878,
+      "sentences": 2,
+      "audio_s": 2.75
+    },
+    {
+      "file": "0001_t6.15-9.15_vadpad_我你对他们家人后行.wav",
+      "asked": "我你对他们家人后行",
+      "heard": "Me first name.",
+      "ttfa_final": 2182,
+      "ttfa_eos": 4955,
+      "overlap": false,
+      "gen_ms": 6387,
+      "sentences": 3,
+      "audio_s": 2.39
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "你のそし。",
+      "ttfa_final": 2128,
+      "ttfa_eos": 4465,
+      "overlap": false,
+      "gen_ms": 6172,
+      "sentences": 1,
+      "audio_s": 3.6
+    },
+    {
+      "file": "0003_t24.45-27.13_vadpad_这是什么颜色.wav",
+      "asked": "这是什么颜色",
+      "heard": "He.",
+      "ttfa_final": 1579,
+      "ttfa_eos": 3906,
+      "overlap": false,
+      "gen_ms": 3102,
+      "sentences": 1,
+      "audio_s": 2.42
+    },
+    {
+      "file": "0001_t1.06-3.83_vadpad_今天天气怎么样嗯.wav",
+      "asked": "今天天气怎么样嗯",
+      "heard": "The.",
+      "ttfa_final": 1445,
+      "ttfa_eos": 4012,
+      "overlap": false,
+      "gen_ms": 2733,
+      "sentences": 1,
+      "audio_s": 2.42
+    },
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "也明明是发芽。",
+      "ttfa_final": 1887,
+      "ttfa_eos": 3975,
+      "overlap": false,
+      "gen_ms": 4309,
+      "sentences": 3,
+      "audio_s": 2.8
+    },
+    {
+      "file": "0002_t13.25-17.15_vadpad_请你描述一下当前的环境.wav",
+      "asked": "请你描述一下当前的环境",
+      "heard": "M name.",
+      "ttfa_final": 2337,
+      "ttfa_eos": 5750,
+      "overlap": false,
+      "gen_ms": 6628,
+      "sentences": 1,
+      "audio_s": 2.23
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "你をそ些。",
+      "ttfa_final": 2163,
+      "ttfa_eos": 4523,
+      "overlap": false,
+      "gen_ms": 6096,
+      "sentences": 1,
+      "audio_s": 3.57
+    },
+    {
+      "file": "0003_t24.45-27.13_vadpad_这是什么颜色.wav",
+      "asked": "这是什么颜色",
+      "heard": "He has.",
+      "ttfa_final": 1630,
+      "ttfa_eos": 3897,
+      "overlap": false,
+      "gen_ms": 3198,
+      "sentences": 1,
+      "audio_s": 2.64
+    },
+    {
+      "file": "0001_t1.06-3.83_vadpad_今天天气怎么样嗯.wav",
+      "asked": "今天天气怎么样嗯",
+      "heard": "The.",
+      "ttfa_final": 1329,
+      "ttfa_eos": 3836,
+      "overlap": false,
+      "gen_ms": 2565,
+      "sentences": 1,
+      "audio_s": 2.07
+    },
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "A.",
+      "ttfa_final": 1372,
+      "ttfa_eos": 3462,
+      "overlap": false,
+      "gen_ms": 3046,
+      "sentences": 1,
+      "audio_s": 2.8
+    },
+    {
+      "file": "0001_t6.15-9.15_vadpad_我你对他们家人后行.wav",
+      "asked": "我你对他们家人后行",
+      "heard": "Me.",
+      "ttfa_final": 1466,
+      "ttfa_eos": 4310,
+      "overlap": false,
+      "gen_ms": 2857,
+      "sentences": 1,
+      "audio_s": 2.26
+    },
+    {
+      "file": "0002_t13.25-17.15_vadpad_请你描述一下当前的环境.wav",
+      "asked": "请你描述一下当前的环境",
+      "heard": "There.",
+      "ttfa_final": 1613,
+      "ttfa_eos": 5091,
+      "overlap": false,
+      "gen_ms": 3315,
+      "sentences": 1,
+      "audio_s": 3.51
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "你そ些。",
+      "ttfa_final": 2167,
+      "ttfa_eos": 4527,
+      "overlap": false,
+      "gen_ms": 6450,
+      "sentences": 3,
+      "audio_s": 3.57
+    },
+    {
+      "file": "0003_t24.45-27.13_vadpad_这是什么颜色.wav",
+      "asked": "这是什么颜色",
+      "heard": "He.",
+      "ttfa_final": 1399,
+      "ttfa_eos": 3785,
+      "overlap": false,
+      "gen_ms": 2884,
+      "sentences": 1,
+      "audio_s": 2.42
+    }
+  ]
+}

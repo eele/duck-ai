@@ -15,6 +15,7 @@
  */
 import { findScript, makeHostPlayer } from './hostTts.js'
 import { makeBoardPlayer } from './boardPlayer.js'
+import { Speaker } from './speaker.js'
 
 export function makePlayer(cfg, deps = {}) {
   const { values, log } = cfg
@@ -38,4 +39,16 @@ export function makePlayer(cfg, deps = {}) {
     return makeBoardPlayer({ values, log, board: deps.board, script: script.script })
   }
   return makeHostPlayer(cfg, deps)
+}
+
+/**
+ * Build a speaker from effective config. It lives next to the mode dispatcher because
+ * that is where the knowledge of "what does speaking on this setup mean" sits -- and
+ * because a CLI-local copy left every other entry point (the latency harness, the
+ * voice loop) free to build a speaker slightly differently, which is how a benchmark
+ * ends up measuring a program that is not the product.
+ */
+export function makeSpeaker(cfg, board, log) {
+  const player = makePlayer(cfg, { board })
+  return new Speaker({ player, log, guardS: Number(cfg.values['audio.guardS']) })
 }

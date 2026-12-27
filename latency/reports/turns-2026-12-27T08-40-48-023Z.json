@@ -1,0 +1,116 @@
+{
+  "turns": 9,
+  "cold": {
+    "ttfa_final": 2103,
+    "gen_ms": 8483
+  },
+  "warm_ttfa_final_p50": 1804,
+  "warm_ttfa_final_p95": 2759,
+  "warm_ttfa_final_max": 2759,
+  "skipped": 11,
+  "errors": 0,
+  "ttfa_final_p50": 2103,
+  "ttfa_final_p95": 2759,
+  "ttfa_final_max": 2759,
+  "ttfa_eos_p50": 4445,
+  "ttfa_eos_p95": 5077,
+  "ttfa_eos_max": 5077,
+  "gen_p50": 46391,
+  "targets": {
+    "p50_ms": 1600,
+    "p95_ms": 2600
+  },
+  "tts_mode": "board",
+  "rows": [
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "给你一起发。",
+      "ttfa_final": 2103,
+      "ttfa_eos": 4192,
+      "gen_ms": 8483,
+      "sentences": 2,
+      "audio_s": 2.75
+    },
+    {
+      "file": "0001_t6.15-9.15_vadpad_我你对他们家人后行.wav",
+      "asked": "我你对他们家人后行",
+      "heard": "Me first name.",
+      "ttfa_final": 2304,
+      "ttfa_eos": 5077,
+      "gen_ms": 6226,
+      "sentences": 1,
+      "audio_s": 2.39
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "そ些。",
+      "ttfa_final": 2110,
+      "ttfa_eos": 4445,
+      "gen_ms": 16108,
+      "sentences": 4,
+      "audio_s": 3.64
+    },
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "The.",
+      "ttfa_final": 1476,
+      "ttfa_eos": -36155,
+      "gen_ms": 37632,
+      "sentences": 11,
+      "audio_s": 2.29
+    },
+    {
+      "file": "0001_t6.15-9.15_vadpad_我你对他们家人后行.wav",
+      "asked": "我你对他们家人后行",
+      "heard": "给你明是发。",
+      "ttfa_final": 1804,
+      "ttfa_eos": -45855,
+      "gen_ms": 47660,
+      "sentences": 12,
+      "audio_s": 2.87
+    },
+    {
+      "file": "0002_t13.25-17.15_vadpad_请你描述一下当前的环境.wav",
+      "asked": "请你描述一下当前的环境",
+      "heard": "Mean his name.",
+      "ttfa_final": 2759,
+      "ttfa_eos": -47868,
+      "gen_ms": 50627,
+      "sentences": 11,
+      "audio_s": 2.32
+    },
+    {
+      "file": "0003_t65.45-67.64_vadpad_请往前走.wav",
+      "asked": "请往前走",
+      "heard": "He.",
+      "ttfa_final": 1670,
+      "ttfa_eos": -49336,
+      "gen_ms": 51007,
+      "sentences": 11,
+      "audio_s": 2.68
+    },
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "The.",
+      "ttfa_final": 1785,
+      "ttfa_eos": -48727,
+      "gen_ms": 50513,
+      "sentences": 11,
+      "audio_s": 2.36
+    },
+    {
+      "file": "0003_t24.45-27.13_vadpad_这是什么颜色.wav",
+      "asked": "这是什么颜色",
+      "heard": "你没些。",
+      "ttfa_final": 2276,
+      "ttfa_eos": -44114,
+      "gen_ms": 46391,
+      "sentences": 10,
+      "audio_s": 3.64
+    }
+  ]
+}

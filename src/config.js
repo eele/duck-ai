@@ -89,6 +89,9 @@ export const DEFAULTS = {
   'speak.firstMin': { env: 'DUCK_SPEAK_FIRST_MIN', def: 8, kind: 'int' },
   'speak.commaMin': { env: 'DUCK_SPEAK_COMMA_MIN', def: 12, kind: 'int' },
   'speak.maxChars': { env: 'DUCK_SPEAK_MAX_CHARS', def: 40, kind: 'int' },
+  // Hard per-turn sentence budget. The persona politely asks for <=3 and the model
+  // ignores it; a person waiting for a reply needs a ceiling that holds regardless.
+  'speak.maxSentences': { env: 'DUCK_SPEAK_MAX_SENTENCES', def: 3, kind: 'int' },
 
   'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'off' },
   'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },

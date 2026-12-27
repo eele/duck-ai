@@ -123,7 +123,9 @@ export function makeHostPlayer({ values, log }, deps = {}) {
         }
       }
       if (!deps.board) return { killed: false, reason: 'no board handle' }
-      const r = await deps.board.exec("pkill -f 'pw-play' ; echo PKILLED", { label: 'tts.abort', timeoutMs: 6000 })
+      // Same bracket trick as boardPlayer: -f 'pw-play' also matches the remote shell
+      // that runs the pkill, which takes the SSH session down with it.
+      const r = await deps.board.exec("pkill -f '[p]w-play' ; echo DONE_$?", { label: 'tts.abort', timeout: 10 })
       return { killed: r.text.includes('PKILLED'), reason: r.text.slice(0, 60) }
     },
   }

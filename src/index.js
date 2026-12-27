@@ -18,10 +18,10 @@ import { Camera } from './camera/capture.js'
 import { runDoctor } from './health/doctor.js'
 import { LlmClient, SYSTEM_PROMPT } from './llm/client.js'
 import { detectMic } from './audio/mic.js'
-import { Speaker } from './speak/speaker.js'
-import { makePlayer } from './speak/player.js'
+import { makeSpeaker } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
+import { VoiceLoop } from './listen/loop.js'
 import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource } from './listen/asr.js'
 import { replayWav } from './listen/replay.js'
 
@@ -51,8 +51,16 @@ Environment overrides config.json; see .env.example.
 `
 
 async function main(argv) {
-  const cmd = argv[0] ?? 'help'
-  const args = argv.slice(1)
+  let cmd = argv[0] ?? 'help'
+  // `start` is the same machine as `listen` with no window: one conversation until a
+  // turn budget is used up or someone hits Ctrl-C. Keeping it as a flag on listen
+  // rather than a second command means one code path -- two copies of a voice loop is
+  // how you end up with a persistent path that never got the half-duplex fix.
+  if (cmd === 'start') {
+    args = ['-1', args[1] ?? String(cfg.values['listen.input']), args[0] ?? '0']
+    cmd = 'listen'
+  }
+  let args = argv.slice(1)
   const cfg = loadConfig({ quiet: cmd === 'help' || cmd === 'metrics' || cmd === 'trace' })
   const log = new Logger({ level: cfg.values['log.level'] })
   const board = new Board({ values: cfg.values, log })
@@ -153,13 +161,22 @@ async function main(argv) {
           extraArgs: cfg.values['asr.extraArgs'],
           log,
         })
-        asr.gateOpen = () => !speaker.busy()
+        const loop = new VoiceLoop({
+          asr,
+          speaker,
+          brain,
+          log,
+          aliases: cfg.values['steer.aliases'],
+          onTurn: (t) => {
+            if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
+          },
+        })
         let heard = ''
-        asr.onFinal = async (p) => {
-          if (!p.text) return
-          heard = p.text
-          process.stdout.write(`\n👂 ${p.text}\n`)
-          await brain.say(p.text)
+        const orig = loop.handleFinal.bind(loop)
+        loop.handleFinal = async (p) => {
+          const r = await orig(p)
+          if (r?.text) heard = r.text
+          return r
         }
         asr.start()
         process.stdout.write(`🔁 回放 ${wav} → 识别 → 回答\n`)
@@ -209,9 +226,18 @@ async function main(argv) {
         extraArgs: cfg.values['asr.extraArgs'],
         log,
       })
-      // Half-duplex by construction: the mic is shut while the duck talks and during
-      // the tail guard after it. Self-hearing was measured, so it is gated, not tuned.
-      asr.gateOpen = () => !speaker.busy()
+      const loop = new VoiceLoop({
+        asr,
+        speaker,
+        brain,
+        log,
+        aliases: cfg.values['steer.aliases'],
+        maxTurns: Number(args[2] ?? 0),
+        onTurn: (t) => {
+          if (t.kind === 'stop') process.stdout.write(`🤫 闭嘴了（${t.text}）\n`)
+          else if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
+        },
+      })
       const cap = new Capture({
         board,
         src,
@@ -220,16 +246,11 @@ async function main(argv) {
         onData: (b) => asr.feed(b),
       })
       let heard = ''
-      asr.onFinal = async (p) => {
-        if (!p.text) return
-        heard = p.text
-        process.stdout.write(`\n👂 ${p.text}\n`)
-        if (isStopWord(p.text)) {
-          await brain.interrupt()
-          process.stdout.write('🤫 闭嘴了\n')
-          return
-        }
-        await brain.say(p.text)
+      const origFinal = loop.handleFinal.bind(loop)
+      loop.handleFinal = async (p) => {
+        const r = await origFinal(p)
+        if (r?.text) heard = r.text
+        return r
       }
       process.on('SIGINT', () => {
         Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {}), keep?.stop().catch(() => {})])
@@ -238,7 +259,15 @@ async function main(argv) {
       asr.start()
       cap.start()
       process.stdout.write(`🎙  ${foundSrc.kind}:${src} — 听着（${secs}s），${foundSrc.kind === 'bt' ? '戴上耳机' : '对着鸭子'}说话\n`)
-      await new Promise((r) => setTimeout(r, secs * 1000))
+      // secs < 0: keep listening until the turn budget is spent (or Ctrl-C).
+      const deadline = secs > 0 ? Date.now() + secs * 1000 : Infinity
+      while (Date.now() < deadline) {
+        if (loop.exhausted()) {
+          log.info('listen.turns_exhausted', { turns: loop.turns.length })
+          break
+        }
+        await new Promise((r) => setTimeout(r, 200))
+      }
       await cap.stop()
       await speaker.idle() // let a spoken answer finish before the worker goes away
       await asr.stop()
@@ -320,11 +349,6 @@ async function warmMux(board, log) {
     log?.warn?.('transport.mux.failed', { err: String(e?.message ?? e) })
     return { text: '', code: -1, ms: -1 }
   }
-}
-
-function makeSpeaker(cfg, board, log) {
-  const player = makePlayer(cfg, { board })
-  return new Speaker({ player, log, guardS: Number(cfg.values['audio.guardS']) })
 }
 
 main(process.argv.slice(2)).then(

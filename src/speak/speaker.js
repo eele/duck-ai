@@ -122,6 +122,11 @@ export class Speaker {
     if (this.firstAudioMs !== null) return
     this.firstAudioMs = Date.now() - this.t0
     this.log?.info?.('speaker.first_audio', { ms: this.firstAudioMs, basis, chars: String(text ?? '').length })
+    // Hook for callers that need a different zero point. The speaker measures from
+    // its own turn start; a voice loop needs the wait measured from when the sentence
+    // was heard, which is a few hundred milliseconds earlier and is the number the
+    // person is actually waiting for.
+    this.onFirstAudio?.({ ms: this.firstAudioMs, basis, text })
   }
 
   /**
