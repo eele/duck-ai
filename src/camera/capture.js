@@ -248,9 +248,14 @@ export class Camera {
     return {
       ok: this.backend === 'webrtc',
       backend: this.backend,
-      summary: lan
-        ? 'signalling healthy; a consumer from this machine can attempt ICE'
-        : 'signalling healthy but mediad advertises only loopback: check the board network',
+      summary: !lan
+        ? 'signalling healthy but mediad advertises only loopback: check the board network'
+        : this.backend === 'webrtc'
+          ? 'signalling healthy; a consumer from this machine can attempt ICE'
+          // On the grab path this line is information about a road not taken, and it read
+          // like a warning about the one in use. Say which backend is running and what it
+          // costs, and keep the ICE news as the aside it is.
+          : 'each frame restarts mediad (~1s blink on the vendor viewer); webrtc is reachable from here but is not what is running',
       fields,
     }
   }

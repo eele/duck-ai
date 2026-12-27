@@ -7,7 +7,10 @@
  * a sandbox restart". That makes it more important than a usual health check,
  * which is why it is console-only and prints why each item failed.
  */
+import path from 'node:path'
 import { detectMic } from '../audio/mic.js'
+import { findAsrScript } from '../listen/asr.js'
+import { findDaemonScript } from '../speak/ttsDaemon.js'
 import { ARROW } from '../log.js'
 
 const OK = 'ok'
@@ -95,8 +98,22 @@ export async function runDoctor(board, camera, cfg, log) {
   }
   push('llm.endpoint', llm.status, `${llm.note} model=${v['llm.model']} reasoning=${v['llm.reasoning']}`)
 
-  // 6. python workers: ASR/TTS resident workers arrive with the voice loop.
-  push('workers', WARN, 'asr/tts workers not built yet (milestone M1/M2)')
+  // 6. python workers. The two resident helpers are files in the checkout, not services
+  // to poll: what an operator can act on is whether they are there and whether the
+  // config will use them. A hardcoded WARN that outlives the milestone it describes
+  // trains everyone to ignore the line -- this one said "not built yet (M1/M2)" long
+  // after both workers were built and running.
+  const pkgDir = v['transport.pkgDir'] || process.env.DUCK_PKG_DIR || ''
+  let asrPath = null
+  let ttsPath = null
+  try { asrPath = findAsrScript(pkgDir).script } catch { /* missing */ }
+  try { ttsPath = findDaemonScript(pkgDir).script } catch { /* missing */ }
+  push(
+    'workers',
+    asrPath && ttsPath ? OK : WARN,
+    `asr=${asrPath ? path.basename(asrPath) : 'missing'} tts=${ttsPath ? path.basename(ttsPath) : 'missing'} `
+    + `resident_tts=${v['tts.resident']} pkgDir=${pkgDir || 'unset (set DUCK_PKG_DIR)'}`,
+  )
 
   // 7. servo state, reported only. Servo stays unpowered until the user says the
   //    battery swap happened (decision D10).
