@@ -37,7 +37,11 @@ export function findAsrScript(pkgDir) {
   return { script: '', dir: roots[0] ?? '' }
 }
 
-/** The mic node lookup, run on the board. By name, never by index (id changes on reboot). */
+/** Headset microphone: pactl needs XDG_RUNTIME_DIR or it claims there is no server. */
+export const BT_SOURCE_QUERY =
+  "export XDG_RUNTIME_DIR=/run/user/1000; pactl list sources short | awk '{print $2}' | grep -m1 '^bluez_input'"
+
+/** The built-in mic node lookup, run on the board. By name, never by index (reboot changes it). */
 export const SOURCE_QUERY = 'pw-dump | grep -o \'alsa_input[^"]*aic3104[^"]*\' | head -1'
 
 /** The capture command. Node name is resolved fresh every time; ids change on reboot. */
@@ -56,17 +60,26 @@ export function parseAsrLine(line) {
   const raw = String(line ?? '')
   const trimmed = raw.replace(/^\r+/, '').trim()
   if (!trimmed) return { kind: 'other', text: '', raw }
-  let m = /^\[FINAL([^\]]*)\]\s*(?:\([^)]*\)\s*)?(.*)$/.exec(trimmed)
+  let m = /^\[FINAL([^\]]*)\]\s*(.*)$/.exec(trimmed)
   if (m) {
-    // Everything after the timing paren is the recognised text; the paren itself
-    // carries "1.83s / 精修 214ms", which is latency data we keep, not prose.
+    // The real line carries two machine-only fields before the sentence:
+    //   [FINAL vad_end] t=3.56~6.17 (2.61s / 精修 34ms) 请再说两次。
+    // Strip both. Leaving `t=...` in the text is the kind of bug that looks fine:
+    // the duck repeats a timestamp back at you and no assertion fails anywhere.
     const paren = /\(([\d.]+)s\s*\/\s*(?:精修\s*(\d+)ms|无精修)\)/.exec(trimmed)
+    const span = /(?:^|\s)t=([\d.]+)~([\d.]+)/.exec(trimmed)
+    const text = (m[2] ?? '')
+      .replace(/(?:^|\s)t=[\d.]+~[\d.]+/g, ' ')
+      .replace(/\((?:[\d.]+s\s*\/\s*(?:精修\s*\d+ms|无精修))\)/g, ' ')
+      .trim()
     return {
       kind: 'final',
-      text: (m[2] ?? '').trim(),
+      text,
       raw: trimmed,
       audioS: paren ? Number(paren[1]) : -1,
       refineMs: paren && paren[2] ? Number(paren[2]) : -1,
+      startS: span ? Number(span[1]) : -1,
+      endS: span ? Number(span[2]) : -1,
       why: (m[1] ?? '').trim(),
     }
   }
@@ -109,14 +122,28 @@ export class AsrWorker {
   start() {
     if (this.child) return this
     const t0 = Date.now()
-    this.child = spawn(this.python, this.args, { stdio: ['pipe', 'pipe', 'pipe'], env: process.env })
+    // PYTHONUNBUFFERED is not a nicety: python block-buffers stdout when it is a
+    // pipe, so a whole sentence of partials and the final sit in an 8 KB buffer and
+    // the duck never answers. duck_asr.sh got away with it because its child was
+    // attached to a terminal, where stdout is line-buffered.
+    this.child = spawn(this.python, this.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+    })
     this.startedAt = t0
     this.log?.req?.('asr.spawn', { script: this.script, args: this.args.slice(1).join(' ') })
     let modelReady = false
+    // Line handling is async (a final may take seconds: LLM plus speech), and data
+    // events do not wait for each other. Serialise them through a promise chain --
+    // otherwise two utterances answer each other out of order and the carry buffer
+    // races, which is the sort of corruption that shows up once every fifty turns.
+    let tail = Promise.resolve()
     this.child.stdout.on('data', (b) => {
       const { lines, carry } = splitAsrChunks(b, this.carry)
       this.carry = carry
-      for (const line of lines) this._line(line, (m) => (modelReady = m))
+      tail = tail.then(async () => {
+        for (const line of lines) await this._line(line, (m) => (modelReady = m))
+      })
     })
     this.child.stderr.on('data', (b) => {
       // Model loading and VAD warnings land here; only the last few lines matter.
@@ -131,17 +158,28 @@ export class AsrWorker {
     return this
   }
 
-  _line(line, markReady) {
+  async _line(line, markReady) {
     const p = parseAsrLine(line)
     if (p.kind === 'final') {
       this._finals.push(p)
       this.log?.res?.('asr.final', { chars: p.text.length, audio_s: p.audioS, refine_ms: p.refineMs, since_spawn_ms: Date.now() - this.startedAt })
-      this.onFinal?.(p)
+      // The handler is awaited nowhere: nothing up the stack can see it throw, so an
+      // error here would silently eat the turn -- the duck hears a sentence and says
+      // nothing, and the log looks clean. Log it loudly instead.
+      try {
+        await this.onFinal?.(p)
+      } catch (e) {
+        this.log?.error?.('asr.final_handler', { err: String(e?.stack ?? e).slice(0, 400), text: p.text })
+      }
       markReady(true)
     } else if (p.kind === 'partial') {
       this._partials++
       this.log?.debug?.('asr.partial', { chars: p.text.length, at_s: p.atS })
-      this.onPartial?.(p)
+      try {
+        await this.onPartial?.(p)
+      } catch (e) {
+        this.log?.warn?.('asr.partial_handler', { err: String(e?.message ?? e).slice(0, 200) })
+      }
     } else if (p.kind === 'summary') {
       this.log?.info?.('asr.summary', { line: p.text })
     } else if (line) {
@@ -250,5 +288,99 @@ export class Capture {
         r()
       })
     })
+  }
+}
+
+/**
+ * Which microphone to listen with. `auto` prefers the headset and falls back to the
+ * board's own mic, which is the right order for now: measured 2026-12-27, a worn
+ * headset gives 2229x dynamic range while the built-in electret arrives clipped with
+ * a -30 dBFS noise floor (2.7x) -- neither VAD nor the recogniser can work with that.
+ * The fallback stays wired because a headset is a shared device: it walks off to a
+ * phone without asking, and then the board's own mic is all there is.
+ */
+export function sourcePlan(input) {
+  const mode = String(input ?? 'auto').toLowerCase()
+  if (['airpods', 'bt', 'headset', 'bluez'].includes(mode)) return ['bt']
+  if (['onboard', 'builtin', 'mic', 'aic3104'].includes(mode)) return ['onboard']
+  return ['bt', 'onboard']
+}
+
+export const SOURCE_COMMANDS = { bt: BT_SOURCE_QUERY, onboard: SOURCE_QUERY }
+
+/**
+ * Resolve a recording source on the board, trying the plan in order.
+ * @returns {Promise<{src: string, kind: string, tried: Array<{kind: string, why: string}>}>}
+ */
+export async function resolveSource(board, input, log) {
+  const tried = []
+  for (const kind of sourcePlan(input)) {
+    const r = await board.exec(SOURCE_COMMANDS[kind], { timeout: 15, label: 'mic-source:' + kind })
+    const src = String(r.text || '')
+      .trim()
+      .split('\n')
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .pop() ?? ''
+    if (src) {
+      log?.info?.('mic.source', { kind, src })
+      return { src, kind, tried }
+    }
+    tried.push({ kind, why: 'exit=' + r.code + ' out=' + String(r.text || '').slice(0, 60) })
+  }
+  return { src: '', kind: '', tried }
+}
+
+/**
+ * Headset keepalive. Without a downstream silent stream the SCO link drops to digital
+ * zero 2-3 seconds after it comes up, even with a person speaking into a worn earbud
+ * (measured on this board + AirPods; pipewire issue #2689). The silence goes to the
+ * ear, is inaudible, and does not stop us recording the same link's microphone.
+ *
+ * This is not an optimisation. Capturing from a headset without it yields pristine
+ * digital silence -- the worst class of failure, because pw-record, SSH, the VAD and
+ * the logs all report success while nothing is being heard.
+ */
+export class Keepalive {
+  constructor({ board, local, remote = '/tmp/bt_keepalive.sh', log }) {
+    this.board = board
+    this.local = local
+    this.remote = remote
+    this.log = log
+    this.started = false
+  }
+
+  async start() {
+    const here = await this.board.exec('test -f ' + this.remote + ' && echo YES || echo NO', { timeout: 10, label: 'keepalive.check' })
+    if (!String(here.text || '').includes('YES')) {
+      if (!this.local) return { ok: false, why: 'not on board and asr.keepaliveScript is unset' }
+      const put = await this.board.put(this.local, { label: 'keepalive.push' })
+      if (put.code !== 0) return { ok: false, why: 'push failed exit=' + put.code }
+      // scp lands wherever the transport's package directory is, which is not
+      // necessarily where this class was told to look. Ask the board where it
+      // actually went rather than duplicating that knowledge here -- a second copy
+      // of a path rule is a second chance to be wrong about it.
+      const base = String(this.local).split('/').pop()
+      const locate = await this.board.exec(
+        `find /tmp /home -maxdepth 3 -name ${base} 2>/dev/null | head -1`,
+        { timeout: 15, label: 'keepalive.locate' },
+      )
+      const where = String(locate.text || '').trim().split('\n').filter(Boolean)[0]
+      if (where) this.remote = where
+      await this.board.exec('chmod +x ' + this.remote, { timeout: 10, label: 'keepalive.chmod' })
+    }
+    const r = await this.board.exec('bash ' + this.remote + ' start', { timeout: 20, label: 'keepalive.start' })
+    this.started = true
+    const detail = String(r.text || '').trim()
+    this.log?.info?.('keepalive.start', { exit: r.code, detail: detail.slice(0, 160) })
+    return { ok: r.code === 0 && !/失败|fail/i.test(detail), detail, exit: r.code }
+  }
+
+  async stop() {
+    if (!this.started) return { ok: true, why: 'never started' }
+    this.started = false
+    const r = await this.board.exec('bash ' + this.remote + ' stop', { timeout: 15, label: 'keepalive.stop' })
+    this.log?.info?.('keepalive.stop', { detail: String(r.text || '').trim().slice(0, 120) })
+    return { ok: r.code === 0 }
   }
 }

@@ -16,6 +16,16 @@ assert.equal(p.audioS, 1.83)
 assert.equal(p.refineMs, 214)
 assert.equal(p.why, 'vad_end')
 
+// the shape the board actually emits, with a span prefix in front of the timing
+// paren. Left in place it becomes part of the sentence and the duck reads a
+// timestamp back at you -- text length is the only clue, so pin it here.
+const spanned = parseAsrLine('[FINAL vad_end      ] t=3.56~6.17 (2.61s / 精修 34ms) 请再说两次。')
+assert.equal(spanned.kind, 'final')
+assert.equal(spanned.text, '请再说两次。')
+assert.equal(spanned.startS, 3.56)
+assert.equal(spanned.endS, 6.17)
+assert.equal(spanned.audioS, 2.61)
+
 // timeout path has no refine stage, so the paren reads differently
 const t = parseAsrLine('[FINAL timeout      ] (0.62s / 无精修) 你好')
 assert.equal(t.kind, 'final')

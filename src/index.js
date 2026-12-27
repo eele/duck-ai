@@ -22,7 +22,18 @@ import { Speaker } from './speak/speaker.js'
 import { makePlayer } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
-import { AsrWorker, Capture, findAsrScript, SOURCE_QUERY } from './listen/asr.js'
+import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource } from './listen/asr.js'
+import { replayWav } from './listen/replay.js'
+
+/** Silence is a stream event: it is what tells the VAD a sentence has finished. */
+async function replaySilence(worker, seconds) {
+  const frame = Buffer.alloc(1920, 0)
+  const frames = Math.round((seconds * 16000 * 2) / frame.length)
+  for (let i = 0; i < frames; i++) {
+    worker.feed(frame)
+    await new Promise((r) => setTimeout(r, 60))
+  }
+}
 
 const HELP = `duck-ai -- the talking duck's brain
 
@@ -118,6 +129,8 @@ async function main(argv) {
       // One listening window: capture N seconds, recognise, answer out loud. It is
       // M2's loop reduced to one turn, which is the honest way to bring both
       // directions up without hiding a self-hearing bug inside a long session.
+      const wavIdx = args.indexOf('--wav')
+      const wav = wavIdx > -1 ? String(args[wavIdx + 1] ?? '') : ''
       const secs = Number(args[0] ?? cfg.values['listen.seconds'])
       const found = findAsrScript(cfg.values['transport.pkgDir'])
       if (!found.script) {
@@ -126,11 +139,65 @@ async function main(argv) {
       }
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
       await warmMux(board, log)
-      const probe = await board.exec(SOURCE_QUERY, { timeout: 15, label: 'mic-source' })
-      const src = (probe.stdout || '').trim().split('\n')[0].trim()
-      if (!src) {
-        log.error('mic.no_source', { stderr: probe.stderr.slice(-200), hint: 'no aic3104 PipeWire input node' })
+      // Replay mode: the recognised half comes from a recording, everything after it
+      // (LLM, sentence release, speech, board playback, mic gating) is the live path.
+      // This is how the answer half gets tested without a person and a VAD agreeing.
+      if (wav) {
+        const speaker = makeSpeaker(cfg, board, log)
+        const brain = new DuckBrain({ values: cfg.values, log, speaker })
+        const asr = new AsrWorker({
+          script: found.script,
+          python: String(cfg.values['asr.python']),
+          chunkMs: Number(cfg.values['asr.chunkMs']),
+          frameMs: Number(cfg.values['asr.frameMs']),
+          extraArgs: cfg.values['asr.extraArgs'],
+          log,
+        })
+        asr.gateOpen = () => !speaker.busy()
+        let heard = ''
+        asr.onFinal = async (p) => {
+          if (!p.text) return
+          heard = p.text
+          process.stdout.write(`\n👂 ${p.text}\n`)
+          await brain.say(p.text)
+        }
+        asr.start()
+        process.stdout.write(`🔁 回放 ${wav} → 识别 → 回答\n`)
+        const fed = await replayWav(asr, wav)
+        // Trailing silence in the stream is what closes an utterance: the VAD advances
+        // on audio, so an idle pipeline never decides the sentence has ended.
+        await replaySilence(asr, 1.2)
+        await speaker.idle()
+        await new Promise((r) => setTimeout(r, 1500))
+        await asr.stop()
+        log.info('listen.replay_done', { fed_s: fed.seconds, heard_chars: heard.length, ...asr.stats() })
+        return heard ? 0 : 6
+      }
+
+      const want = String(args[1] ?? cfg.values['listen.input'])
+      const foundSrc = await resolveSource(board, want, log)
+      if (!foundSrc.src) {
+        log.error('mic.no_source', { want, tried: foundSrc.tried, hint: '耳机没连/没戴，或板上 aic3104 输入节点不存在' })
         return 4
+      }
+      const src = foundSrc.src
+      // A headset microphone is unusable without the downlink keepalive: the SCO
+      // link reports itself up and then delivers digital zero. See Keepalive.
+      const keep =
+        foundSrc.kind === 'bt' && cfg.values['listen.keepalive']
+          ? new Keepalive({
+              board,
+              local: String(cfg.values['asr.keepaliveScript'] || '') || undefined,
+              remote: String(cfg.values['asr.keepalivePath']),
+              log,
+            })
+          : null
+      if (keep) {
+        const k = await keep.start()
+        if (!k.ok) {
+          log.error('keepalive.failed', { ...k, hint: '没有保活，耳机麦只会送数字零；要么修保活，要么 --input onboard' })
+          return 5
+        }
       }
       const speaker = makeSpeaker(cfg, board, log)
       const brain = new DuckBrain({ values: cfg.values, log, speaker })
@@ -165,15 +232,17 @@ async function main(argv) {
         await brain.say(p.text)
       }
       process.on('SIGINT', () => {
-        Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {})]).finally(() => process.exit(130))
+        Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {}), keep?.stop().catch(() => {})])
+          .finally(() => process.exit(130))
       })
       asr.start()
       cap.start()
-      process.stdout.write(`🎙  ${src} — 听着（${secs}s），对着鸭子说话\n`)
+      process.stdout.write(`🎙  ${foundSrc.kind}:${src} — 听着（${secs}s），${foundSrc.kind === 'bt' ? '戴上耳机' : '对着鸭子'}说话\n`)
       await new Promise((r) => setTimeout(r, secs * 1000))
       await cap.stop()
       await speaker.idle() // let a spoken answer finish before the worker goes away
       await asr.stop()
+      await keep?.stop()
       log.info('listen.done', { heard_chars: heard.length, ...asr.stats() })
       if (!heard) {
         process.stdout.write('没听到可用的话。看上面 capture.* 与 asr.* 事件：bytes_dropped 非零说明鸭子自己说话占住了窗口；bytes_in 为 0 说明采集没起来。\n')

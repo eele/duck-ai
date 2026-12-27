@@ -51,6 +51,11 @@ export const DEFAULTS = {
   'asr.python': { env: 'DUCK_ASR_PYTHON', def: 'python3' },
   'asr.extraArgs': { env: 'DUCK_ASR_ARGS', def: [], kind: 'list' },
   'listen.seconds': { env: 'DUCK_LISTEN_SECONDS', def: 8, kind: 'float' },
+  // auto = headset first, built-in mic as fallback (sourcePlan carries the numbers)
+  'listen.input': { env: 'DUCK_LISTEN_INPUT', def: 'auto' },
+  'listen.keepalive': { env: 'DUCK_LISTEN_KEEPALIVE', def: true, kind: 'bool' },
+  'asr.keepaliveScript': { env: 'DUCK_KEEPALIVE_SCRIPT', def: '' },
+  'asr.keepalivePath': { env: 'DUCK_KEEPALIVE_PATH', def: '/tmp/bt_keepalive.sh' },
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
 
   'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },
