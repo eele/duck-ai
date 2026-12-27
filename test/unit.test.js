@@ -1,3 +1,4 @@
+import { startAsListen } from '../src/index.js'
 /**
  * Unit tests that need no board, no network and no models.
  * Run: npm test   (node --test)
@@ -293,4 +294,16 @@ test('.env.example only names settings that actually exist', () => {
   assert.ok(named.size >= Object.keys(DEFAULTS).length - 2, 'the template must cover the schema, not a subset of it')
   const missing = [...envNames].filter((n) => !named.has(n))
   assert.deepEqual(missing, [], `.env.example is missing settings that exist: ${missing.join(', ')}`)
+})
+
+test('start maps onto listen without inventing a second voice loop', () => {
+  // start [轮数] [输入] -> listen [秒=-1] [输入] [轮数]. The order swap is the whole
+  // reason this is a tested function: the day it was inline, `args` was read before it
+  // was declared and every command died on a TDZ ReferenceError before printing usage.
+  const mapped = startAsListen(['start'], 'auto')
+  assert.equal(mapped.cmd, 'listen', 'the command must travel with the arguments')
+  assert.deepEqual(mapped.args, ['-1', 'auto', '0'])
+  assert.deepEqual(startAsListen(['start', '5'], 'auto').args, ['-1', 'auto', '5'], 'a bare number after start is the turn budget')
+  assert.deepEqual(startAsListen(['start', '5', 'airpods'], 'auto').args, ['-1', 'airpods', '5'])
+  assert.deepEqual(startAsListen(['start', '0', 'onboard'], 'auto').args, ['-1', 'onboard', '0'], '0 turns means no budget, not "stop now"')
 })

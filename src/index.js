@@ -11,6 +11,7 @@
  * Subcommands that are not implemented yet exit with a code and say so instead of
  * pretending: an early exit is honest, a stub that returns success is not.
  */
+import { pathToFileURL } from 'node:url'
 import { loadConfig, redacted, CONFIG_SOURCES } from './config.js'
 import { Logger } from './log.js'
 import { Board } from './transport/pool.js'
@@ -50,18 +51,33 @@ const HELP = `duck-ai -- the talking duck's brain
 Environment overrides config.json; see .env.example.
 `
 
+/**
+ * `start [轮数] [输入]` in terms of `listen [秒] [输入] [轮数]`.
+ *
+ * A function rather than three inline lines because the prologue that reshapes the
+ * command line runs before anything else in main(), and a typo there is a TDZ
+ * ReferenceError that kills every command -- which is exactly how `start` shipped in
+ * M2: the README said it worked, and nothing had ever dispatched it.
+ */
+export function startAsListen(argv, defaultInput) {
+  // The command name comes back with the arguments on purpose. Returning only the
+  // arguments is a design where the caller has to remember a second half of the
+  // rewrite; forget it and `start` falls through to `cli.unknown`, which is how this
+  // command shipped twice -- once as a TDZ ReferenceError, once as an unknown command.
+  return { cmd: 'listen', args: ['-1', argv[2] ?? String(defaultInput), argv[1] ?? '0'] }
+}
+
 async function main(argv) {
   let cmd = argv[0] ?? 'help'
+  const cfg = loadConfig({ quiet: cmd === 'help' || cmd === 'metrics' || cmd === 'trace' })
+  let args = argv.slice(1)
   // `start` is the same machine as `listen` with no window: one conversation until a
   // turn budget is used up or someone hits Ctrl-C. Keeping it as a flag on listen
   // rather than a second command means one code path -- two copies of a voice loop is
   // how you end up with a persistent path that never got the half-duplex fix.
   if (cmd === 'start') {
-    args = ['-1', args[1] ?? String(cfg.values['listen.input']), args[0] ?? '0']
-    cmd = 'listen'
+    ;({ cmd, args } = startAsListen(argv, cfg.values['listen.input']))
   }
-  let args = argv.slice(1)
-  const cfg = loadConfig({ quiet: cmd === 'help' || cmd === 'metrics' || cmd === 'trace' })
   const log = new Logger({ level: cfg.values['log.level'] })
   const board = new Board({ values: cfg.values, log })
   const camera = new Camera({ values: cfg.values, log }, board)
@@ -314,37 +330,6 @@ async function main(argv) {
       return 0
     }
 
-    case 'look': {
-      const question = args.join(' ') || '你看到了什么？用一两句话说明。'
-      log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
-      const frame = await camera.grab({ question })
-      if (!frame.ok) {
-        log.warn('camera.unavailable', { reason: frame.reason })
-        process.stdout.write(`眼睛没接上：${frame.reason}\n`)
-        return 1
-      }
-      const r = await llm.chat(
-        [
-          { role: 'system', content: SYSTEM_PROMPT + ' 只描述画面里确实存在的东西。' },
-          { role: 'user', content: question },
-        ],
-        { images: [frame.png.toString('base64')] },
-      )
-      process.stdout.write(`${r.text}\n`)
-      return 0
-    }
-
-    case 'start': {
-      log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
-      const r = await runDoctor(board, camera, cfg, log)
-      log.error('start.not_ready', {
-        missing: 'asr worker (M1 listening side) and the turn loop (M2)',
-        doctor_ok: r.ok,
-        hint: 'use `duck-ai chat "..."` for the text loop; the microphone loop arrives in M2',
-      })
-      return 3
-    }
-
     case 'metrics':
       for (const e of log.events().filter((x) => x.kind === 'latency')) process.stdout.write(JSON.stringify(e) + '\n')
       return 0
@@ -386,11 +371,17 @@ async function warmMux(board, log) {
   }
 }
 
-main(process.argv.slice(2)).then(
-  (code) => process.exit(code),
-  (err) => {
-    // F14: a crash must not be silent, and it must not write a logfile either.
-    process.stderr.write(`duck-ai fatal: ${err?.stack ?? err}\n`)
-    process.exit(1)
-  },
-)
+// Run only when this file *is* the program. Without the guard, importing anything from
+// here (a test of the command-line reshaping, for instance) executes the CLI and then
+// process.exit()s the test runner mid-run: 23 tests disappeared with no failure line,
+// which is the worst shape a lost test can take.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (err) => {
+      // F14: a crash must not be silent, and it must not write a logfile either.
+      process.stderr.write(`duck-ai fatal: ${err?.stack ?? err}\n`)
+      process.exit(1)
+    },
+  )
+}

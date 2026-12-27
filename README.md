@@ -48,7 +48,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `look [问题]` | take a frame and describe what is in it | works with `DUCK_CAMERA_BACKEND=grab` |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
-| `start [轮数] [输入]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works; `start` is `listen` without a window, not a second loop |
+| `start [轮数] [输入]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> asr worker -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37 |
 
 ### Listening
 
