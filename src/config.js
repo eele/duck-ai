@@ -41,7 +41,11 @@ export const DEFAULTS = {
   // synth-only = synthesise, stay silent (same cost profile minus the speaker).
   // none       = do not touch the board at all: how the model and the splitter get
   //              measured without audio in the loop.
-  'tts.mode': { env: 'DUCK_TTS_MODE', def: 'donald' },
+  // `board` is the default now: synthesise once here, push a single clip, play on the
+  // board. Measured first audio 8091 ms -> 943 ms P50 across three regression runs
+  // (~30 turns) with no fallback triggered. `donald` still works and stays the explicit
+  // opt-out for comparing the two paths.
+  'tts.mode': { env: 'DUCK_TTS_MODE', def: 'board' },
   // Resident synthesis worker: piper + the Donald DSP chain stay loaded between
   // sentences. Measured on one 2.3 s utterance: 1063 ms through run_donald.sh (three
   // fresh interpreters) vs 160-230 ms warm here. The DSP was proven byte-identical to
@@ -88,7 +92,12 @@ export const DEFAULTS = {
   'llm.contextWindow': { env: 'DUCK_LLM_CONTEXT_WINDOW', def: 32768, kind: 'int' },
 
   'ctx.window': { env: 'DUCK_CTX_WINDOW', def: 6, kind: 'int' },
-  'ctx.chars': { env: 'DUCK_CTX_CHARS', def: 300, kind: 'int' },
+  // Budget for the whole prompt history *including* the persona, because trimContext
+  // counts the persona (it has to -- it sits at messages[0] and is never cut). The old
+  // 300 was smaller than the persona alone (303 chars), so every request was trimmed
+  // down to the single exchange being answered: a duck with no memory of the sentence
+  // it is replying to, and no log line to show why. 1200 ≈ persona + 6 short turns.
+  'ctx.chars': { env: 'DUCK_CTX_CHARS', def: 1200, kind: 'int' },
   'steer.mode': { env: 'DUCK_STEER_MODE', def: 'steer' },
   // Extra stop words. The built-in two (暂停 / wait) are exact by design and are
   // not configurable, because CER is 10.5% and fuzzy interrupts make the duck

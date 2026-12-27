@@ -77,23 +77,49 @@ export function buildModels({ values }) {
  * @param {{keepTurns?: number, maxChars?: number}} [opts]
  */
 export function trimContext(messages, opts = {}) {
-  const keepTurns = Math.max(1, Number(opts.keepTurns ?? 6))
-  const maxChars = Math.max(200, Number(opts.maxChars ?? 300))
+  // A missing key reaches here as `undefined` -> `Number()` -> NaN, and `Math.max(1, NaN)`
+  // is NaN, and `slice(NaN)` hands back the *whole* array: the trim silently stops
+  // trimming, which looks exactly like a model with too much context and no shorter.
+  const num = (v, d) => {
+    const x = Number(v)
+    return Number.isFinite(x) ? x : d
+  }
+  const keepTurns = Math.max(1, num(opts.keepTurns, 6))
+  // Floor = persona (303) + a question + an answer. Below that the budget cannot hold
+  // the identity and the exchange being answered at the same time, and the trim would
+  // quietly always return "just the last pair".
+  const maxChars = Math.max(600, num(opts.maxChars, 1200))
   const list = Array.isArray(messages) ? messages : []
   // One "turn" is a user message plus its answer.
   const kept = list.slice(-keepTurns * 2)
-  const size = (ms) =>
-    ms.reduce((n, m) => {
-      if (typeof m?.content === 'string') return n + m.content.length
-      if (Array.isArray(m?.content)) return n + m.content.reduce((k, p) => k + String(p?.text ?? '').length, 0)
-      return n
-    }, 0)
+  const chars = (m) => {
+    if (typeof m?.content === 'string') return m.content.length
+    if (Array.isArray(m?.content)) return m.content.reduce((k, p) => k + String(p?.text ?? '').length, 0)
+    return 0
+  }
+  // The persona is a `system` message at the front of state.messages (same fact that
+  // bit `convertToLlm`), and trimming from the front walks straight into it: after a
+  // few exchanges the duck stops being Donald and answers as a generic assistant, with
+  // nothing in the log saying so. System messages are therefore never candidates.
+  const system = kept.filter((m) => m?.role === 'system')
+  const rest = kept.filter((m) => m?.role !== 'system')
+  const sysChars = system.reduce((n, m) => n + chars(m), 0)
+  // §5.5 budgets this at <= 50 ms and it runs before *every* request, so the total is
+  // computed once and decremented. The obvious version -- `while (size(out) > maxChars)
+  // out = out.slice(1)` -- rescans every kept message per dropped message, which is
+  // invisible at the default 6 turns and quadratic at `ctx.window` 200.
+  const sizes = rest.map(chars)
+  let total = sizes.reduce((n, v) => n + v, 0)
+  let from = 0
   // Drop from the front until inside the budget, but always keep the newest pair
   // even if it is oversized on its own -- cutting the message being answered
-  // would make the answer meaningless rather than cheaper.
-  let out = kept
-  while (out.length > 2 && size(out) > maxChars) out = out.slice(1)
-  return out
+  // would make the answer meaningless rather than cheaper. The persona's own characters
+  // count against the budget; if they alone exceed it, history just goes first.
+  while (rest.length - from > 2 && sysChars + total > maxChars) {
+    total -= sizes[from]
+    from += 1
+  }
+  return [...system, ...rest.slice(from)]
 }
 
 /**

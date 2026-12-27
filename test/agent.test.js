@@ -201,6 +201,55 @@ test('trimContext never cuts the message currently being answered', () => {
   assert.deepEqual(trimContext([], { keepTurns: 2 }), [])
 })
 
+test('trimContext keeps the persona however long the conversation gets', () => {
+  // The persona is messages[0] with role system. Trimming from the front used to walk
+  // into it, so after a handful of exchanges the duck answered as a generic assistant --
+  // in the middle of a conversation, which is the version nobody notices until they
+  // reread a transcript.
+  const persona = { role: 'system', content: '我是唐老鸭，说话急，句末带「嘎」，绝不提幕后。' }
+  const msgs = [persona]
+  for (let i = 0; i < 40; i++) {
+    msgs.push({ role: 'user', content: `第${i}个问题，比较长`.repeat(4) })
+    msgs.push({ role: 'assistant', content: `第${i}个回答，也长`.repeat(4) })
+  }
+  const trimmed = trimContext(msgs, { keepTurns: 200, maxChars: 600 })
+  assert.equal(trimmed[0], persona)
+  assert.ok(trimmed.length < msgs.length, 'history must still get cut')
+  assert.equal(trimmed.at(-1).content, msgs.at(-1).content)
+})
+
+test('trimContext still trims when a config value is missing', () => {
+  // Number(undefined) is NaN, Math.max(1, NaN) is NaN, array.slice(NaN) is the whole
+  // array -- three perfectly reasonable-looking steps that turn the trim off silently.
+  const msgs = []
+  for (let i = 0; i < 30; i++) msgs.push({ role: 'user', content: `x${i}${'y'.repeat(80)}` })
+  const trimmed = trimContext(msgs, { keepTurns: undefined, maxChars: undefined })
+  assert.ok(trimmed.length < msgs.length, `expected trimming, got ${trimmed.length}/${msgs.length}`)
+})
+
+test('context trim stays inside the §5.5 budget (<= 50 ms) at the largest settings', () => {
+  // §5.5: trimming is local and sub-second, budgeted at 50 ms, and it runs before every
+  // request. The shape here is the worst case the config allows: ctx.window 200 with a
+  // budget small enough that almost everything has to be dropped.
+  const msgs = [{ role: 'system', content: 'persona'.repeat(50) }]
+  for (let i = 0; i < 400; i++) {
+    msgs.push({ role: 'user', content: `问${i}：${'嗯'.repeat(120)}` })
+    msgs.push({ role: 'assistant', content: `答${i}：${"啊".repeat(120)}` })
+  }
+  const opts = { keepTurns: 200, maxChars: 600 }
+  const times = []
+  let out
+  for (let i = 0; i < 200; i++) {
+    const t0 = process.hrtime.bigint()
+    out = trimContext(msgs, opts)
+    times.push(Number(process.hrtime.bigint() - t0) / 1e6)
+  }
+  times.sort((a, b) => a - b)
+  const p95 = times[Math.floor(times.length * 0.95)]
+  assert.ok(out.length > 0)
+  assert.ok(p95 <= 50, `p95 ${p95.toFixed(2)}ms over the 50ms §5.5 budget`)
+})
+
 // --- payload fixups ---------------------------------------------------------
 
 test('payload keeps max_tokens, kills reasoning, turns streaming on', () => {
