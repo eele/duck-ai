@@ -44,10 +44,48 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `ask` | one question to the LLM, console only, no voice | works |
 | `say` | speak text; each sentence goes through the play queue, same as a real turn | works |
 | `chat` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s with `DUCK_TTS_MODE=board` |
+| `listen [秒] [输入] [轮数]` | one listening window: hear -> think -> answer out loud | works; `--wav 文件` replays a recording instead of using the mic |
 | `look` | grab a frame and describe it | needs `DUCK_CAMERA_BACKEND=grab` |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
-| `start` | the continuous voice loop (hear -> think -> speak) | **M2, not built** |
+| `start [轮数] [输入]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works; `start` is `listen` without a window, not a second loop |
+
+### Listening
+
+```bash
+export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck          # where asr/ lives
+export DUCK_KEEPALIVE_SCRIPT=$DUCK_PKG_DIR/asr/scripts/bt_keepalive.sh
+node src/index.js listen 30            # 30 s window, headset first
+node src/index.js start 20             # keep talking until 20 turns are done
+node src/index.js listen 0 --wav ../../asr/samples/human_take_1455.wav
+```
+
+`auto` input order is headset, then the board's own microphone, and it is a
+measurement rather than a preference: worn AirPods give a 2229x dynamic range while
+the built-in electret arrives clipped with a -30 dBFS floor (2.7x), which no VAD or
+recogniser can read. Two conditions are not optional:
+
+- **The earbuds must be in your ears.** AirPods mute their microphones when they are
+  not worn: the SCO link says "connected", `pw-record` exits happily, and the uplink
+  is digital zero. Every layer reports success while nothing is heard.
+- **The downlink keepalive must run.** Without a silent stream to `bluez_output` the
+  SCO uplink goes to zero 2-3 s after it comes up (pipewire #2689). `listen`/`start`
+  refuse to start a headset capture without it instead of recording convincing
+  silence.
+
+### Latency regression
+
+```bash
+node latency/turns.mjs 20    # replays recorded utterances through the live loop
+```
+
+It prints two numbers per turn because they answer different questions:
+`ttfa_final` (sentence handed to the program -> first sound, the plan's 1.6 s target)
+and `ttfa_eos` (end of spoken audio -> first sound, which includes the VAD's
+trailing-silence decision and is what a person actually waits for). Measured: P50
+1630 ms / P95 2337 ms final, P50 4249 ms end-of-speech. It cycles the corpus to fill
+the turn budget and says so, splits cold start from steady state, and invalidates a
+turn's end-of-speech number rather than averaging in nonsense.
 
 ## Configuration
 
@@ -63,6 +101,14 @@ The knobs that matter most:
 - `DUCK_SERVO_ENABLED` (`0`) - stays off until the operator confirms the battery
   swap; head movement is not enabled by any code path by default.
 - `DUCK_LOG_LEVEL` (`info`) - `debug` adds per-command SSH timings.
+- `DUCK_TTS_MODE` (`donald`) - `board` synthesises here and pushes one clip, playing
+  on the board: measured first audio 8091 ms -> 1407 ms median. Not the default yet;
+  it has to stay stable over many turns first.
+- `DUCK_LISTEN_INPUT` (`auto`) - `auto` tries the headset then the built-in mic;
+  `onboard` / `airpods` force one.
+- `DUCK_SPEAK_MAX_SENTENCES` (`3`) - a hard per-turn sentence budget. The persona asks
+  politely for at most three and the model ignores it; a person waiting for a reply
+  needs a ceiling that holds regardless of what the model decides.
 
 ## Things the code is strict about, and why
 
@@ -84,12 +130,31 @@ The knobs that matter most:
 - **PipeWire probes always set `XDG_RUNTIME_DIR=/run/user/1000`.** A plain SSH
   session has none, and without it `pactl` reports "no microphone" on a board that
   has one.
+- **The microphone gate is the speaker's own busy state.** While the duck is playing,
+  queued, or inside the tail guard, captured bytes are refused and *counted*
+  (`bytes_dropped`). Self-hearing was measured, so answering itself is impossible by
+  construction rather than by a tuned threshold - and an invisible drop would be worse
+  than a visible one.
+- **Content-free recognitions never reach the model.** With a measured CER of 10.5%
+  fragments (`.`, `~~`) are constant; each one answered is eight seconds of duck
+  replying to a click.
+- **`pkill` patterns are bracket-escaped** (`[p]w-play`). An unescaped `-f 'pw-play
+  /tmp/'` also matches the remote shell running the `pkill`, which takes down the SSH
+  session answering us and surfaces as `exit=255` - indistinguishable from a network
+  hiccup.
 
 ## Tests
 
 ```bash
-npm test        # = node --test, 27 tests, no board / no network needed
+npm test        # = node --test, 82 tests, no board / no network needed
 ```
+
+The listening tests pin the recogniser's line formats (finals with and without the
+refine stage, CR-rewritten partials, the `t=` span prefix, a chunk boundary landing
+inside a FINAL) and the voice loop's decisions - both are protocol surfaces that break
+silently when the other side changes its output. The loop tests run against fakes, so
+half-duplex, stop words, truncation and "a dead turn must show up in the numbers" are
+all checked without a board, a model or a person.
 
 The board-facing paths are covered with stubs; `test/transport.test.js` checks the
 SSH shim by parsing it and reading back its `probe` output, so a typo that would
