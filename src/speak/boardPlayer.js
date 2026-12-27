@@ -12,9 +12,15 @@
  *
  * So the cold-start myth (B17) was wrong: piper is not the bottleneck, four
  * un-multiplexed SSH round trips are. The pool already keeps one ControlMaster
- * alive (2108 ms cold, 46 ms warm), which collapses three of those. Nothing here
- * changes *what* is said or how it is voiced -- synthesis still goes through
- * run_donald.sh so that script stays the single definition of the duck's voice.
+ * alive (2108 ms cold, 46 ms warm), which collapses three of those.
+ *
+ * Synthesis has two backends, and both are the duck's real voice. The resident worker
+ * (tts.daemon, default) keeps piper and the Donald DSP chain loaded: 1063 ms ->
+ * 160-230 ms per sentence, with the DSP stage verified byte-identical against
+ * donald.py + gain.py on the same input. `run_donald.sh` is the fallback and is still
+ * what runs when the worker is unavailable. What must not happen is the voice depending
+ * on which of the two is live, so the semitones/timing/peak come from config and are
+ * passed to both paths.
  *
  * The playback command is built by `playCommand`, one round trip that verifies
  * the transfer before making any sound (a truncated /tmp file must never play)
@@ -69,22 +75,27 @@ export function parseSynthOutput(stdout) {
   return { ok: false, wav: '', reason: stdout ? stdout.slice(-200) : 'no output from the synth script' }
 }
 
-export function makeBoardPlayer({ values, log, board, script, synth: synthOverride }) {
+export function makeBoardPlayer({ values, log, board, script, synth: synthOverride, daemon }) {
   if (!board) throw new Error('board player needs a board (transport pool)')
-  // The seam exists for tests and for the future resident synth worker: the push /
-  // verify / play choreography below is the part worth testing, and it must not
-  // depend on running piper.
+  // The seam exists for tests and for the resident worker: the push / verify / play
+  // choreography below is the part worth testing, and it must not depend on running
+  // piper.
   const synth = synthOverride ?? null
   if (!synth && !script) throw new Error('board player needs the run_donald.sh path')
   const vol = Number(values['audio.volume'])
   const synthTimeout = Math.round(Number(values['transport.ttsTimeout'] ?? 30) * 1000)
   const playTimeout = Math.round(Number(values['transport.playTimeout'] ?? 60) * 1000)
+  const dspArgs = [
+    '--semitones', String(values['tts.semitones'] ?? 7),
+    '--timing', String(values['tts.timing'] ?? 1),
+    '--peak', String(values['audio.peak'] ?? 0.95),
+  ]
 
-  /** Synthesize only. The script owns the voice; we only ask for the file. */
+  /** Synthesize only. The scripts own the voice; we only ask for the file. */
   const spawnSynth = (text) =>
     new Promise((resolve) => {
       const t0 = Date.now()
-      const child = spawn('bash', [script, '-t', text, '--vol', String(vol), '--no-play'], {
+      const child = spawn('bash', [script, '-t', text, '--vol', String(vol), ...dspArgs, '--no-play'], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: process.env,
       })
@@ -108,11 +119,27 @@ export function makeBoardPlayer({ values, log, board, script, synth: synthOverri
         const parsed = parseSynthOutput(out)
         const ok = code === 0 && parsed.ok
         if (!ok) log?.warn?.('tts.synth_failed', { exit: code ?? -1, stderr: err.slice(-240), stdout: (parsed.reason ?? '').slice(-160) })
-        resolve({ ok, wav: parsed.wav, ms: Date.now() - t0, reason: ok ? '' : parsed.reason || `synth exit ${code}` })
+        resolve({ ok, wav: parsed.wav, ms: Date.now() - t0, via: 'shell', reason: ok ? '' : parsed.reason || `synth exit ${code}` })
       })
     })
 
   const runSynth = synth ? (text) => Promise.resolve(synth(text)) : spawnSynth
+
+  /**
+   * Resident worker first, shell path on any refusal -- including a worker that never
+   * started. Silence is the only unacceptable outcome here, so the fallback is
+   * per-sentence and permanent switching-off is the worker's own decision (it counts
+   * its failed starts), not something this file gets to forget about.
+   */
+  const synthesize = async (text) => {
+    if (synth) return runSynth(text)
+    if (!daemon) return runSynth(text)
+    const d = await daemon.synth(text)
+    if (d.ok) return { ok: true, wav: d.wav, ms: d.ms, seconds: d.seconds, via: 'daemon', reason: '' }
+    log?.debug?.('tts.daemon_fallback', { reason: d.reason, status: daemon.status?.() })
+    const s = await runSynth(text)
+    return { ...s, via: 'shell-after-daemon', daemonReason: d.reason }
+  }
 
   return {
     kind: 'board',
@@ -122,8 +149,8 @@ export function makeBoardPlayer({ values, log, board, script, synth: synthOverri
      */
     async play(text, hooks = {}) {
       const t0 = Date.now()
-      const s = await runSynth(text)
-      if (!s.ok) return { ok: false, ms: Date.now() - t0, stage: 'synth', reason: s.reason }
+      const s = await synthesize(text)
+      if (!s.ok) return { ok: false, ms: Date.now() - t0, stage: 'synth', reason: s.reason, via: s.via }
 
       const base = path.basename(s.wav)
       const md5 = md5File(s.wav)
@@ -160,7 +187,7 @@ export function makeBoardPlayer({ values, log, board, script, synth: synthOverri
       const ok = r.code === 0 && /PLAY_DONE/.test(text0)
       if (ok) hooks.onStart?.({ basis: 'play_returned' })
       if (!ok) log?.warn?.('tts.play_failed', { exit: r.code, ms: Date.now() - t0, out: text0.slice(-200) })
-      return { ok, ms: Date.now() - t0, synthMs: s.ms, putMs, playMs: r.ms, reason: ok ? '' : text0.slice(-160) }
+      return { ok, ms: Date.now() - t0, via: s.via ?? 'shell', synthMs: s.ms, putMs, playMs: r.ms, reason: ok ? '' : text0.slice(-160) }
     },
 
     /** Stop the current utterance: kill pw-play on the board and trust nothing. */
@@ -182,6 +209,16 @@ export function makeBoardPlayer({ values, log, board, script, synth: synthOverri
       } catch (e) {
         return { killed: false, reason: String(e?.message ?? e) }
       }
+    },
+
+    /** Release the resident worker. Safe to call twice; never blocks a shutdown. */
+    async close() {
+      await daemon?.close?.()
+    },
+
+    /** What the resident worker did: requests served, fallbacks taken, noise lines. */
+    daemonStatus() {
+      return daemon ? (daemon.status?.() ?? { alive: false }) : null
     },
   }
 }

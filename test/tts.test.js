@@ -1,0 +1,269 @@
+/**
+ * Resident synthesis worker: protocol framing, and the promise that a worker problem
+ * cannot silence the duck.
+ *
+ * The real worker is a python process; these tests use a scripted fake so the timing
+ * and failure cases are reachable (a timeout, a worker that dies mid-request, a worker
+ * that will not start at all). The byte-level question -- "is the voice still the same
+ * voice" -- is answered elsewhere, by feeding one dry wav through donald.py + gain.py
+ * and through the worker and comparing md5s; see the note in src/speak/ttsDaemon.js.
+ */
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { parseDaemonLine, TtsDaemon } from '../src/speak/ttsDaemon.js'
+import { makeBoardPlayer } from '../src/speak/boardPlayer.js'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+test('parseDaemonLine: only JSON objects are protocol', () => {
+  assert.deepEqual(parseDaemonLine('{"id":1,"ok":true}'), { id: 1, ok: true })
+  assert.equal(parseDaemonLine(''), null)
+  assert.equal(parseDaemonLine('   '), null)
+  assert.equal(parseDaemonLine('Using time ratio 1.0'), null, "a script's chatter is not a response")
+  assert.equal(parseDaemonLine('{oops'), null, 'half a line is not a response either')
+  assert.equal(parseDaemonLine('42'), null, 'a bare number has nothing to match an id against')
+})
+
+/** A worker we script line by line, so failure modes are testable. */
+function fakeSpawn({ respond, onWrite } = {}) {
+  const kids = []
+  const fn = () => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.killed = null
+    child.kill = (sig) => {
+      child.killed = sig ?? 'SIGTERM'
+    }
+    child.stdin = {
+      writable: true,
+      ended: false,
+      write: (line) => {
+        const req = JSON.parse(String(line).trim())
+        onWrite?.(req)
+        if (child.ended) return
+        // Deferred: the client attaches its stdout listener after spawn returns, and a
+        // synchronous emit here would answer before anyone was listening.
+        setTimeout(() => {
+          for (const r of respond?.(req) ?? []) child.stdout.emit('data', Buffer.from(`${JSON.stringify(r)}\n`))
+        }, 0)
+      },
+      end: () => {
+        child.ended = true
+      },
+    }
+    kids.push(child)
+    return child
+  }
+  fn.kids = kids
+  return fn
+}
+
+const tmpWav = (name) => {
+  const p = path.join(os.tmpdir(), 'duck_tts_test', name)
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, 'RIFF')
+  return p
+}
+
+test('synth: answers by id, and reports the file it produced', async () => {
+  const out = tmpWav('a.wav')
+  const spawnFn = fakeSpawn({ respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true, python: 'fake' }] : [{ id: r.id, ok: true, out, seconds: 1.5, md5: 'abc' }]) })
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const r = await d.synth('你好，鸭子')
+  assert.equal(r.ok, true)
+  assert.equal(r.wav, out)
+  assert.equal(r.md5, 'abc')
+  assert.equal(d.status().ok, 1)
+  await d.close()
+})
+
+test('a chatty dependency cannot break the protocol', async () => {
+  const out = tmpWav('b.wav')
+  const spawnFn = fakeSpawn({
+    respond: (r) => {
+      if (r.cmd === 'ping') return [{ id: r.id, ok: true }]
+      // exactly what donald.py and gain.py used to do: print progress on stdout
+      r.__junk = true
+      return []
+    },
+    onWrite: (req) => {
+      if (req.cmd === 'ping') return
+      const child = spawnFn.kids.at(-1)
+      child.stdout.emit('data', Buffer.from('Using time ratio 1.0\n'))
+      child.stdout.emit('data', Buffer.from(`{"id":${req.id},"ok":true,"out":"${out}","seconds":1}\n`))
+    },
+  })
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const r = await d.synth('测试')
+  assert.equal(r.ok, true, 'a human-readable line must be ignored, not fatal')
+  assert.equal(d.noise, 1)
+  await d.close()
+})
+
+test('a worker that stops answering is treated as dead, not waited on forever', async () => {
+  const spawnFn = fakeSpawn({ respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true }] : []) })
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false, timeoutMs: 60 })
+  const t0 = Date.now()
+  const r = await d.synth('永远不回')
+  assert.equal(r.ok, false)
+  assert.match(r.reason, /no answer within 60 ms/)
+  assert.ok(Date.now() - t0 < 2000, 'the timeout, not the sentence, decides how long we wait')
+  assert.equal(spawnFn.kids.at(-1).killed, 'SIGKILL', 'a silent worker gets killed, not left holding the pipe')
+})
+
+test('a worker that dies mid-request: the caller is told, and the next request respawns', async () => {
+  let n = 0
+  const out = tmpWav('c.wav')
+  const spawnFn = fakeSpawn({
+    respond: (r) => {
+      if (r.cmd === 'ping') return [{ id: r.id, ok: true }]
+      n += 1
+      if (n === 1) {
+        // die on the way to the first sentence
+        setTimeout(() => spawnFn.kids.at(-1).emit('close', 137), 0)
+        return []
+      }
+      return [{ id: r.id, ok: true, out, seconds: 2 }]
+    },
+  })
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const first = await d.synth('第一句')
+  assert.equal(first.ok, false, 'an exit code is not a synthesis result')
+  assert.match(first.reason, /exited 137/)
+  const second = await d.synth('第二句')
+  assert.equal(second.ok, true, 'it starts a fresh worker instead of staying broken')
+  assert.equal(spawnFn.kids.length, 2)
+})
+
+test('a worker that will not start gives up instead of spawning in front of every sentence', async () => {
+  const spawnFn = fakeSpawn({ respond: () => [] })
+  const seen = []
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false, timeoutMs: 40, maxStarts: 3, log: { warn: (e, x) => seen.push([e, x]) } })
+  for (let i = 0; i < 6; i += 1) {
+    const r = await d.synth(`第 ${i} 句`)
+    assert.equal(r.ok, false)
+  }
+  assert.equal(d.disabled, true, 'after maxStarts failed starts the resident path switches itself off')
+  assert.equal(spawnFn.kids.length, 3, 'and then stops paying a doomed spawn per sentence')
+  assert.ok(seen.some(([e]) => e === 'tts.daemon_disabled'))
+})
+
+test('warm-up happens at start, not in front of the first sentence', async () => {
+  const writes = []
+  const out = tmpWav('warm.wav')
+  const spawnFn = fakeSpawn({
+    onWrite: (r) => writes.push(r.cmd ? 'ping' : r.text),
+    respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true }] : [{ id: r.id, ok: true, out, seconds: 0.3 }]),
+  })
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: true })
+  await d.start()
+  assert.deepEqual(writes, ['ping', '嗯'], 'the model load is paid while the program is still starting up')
+})
+
+test('requests are matched by id, not by arrival order', async () => {
+  const out = tmpWav('d.wav')
+  const spawnFn = fakeSpawn({
+    respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true }] : []),
+    onWrite: (req) => {
+      if (req.cmd === 'ping') return
+      const child = spawnFn.kids.at(-1)
+      // Answer the *second* sentence first: a slow piper segment must never be read as
+      // the answer to whichever request happens to be in flight.
+      setTimeout(
+        () => child.stdout.emit('data', Buffer.from(`{"id":${req.id},"ok":true,"out":"${out}","seconds":1}\n`)),
+        req.text === '慢' ? 40 : 1,
+      )
+    },
+  })
+  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  await d.start()
+  const [slow, fast] = await Promise.all([d.synth('慢'), d.synth('快')])
+  assert.equal(slow.ok, true)
+  assert.equal(fast.ok, true)
+  await d.close()
+})
+
+// --- the fallback that keeps the duck audible -------------------------------------
+
+function fakeBoard() {
+  return {
+    puts: [],
+    bins: [],
+    async put(p) {
+      this.puts.push(p)
+      return { code: 0, ms: 1 }
+    },
+    async bin(cmd, opts = {}) {
+      this.bins.push(cmd)
+      opts.onStdout?.(Buffer.from('MD5_OK\nPLAY_STARTED\npw-play: playing\nPLAY_DONE\n'))
+      return { code: 0, ms: 2, buf: Buffer.from('MD5_OK\nPLAY_STARTED\nPLAY_DONE\n') }
+    },
+    async exec() {
+      return { code: 0, ms: 1, text: 'DONE_0' }
+    },
+  }
+}
+
+const values = {
+  'audio.volume': 0.6,
+  'audio.peak': 0.9,
+  'tts.semitones': 7.5,
+  'tts.timing': 1.05,
+  'transport.ttsTimeout': 30,
+  'transport.playTimeout': 60,
+}
+
+test('when the worker refuses a sentence the shell path still speaks it', async () => {
+  const wav = path.join(os.tmpdir(), 'duck_tts_test', 'shell.wav')
+  const argsFile = path.join(os.tmpdir(), 'duck_tts_test', 'args.txt')
+  fs.mkdirSync(path.dirname(wav), { recursive: true })
+  // The fixture reads its paths from the environment, which is also the only way to
+  // prove what the child actually saw.
+  process.env.DUCK_TEST_WAV = wav
+  process.env.DUCK_TEST_ARGS = argsFile
+  const board = fakeBoard()
+  const log = { warn() {}, debug() {}, info() {}, error() {} }
+  const player = makeBoardPlayer({
+    values,
+    log,
+    board,
+    script: path.join(HERE, 'fixtures', 'fake_synth.sh'),
+    daemon: { synth: async () => ({ ok: false, wav: '', ms: 1, reason: 'worker refused the request' }), status: () => ({ alive: false }) },
+  })
+  const r = await player.play('测试一下')
+  delete process.env.DUCK_TEST_WAV
+  delete process.env.DUCK_TEST_ARGS
+  assert.equal(r.ok, true, 'a dead helper must never be the reason the duck goes quiet')
+  assert.equal(r.via, 'shell-after-daemon')
+  assert.equal(board.puts.length, 1)
+  const args = fs.readFileSync(argsFile, 'utf8')
+  for (const flag of ['--semitones', '7.5', '--timing', '1.05', '--peak', '0.9']) {
+    assert.ok(args.includes(flag), `the shell path has to be handed ${flag} too, got: ${args}`)
+  }
+})
+
+test('with a healthy worker the shell path is never touched', async () => {
+  const out = tmpWav('happy.wav')
+  const board = fakeBoard()
+  const player = makeBoardPlayer({
+    values,
+    log: { warn() {}, debug() {}, info() {}, error() {} },
+    board,
+    // A script that does not exist: if anything falls back to the shell path, the play
+    // cannot succeed, which is the assertion.
+    script: path.join(HERE, 'fixtures', 'this_script_does_not_exist.sh'),
+    daemon: { synth: async () => ({ ok: true, wav: out, ms: 120, seconds: 1.2, md5: '' }), status: () => ({ alive: true }), close: async () => {} },
+  })
+  const r = await player.play('你好')
+  assert.equal(r.ok, true)
+  assert.equal(r.via, 'daemon')
+  assert.equal(r.synthMs, 120)
+  await player.close()
+})

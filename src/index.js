@@ -116,8 +116,12 @@ async function main(argv) {
       speaker.start()
       speaker.enqueue(text)
       await speaker.idle()
-      log.info('cli.say.done', speaker.stats())
-      return speaker.stats().played > 0 ? 0 : 5
+      const stats = speaker.stats()
+      // The resident worker's tally belongs in the same line: "it answered" and "it
+      // answered through the shell path five times" should not look the same.
+      log.info('cli.say.done', { ...stats, tts: speaker.daemonStatus?.() })
+      await speaker.close?.()
+      return stats.played > 0 ? 0 : 5
     }
 
     case 'chat': {
@@ -187,7 +191,8 @@ async function main(argv) {
         await speaker.idle()
         await new Promise((r) => setTimeout(r, 1500))
         await asr.stop()
-        log.info('listen.replay_done', { fed_s: fed.seconds, heard_chars: heard.length, ...asr.stats() })
+        log.info('listen.replay_done', { fed_s: fed.seconds, heard_chars: heard.length, tts: speaker.daemonStatus?.(), ...asr.stats() })
+        await speaker.close?.()
         return heard ? 0 : 6
       }
 
@@ -253,7 +258,7 @@ async function main(argv) {
         return r
       }
       process.on('SIGINT', () => {
-        Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {}), keep?.stop().catch(() => {})])
+        Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {}), keep?.stop().catch(() => {}), speaker.close?.().catch(() => {})])
           .finally(() => process.exit(130))
       })
       asr.start()
@@ -272,7 +277,8 @@ async function main(argv) {
       await speaker.idle() // let a spoken answer finish before the worker goes away
       await asr.stop()
       await keep?.stop()
-      log.info('listen.done', { heard_chars: heard.length, ...asr.stats() })
+      log.info('listen.done', { heard_chars: heard.length, tts: speaker.daemonStatus?.(), ...asr.stats() })
+      await speaker.close?.()
       if (!heard) {
         process.stdout.write('没听到可用的话。看上面 capture.* 与 asr.* 事件：bytes_dropped 非零说明鸭子自己说话占住了窗口；bytes_in 为 0 说明采集没起来。\n')
       }

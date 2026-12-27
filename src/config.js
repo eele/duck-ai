@@ -42,6 +42,20 @@ export const DEFAULTS = {
   // none       = do not touch the board at all: how the model and the splitter get
   //              measured without audio in the loop.
   'tts.mode': { env: 'DUCK_TTS_MODE', def: 'donald' },
+  // Resident synthesis worker: piper + the Donald DSP chain stay loaded between
+  // sentences. Measured on one 2.3 s utterance: 1063 ms through run_donald.sh (three
+  // fresh interpreters) vs 160-230 ms warm here. The DSP was proven byte-identical to
+  // donald.py + gain.py on the same input, so this is a speed change, not a voice
+  // change. A dead worker falls back to the shell path per sentence.
+  'tts.resident': { env: 'DUCK_TTS_RESIDENT', def: true, kind: 'bool' },
+  'tts.daemonScript': { env: 'DUCK_TTS_DAEMON', def: '' },
+  'tts.python': { env: 'DUCK_TTS_PYTHON', def: 'python3' },
+  'tts.daemonTimeout': { env: 'DUCK_TTS_DAEMON_TIMEOUT', def: 25, kind: 'float' },
+  // Donald's recipe. These are also handed to run_donald.sh, because config must not
+  // mean "the voice changes depending on whether a helper process happens to be alive".
+  'tts.semitones': { env: 'DUCK_TTS_SEMITONES', def: 7.0, kind: 'float' },
+  'tts.timing': { env: 'DUCK_TTS_TIMING', def: 1.0, kind: 'float' },
+  'audio.peak': { env: 'DUCK_AUDIO_PEAK', def: 0.95, kind: 'float' },
   'transport.playTimeout': { env: 'DUCK_PLAY_TIMEOUT', def: 60, kind: 'float' },
 
   // Listening. The models live in the sandbox; the board only ever captures.

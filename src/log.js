@@ -149,6 +149,18 @@ function fmtSpan(s) {
 function fmt(v) {
   if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(3)
   if (typeof v === 'boolean') return v ? '1' : '0'
+  if (v !== null && typeof v === 'object') {
+    // Nested fields used to print as "[object Object]": a log line that says nothing,
+    // usually on the one event you needed (a worker's status, the microphone sources
+    // tried). Compact JSON, capped -- long payloads are what indentRaw is for.
+    let s
+    try {
+      s = JSON.stringify(v) ?? String(v)
+    } catch {
+      s = String(v)
+    }
+    return s.length > 240 ? `${s.slice(0, 237)}...` : s
+  }
   const s = String(v)
   if (/[\s"']/.test(s)) return JSON.stringify(s)
   return s

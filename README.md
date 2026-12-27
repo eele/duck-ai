@@ -101,6 +101,14 @@ The knobs that matter most:
 - `DUCK_SERVO_ENABLED` (`0`) - stays off until the operator confirms the battery
   swap; head movement is not enabled by any code path by default.
 - `DUCK_LOG_LEVEL` (`info`) - `debug` adds per-command SSH timings.
+- `DUCK_TTS_RESIDENT` (`true`) - keep piper and the Donald DSP chain loaded between
+  sentences: 1063 ms -> 113-230 ms per sentence. It is not a different voice: the worker
+  calls donald.py's and gain.py's own `main()`, and the same dry wav through both paths
+  gives byte-identical output. If the worker will not start, every sentence falls back
+  to `run_donald.sh` and after three failed starts the resident path switches itself off.
+- `DUCK_TTS_SEMITONES` (7), `DUCK_TTS_TIMING` (1), `DUCK_AUDIO_PEAK` (0.95) - Donald's
+  recipe, handed to **both** synthesis paths. Config must not mean "the voice changes
+  depending on whether a helper process happens to be alive".
 - `DUCK_TTS_MODE` (`donald`) - `board` synthesises here and pushes one clip, playing
   on the board: measured first audio 8091 ms -> 1407 ms median. Not the default yet;
   it has to stay stable over many turns first.
@@ -142,11 +150,22 @@ The knobs that matter most:
   /tmp/'` also matches the remote shell running the `pkill`, which takes down the SSH
   session answering us and surfaces as `exit=255` - indistinguishable from a network
   hiccup.
+- **The synthesis worker pins its own cwd and its model directory.** piper resolves the
+  Chinese g2pW model relative to the cwd and, when it is missing, tries to download
+  134 MB - which with no network is not an error but 25-200 s of silence in the middle
+  of a sentence. `download_dir` is passed absolutely and the worker chdirs to its own
+  empty directory, because "which directory the program was started in" must not decide
+  whether the duck can speak.
+- **A protocol line is one JSON object, and stdout is reserved for it.** donald.py and
+  gain.py print progress on stdout; the worker holds stdout aside and redirects their
+  chatter to stderr. And the request id travels *inside* the request body - an id that
+  only exists on the caller's side matches nothing and every request waits for its
+  timeout.
 
 ## Tests
 
 ```bash
-npm test        # = node --test, 82 tests, no board / no network needed
+npm test        # = node --test, 92 tests, no board / no network needed
 ```
 
 The listening tests pin the recogniser's line formats (finals with and without the
@@ -154,7 +173,10 @@ refine stage, CR-rewritten partials, the `t=` span prefix, a chunk boundary land
 inside a FINAL) and the voice loop's decisions - both are protocol surfaces that break
 silently when the other side changes its output. The loop tests run against fakes, so
 half-duplex, stop words, truncation and "a dead turn must show up in the numbers" are
-all checked without a board, a model or a person.
+all checked without a board, a model or a person. The synthesis-worker tests script a
+fake worker process, because the parts that matter - a worker that stops answering, one
+that dies mid-sentence, one that never starts - cannot be produced on demand from the
+real one, and each of them has to end with the duck still speaking.
 
 The board-facing paths are covered with stubs; `test/transport.test.js` checks the
 SSH shim by parsing it and reading back its `probe` output, so a typo that would

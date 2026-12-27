@@ -1,0 +1,136 @@
+{
+  "turns": 10,
+  "cold": {
+    "ttfa_final": 2171,
+    "gen_ms": 9992
+  },
+  "warm_ttfa_final_p50": 1492,
+  "warm_ttfa_final_p95": 7482,
+  "warm_ttfa_final_max": 7482,
+  "skipped": 2,
+  "errors": 0,
+  "ttfa_final_p50": 1492,
+  "ttfa_final_p95": 7482,
+  "ttfa_final_max": 7482,
+  "ttfa_eos_p50": 3885,
+  "ttfa_eos_p95": 9904,
+  "ttfa_eos_max": 9904,
+  "gen_p50": 2484,
+  "targets": {
+    "p50_ms": 1600,
+    "p95_ms": 2600
+  },
+  "tts_mode": "board",
+  "rows": [
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "给你一起发。",
+      "ttfa_final": 2171,
+      "ttfa_eos": 4262,
+      "overlap": false,
+      "gen_ms": 9992,
+      "sentences": 2,
+      "audio_s": 2.75
+    },
+    {
+      "file": "0001_t6.15-9.15_vadpad_我你对他们家人后行.wav",
+      "asked": "我你对他们家人后行",
+      "heard": "Me first name.",
+      "ttfa_final": 1316,
+      "ttfa_eos": 3885,
+      "overlap": false,
+      "gen_ms": 2186,
+      "sentences": 3,
+      "audio_s": 2.39
+    },
+    {
+      "file": "0002_t13.25-17.15_vadpad_请你描述一下当前的环境.wav",
+      "asked": "请你描述一下当前的环境",
+      "heard": "There.",
+      "ttfa_final": 3083,
+      "ttfa_eos": 6562,
+      "overlap": false,
+      "gen_ms": 3814,
+      "sentences": 3,
+      "audio_s": 3.35
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "你風心に。",
+      "ttfa_final": 7482,
+      "ttfa_eos": 9904,
+      "overlap": false,
+      "gen_ms": 11566,
+      "sentences": 3,
+      "audio_s": 3.64
+    },
+    {
+      "file": "0003_t24.45-27.13_vadpad_这是什么颜色.wav",
+      "asked": "这是什么颜色",
+      "heard": "He.",
+      "ttfa_final": 1103,
+      "ttfa_eos": 3516,
+      "overlap": false,
+      "gen_ms": 4150,
+      "sentences": 3,
+      "audio_s": 2.64
+    },
+    {
+      "file": "0003_t65.45-67.64_vadpad_请往前走.wav",
+      "asked": "请往前走",
+      "heard": "The.",
+      "ttfa_final": 1674,
+      "ttfa_eos": 3640,
+      "overlap": false,
+      "gen_ms": 2330,
+      "sentences": 3,
+      "audio_s": 2.64
+    },
+    {
+      "file": "0001_t1.06-3.83_vadpad_今天天气怎么样嗯.wav",
+      "asked": "今天天气怎么样嗯",
+      "heard": "The.",
+      "ttfa_final": 1492,
+      "ttfa_eos": 4001,
+      "overlap": false,
+      "gen_ms": 4997,
+      "sentences": 3,
+      "audio_s": 2.48
+    },
+    {
+      "file": "0001_t5.35-7.83_vadpad_你是谁.wav",
+      "asked": "你是谁",
+      "heard": "It means.",
+      "ttfa_final": 1196,
+      "ttfa_eos": 3305,
+      "overlap": false,
+      "gen_ms": 1876,
+      "sentences": 3,
+      "audio_s": 2.74
+    },
+    {
+      "file": "0002_t13.25-17.15_vadpad_请你描述一下当前的环境.wav",
+      "asked": "请你描述一下当前的环境",
+      "heard": "M for name.",
+      "ttfa_final": 1105,
+      "ttfa_eos": 4577,
+      "overlap": false,
+      "gen_ms": 1893,
+      "sentences": 3,
+      "audio_s": 2.32
+    },
+    {
+      "file": "0002_t3.17-5.82_vadpad_你叫什么名字.wav",
+      "asked": "你叫什么名字",
+      "heard": "新。",
+      "ttfa_final": 1512,
+      "ttfa_eos": 3849,
+      "overlap": false,
+      "gen_ms": 2484,
+      "sentences": 3,
+      "audio_s": 3.22
+    }
+  ]
+}
