@@ -9,8 +9,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SentenceStream, cutSentence, speakable, isVocal, SENTENCE_END } from '../src/agent/textstream.js'
-import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn } from '../src/agent/persona.js'
-import { trimContext, duckPayloadMutator, toLlmMessages } from '../src/agent/brain.js'
+import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn, detectLang, langDirective } from '../src/agent/persona.js'
+import { trimContext, duckPayloadMutator, toLlmMessages, DuckBrain } from '../src/agent/brain.js'
 import { Speaker } from '../src/speak/speaker.js'
 import { DEFAULTS } from '../src/config.js'
 
@@ -518,4 +518,96 @@ test('tts.mode decides the player, and an unusable fast path degrades out loud',
   assert.equal(board.kind, 'board')
   makePlayer({ values: { 'tts.mode': 'donaldish', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log })
   assert.ok(warns.some((w) => w[0] === 'tts.mode_unknown'), 'a typo in the mode is worth a warning')
+})
+
+/**
+ * A duck with a crash in say() does not crash in CI -- it goes quiet in front of a
+ * child. Every test in this file exercises a pure helper, which is exactly why the whole
+ * of say() could ship with `detectLang is not defined` inside it: a typo in the top-level
+ * flow is invisible to helper-level tests. This is the minimal end-to-end shape: fake
+ * agent emitting deltas, fake speaker capturing what would have been spoken.
+ */
+function fakeBrain(text, opts = {}) {
+  const spoken = []
+  const speaker = {
+    start: () => {},
+    stop: () => {},
+    setInterrupt: () => {},
+    enqueue: (s) => spoken.push(s),
+    finishTurn: () => spoken.push('__finish__'),
+    idle: async () => {},
+    beginTurn: () => {},
+    halt: async () => { spoken.push('__halt__'); return [] },
+    busy: () => false,
+    activeSentence: () => '',
+  }
+  const brain = new DuckBrain({
+    values: opts.values ?? { ...DUCKBRAIN_VALUES },
+    log: { info() {}, warn() {}, debug() {}, error() {}, req() {}, res() {} },
+    speaker,
+    agent: {
+      subscribe: () => {},
+      steer: () => {},
+      abort: () => {},
+      prompt: async () => {
+        for (const ch of text) brain._onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: ch } })
+        brain._onEvent({ type: 'turn_end' })
+      },
+    },
+  })
+  return { brain, spoken }
+}
+
+const DUCKBRAIN_VALUES = {
+  'ctx.window': 12, 'ctx.chars': 1200, 'llm.temperature': 0.7, 'llm.maxTokens': 256,
+  'speak.maxSentences': 3, 'barge.enabled': true, 'barge.cooldownMs': 1500, 'lang.directive': true,
+  'llm.extraBody': '{}', 'llm.model': 'test', 'llm.fastModel': 'test',
+}
+
+test('DuckBrain.say speaks the sentences and records the language pair', async () => {
+  const { brain, spoken } = fakeBrain('你好呀。今天天气不错。')
+  const r = await brain.say('今天天气怎么样', { speak: true })
+  assert.equal(r.sentences.length, 2, 'two sentences in, two enqueued')
+  assert.deepEqual(spoken.slice(0, 2), ['你好呀。', '今天天气不错。'])
+  assert.equal(brain.answerLang, 'zh')
+  assert.equal(brain.lastText, '你好呀。今天天气不错。')
+})
+
+test('DuckBrain.say does not force the English directive on a Chinese turn', async () => {
+  const { brain } = fakeBrain('好的。')
+  await brain.say('你好', { speak: false })
+  assert.equal(brain.hintSpent, false)
+})
+
+test('DuckBrain.say spends the directive on an English turn and counts a wrong-language answer', async () => {
+  const { brain } = fakeBrain('好的，没问题。')   // English question, Chinese answer => mismatch
+  await brain.say('How are you today?', { speak: false })
+  assert.equal(brain.answerLang, 'en')
+  assert.equal(brain.hintSpent, true)
+  assert.equal(brain.langMismatch, 1)
+})
+
+test('DuckBrain.say matches an English answer to an English question', async () => {
+  const { brain } = fakeBrain('I am wet and extremely angry, as always.')
+  await brain.say('How are you today?', { speak: false })
+  assert.equal(brain.langMismatch, 0)
+})
+
+test('detectLang separates Chinese, English, mixed and empty', () => {
+  assert.equal(detectLang('今天天气怎么样'), 'zh')
+  assert.equal(detectLang('what is the weather like'), 'en')
+  assert.equal(detectLang('B超 3G 结果怎么样'), 'zh', 'a stray abbreviation is not an English sentence')
+  assert.equal(detectLang('hello world please 今天'), 'mixed')
+  assert.equal(detectLang(''), 'none')
+  assert.equal(detectLang('。。。'), 'none')
+  assert.equal(detectLang(null), 'none')
+})
+
+test('langDirective only costs prefill on the English path', () => {
+  assert.equal(langDirective('zh'), '')
+  assert.equal(langDirective('mixed'), '')
+  assert.equal(langDirective('none'), '')
+  const en = langDirective('en')
+  assert.ok(en.includes('English'), 'and says so in so many words')
+  assert.ok(en.includes('my eyes'), 'the camera rule applies in English too, not just Chinese')
 })

@@ -243,15 +243,23 @@ test('.env.example only names settings that actually exist', () => {
   // they have configured something.
   const text = readFileSync(new URL('../.env.example', import.meta.url), 'utf8')
   const envNames = new Set(Object.values(DEFAULTS).map((d) => d.env).filter(Boolean))
+  const named = new Set()
   const stale = []
   for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=/)
+    // The template lines are commented out (`#DUCK_FOO=bar`) so `cp .env.example .env`
+    // does not immediately override the code defaults with stale copies of them. The
+    // first version of this file had no '=' at all, and a regex requiring '=' silently
+    // matched zero lines -- a test that inspects nothing passes forever.
+    // No DUCK_ prefix filter: the schema itself is the namespace, and one real setting
+    // (DUCKVOL) does not start with DUCK_. Filtering by prefix made a valid name look
+    // missing from a file that listed it.
+    const m = line.match(/^\s*#\s*([A-Z][A-Z0-9_]{2,})\s*=/)
     if (!m) continue
-    const name = m[1]
-    if (!name.startsWith('DUCK_')) continue
-    if (!envNames.has(name)) stale.push(name)
+    named.add(m[1])
+    if (!envNames.has(m[1])) stale.push(m[1])
   }
   assert.deepEqual(stale, [], `.env.example documents settings that do not exist: ${stale.join(', ')}`)
-  // And the reverse direction is worth knowing about, but not worth failing a build on:
-  // many settings are deliberately documented only in config.js.
+  assert.ok(named.size >= Object.keys(DEFAULTS).length - 2, 'the template must cover the schema, not a subset of it')
+  const missing = [...envNames].filter((n) => !named.has(n))
+  assert.deepEqual(missing, [], `.env.example is missing settings that exist: ${missing.join(', ')}`)
 })

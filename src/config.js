@@ -99,6 +99,16 @@ export const DEFAULTS = {
   // it is replying to, and no log line to show why. 1200 ≈ persona + 6 short turns.
   'ctx.chars': { env: 'DUCK_CTX_CHARS', def: 1200, kind: 'int' },
   'steer.mode': { env: 'DUCK_STEER_MODE', def: 'steer' },
+  // F5: when the question is English, send one extra system line saying "answer in
+  // English". The persona already asks for that and models drop such instructions when
+  // they are inconvenient -- the three-sentence rule measured eleven -- so compliance is
+  // both reinforced and measured. off = persona only, which is the control group in
+  // latency/lang.mjs, not a recommendation.
+  // Measured 2026-12-28 with latency/lang.mjs against the configured endpoint: the
+  // persona alone follows the language 12/12, and adding this directive is also 12/12 --
+  // it buys nothing here, so it is off by default rather than kept as unearned
+  // insurance. Turn it on when a model swap makes brain.langMismatch nonzero.
+  'lang.directive': { env: 'DUCK_LANG_DIRECTIVE', def: false, kind: 'bool' },
   // Extra stop words. The built-in ones are exact by design and are
   // not configurable, because CER is 10.5% and fuzzy interrupts make the duck
   // answer its own speaker.

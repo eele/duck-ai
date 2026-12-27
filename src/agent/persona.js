@@ -105,3 +105,42 @@ export function matchStopWordIn(text, extra = []) {
   }
   return null
 }
+
+/**
+ * Which language did the person just use?
+ *
+ * F5 asks for 中问中答 / 英问英答, and the persona already *says* "follow the user's
+ * language" -- which is exactly the kind of requirement that survives contact with a
+ * model that ignores half of what it is told (the three-sentence rule measured 11). So
+ * the language is detected here and turned into a per-request instruction (see
+ * `langDirective`), not left to goodwill.
+ *
+ * Deliberately crude: CJK characters versus Latin letters, a ratio, no language
+ * identification model. ASR output is short and already messy; a classifier would mostly
+ * add a way to be confidently wrong. `mixed` is a real answer and means "do not override
+ * the persona".
+ *
+ * @returns {'zh'|'en'|'mixed'|'none'}
+ */
+export function detectLang(text) {
+  const t = String(text ?? '')
+  const cjk = (t.match(/[\u4e00-\u9fff]/g) ?? []).length
+  // Count word-ish latin runs, not letters: "B超" or "3G" are not an English sentence.
+  const latin = (t.match(/[A-Za-z]{2,}/g) ?? []).length
+  if (!cjk && !latin) return 'none'
+  if (cjk && latin >= Math.max(2, Math.ceil(cjk / 4))) return 'mixed'
+  return cjk ? 'zh' : latin ? 'en' : 'none'
+}
+
+/**
+ * The instruction that turns a detected language into an answer in that language.
+ * Returns '' for Chinese and for mixed, so the common path stays exactly what it is
+ * today -- an extra system message is prefill and a place to go wrong, and should only
+ * be spent when the persona's own rule is not the default behaviour.
+ */
+export function langDirective(lang) {
+  if (lang === 'en') {
+    return 'The user is speaking English. Answer in English only, in the same Donald Duck style: short spoken sentences, no markdown, and say "my eyes" instead of any camera word.'
+  }
+  return ''
+}

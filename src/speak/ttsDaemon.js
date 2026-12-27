@@ -174,8 +174,17 @@ export class TtsDaemon {
     }
     this.statsInfo.ok += 1
     this.statsInfo.seconds += r.seconds ?? 0
-    if (!opts.warm) this.log?.debug?.('tts.daemon_synth', { ms, audio: r.seconds, msInner: r.ms, voices: r.loaded })
-    return { ok: true, wav: r.out, ms, seconds: r.seconds ?? 0, md5: r.md5 ?? '', reason: '' }
+    if (!opts.warm) {
+      this.log?.debug?.('tts.daemon_synth', {
+        ms, audio: r.seconds, msInner: r.ms, voices: r.loaded, segments: r.segments ?? [],
+      })
+    }
+    // `segments` is the per-request voice routing (which voice read which piece). F5 is a
+    // promise about audio, and a wrong route produces valid audio, so the only way to know
+    // is to be told.
+    return {
+      ok: true, wav: r.out, ms, seconds: r.seconds ?? 0, md5: r.md5 ?? '', reason: '', segments: r.segments ?? [],
+    }
   }
 
   _request(obj, { timeoutMs = this.timeoutMs, event = false } = {}) {

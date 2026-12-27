@@ -17,7 +17,7 @@
 import { Agent } from '@earendil-works/pi-agent-core'
 import { createModels, createProvider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
-import { PERSONA, duckify, isStopWord } from './persona.js'
+import { PERSONA, duckify, isStopWord, detectLang, langDirective } from './persona.js'
 import { SentenceStream } from './textstream.js'
 
 /**
@@ -178,6 +178,10 @@ export class DuckBrain {
     this.turns = 0
     /** Turns cut short by the sentence budget (see speak.maxSentences). */
     this.cappedTurns = 0
+    /** F5: the language of the question being answered, set per turn in say(). */
+    this.answerLang = 'zh'
+    /** Answers that came back in the wrong language. A count, not a fix. */
+    this.langMismatch = 0
 
     const built = models && model ? { models, model } : buildModels({ values })
     this.models = built.models
@@ -194,8 +198,22 @@ export class DuckBrain {
         },
         sessionId: `duck-${Date.now()}`,
         // Keep the spoken window small (F11 config: ctx.window / ctx.chars).
-        transformContext: async (messages) =>
-          trimContext(messages, { keepTurns: Number(values['ctx.window']), maxChars: Number(values['ctx.chars']) }),
+        transformContext: async (messages) => {
+          // §5.5 trimming first, then the per-turn language directive (F5) -- and the
+          // directive goes in as a `system` message, which trimContext now never drops.
+          // It lives here rather than in the persona because the persona is built once
+          // for the session, and because appending it to the user message would leave it
+          // in the conversation history forever.
+          const kept = trimContext(messages, {
+            keepTurns: Number(values['ctx.window']),
+            maxChars: Number(values['ctx.chars']),
+          })
+          // `hintSpent` is decided in say(), not here: this hook only runs on the real
+          // Agent path, and a fake-agent test would then never see the flag -- a field
+          // that is only set by the integration path is a field nobody can test.
+          const hint = values['lang.directive'] === false ? '' : langDirective(this.answerLang)
+          return hint ? [{ role: 'system', content: hint }, ...kept] : kept
+        },
         convertToLlm: toLlmMessages,
         streamFn: (model, context, options) =>
           this.models.streamSimple(model, context, {
@@ -243,6 +261,11 @@ export class DuckBrain {
     this.turnTiming = { t0, firstDeltaMs: -1, firstSentenceMs: -1 }
     this.turnSeq++
     this.turns++
+    // F5: which language the person used decides which language we answer in, and the
+    // speaker's voice follows the same answer (English sentences need the English piper
+    // voice -- a Chinese voice reading English is not an accent, it is unreadable).
+    this.answerLang = detectLang(userText)
+    this.hintSpent = this.values['lang.directive'] !== false && Boolean(langDirective(this.answerLang))
     /** @type {string[]} */
     const sentences = []
     this.stream = new SentenceStream({
@@ -317,7 +340,23 @@ export class DuckBrain {
       total_ms: Date.now() - t0,
       speak_ms: spokenMs,
       capped: this._capped,
+      // F5 in numbers: the persona says "answer in the user's language" and models are
+      // known to ignore instructions they find inconvenient, so compliance is measured
+      // per turn and counted, not assumed. `hint` records that the per-request directive
+      // was actually spent on this turn.
+      lang_in: this.answerLang,
+      lang_out: detectLang(this.lastText),
+      hint: this.hintSpent ? 1 : 0,
     })
+    if (['zh', 'en'].includes(this.answerLang) && detectLang(this.lastText) !== this.answerLang) {
+      this.langMismatch++
+      this.log?.warn?.('brain.lang_mismatch', {
+        turn: this.turnSeq,
+        wanted: this.answerLang,
+        got: detectLang(this.lastText),
+        hint: this.hintSpent ? 1 : 0,
+      })
+    }
     return {
       text: this.lastText,
       sentences,
