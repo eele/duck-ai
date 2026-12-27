@@ -85,23 +85,43 @@ export class Speaker {
       this.log?.req?.('speaker.play', { chars: text.length, queued: this.queue.length })
       let r
       try {
-        r = await this.player.play(text)
+        r = await this.player.play(text, { onStart: (info) => this._firstAudio(text, info?.basis ?? 'player_hook') })
       } catch (e) {
         r = { ok: false, reason: String(e?.message ?? e) }
       }
       const ms = Date.now() - t0
       this.played++
-      if (this.firstAudioMs === null) {
-        this.firstAudioMs = Date.now() - this.t0
-        this.log?.mark?.('speaker.first_audio', { ms: this.firstAudioMs, sentence: text.slice(0, 24) })
-      }
-      this.log?.res?.('speaker.play', { ok: Boolean(r?.ok), ms, reason: r?.reason ?? '' })
+      // Fallback for players without a start marker: once play() has returned, sound
+      // started somewhere at or before this instant. Honest, just late.
+      this._firstAudio(text, 'play_returned')
+      // Stage times: the queue is where a slow board shows up, and "play took 4 s"
+      // is only actionable if it says how much of that was synthesis, push and play.
+      this.log?.res?.('speaker.play', {
+        ok: Boolean(r?.ok),
+        ms,
+        synth_ms: r?.synthMs ?? -1,
+        put_ms: r?.putMs ?? -1,
+        board_ms: r?.playMs ?? -1,
+        reason: r?.reason ?? ''
+      })
       // Semi-duplex guard: measured self-healing time at volume 0.60 (D9).
       this.guardUntil = Date.now() + Math.round(this.guardS * 1000)
       this.current = null
     }
     this.running = false
     this.onIdle?.()
+  }
+
+  /**
+   * Record the moment sound began, once per drain. `basis` says how we know: a
+   * marker from the board, a marker from the script, or merely the player having
+   * returned. A latency number that cannot say which one it was is worthless a
+   * week later, so the basis travels with it.
+   */
+  _firstAudio(text, basis) {
+    if (this.firstAudioMs !== null) return
+    this.firstAudioMs = Date.now() - this.t0
+    this.log?.info?.('speaker.first_audio', { ms: this.firstAudioMs, basis, chars: String(text ?? '').length })
   }
 
   /** Wait until the queue is empty and the guard window has passed (M2 uses this). */

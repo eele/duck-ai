@@ -19,7 +19,7 @@ import { runDoctor } from './health/doctor.js'
 import { LlmClient, SYSTEM_PROMPT } from './llm/client.js'
 import { detectMic } from './audio/mic.js'
 import { Speaker } from './speak/speaker.js'
-import { makeHostPlayer } from './speak/hostTts.js'
+import { makePlayer } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 
 const HELP = `duck-ai -- the talking duck's brain
@@ -90,6 +90,7 @@ async function main(argv) {
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
       // One-shot speech through the same queue the voice loop uses, so what the
       // operator tests here is the thing that runs in service (minus the model).
+      await warmMux(board, log)
       const speaker = makeSpeaker(cfg, board, log)
       speaker.start()
       speaker.enqueue(text)
@@ -102,6 +103,7 @@ async function main(argv) {
       const text = args.join(' ')
       if (!text) { log.error('cli.usage', { hint: 'duck-ai chat "<text>"' }); return 2 }
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
+      await warmMux(board, log)
       const speaker = makeSpeaker(cfg, board, log)
       const brain = new DuckBrain({ values: cfg.values, log, speaker })
       const r = await brain.say(text)
@@ -165,8 +167,25 @@ async function main(argv) {
  * queue. Kept in one place because the guard window and the stop semantics must be
  * identical whether a human typed the text or the model produced it.
  */
+/**
+ * Bring up the shared SSH connection before a conversation turn.
+ * Measured: an un-shared command costs 0.96-1.01 s each, the same command over the
+ * master costs 0.05 s, and establishing the master takes 0.82 s once. Warming it
+ * here keeps the first sentence from paying for it.
+ */
+async function warmMux(board, log) {
+  try {
+    const r = await board.controlMaster()
+    log?.info?.('transport.mux', { state: (r.text ?? '').split('\n').pop() ?? '', ms: r.ms })
+    return r
+  } catch (e) {
+    log?.warn?.('transport.mux.failed', { err: String(e?.message ?? e) })
+    return { text: '', code: -1, ms: -1 }
+  }
+}
+
 function makeSpeaker(cfg, board, log) {
-  const player = makeHostPlayer(cfg, { board })
+  const player = makePlayer(cfg, { board })
   return new Speaker({ player, log, guardS: Number(cfg.values['audio.guardS']) })
 }
 

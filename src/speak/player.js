@@ -1,0 +1,41 @@
+/**
+ * The one place that decides how the duck makes sound.
+ *
+ * Modes (config `tts.mode`, see src/config.js for the measured reasons behind each):
+ *   donald     run_donald.sh end to end. Reference path, slowest: four cold SSH
+ *              round trips per sentence.
+ *   board      synthesise locally, then push + verify + play over the pool's single
+ *              multiplexed connection.
+ *   synth-only synthesise, stay silent.
+ *   none       touch nothing on the board.
+ *
+ * Before this file, mode was read in two places and one of them was missing the key
+ * entirely, which is how "none" ended up driving the real speaker. Keep the switch
+ * here and let the players only play.
+ */
+import { findScript, makeHostPlayer } from './hostTts.js'
+import { makeBoardPlayer } from './boardPlayer.js'
+
+export function makePlayer(cfg, deps = {}) {
+  const { values, log } = cfg
+  const mode = String(values['tts.mode'] || 'donald').toLowerCase()
+  if (!['donald', 'board', 'synth-only', 'none'].includes(mode)) {
+    log?.warn?.('tts.mode_unknown', { mode, using: 'donald' })
+  }
+  if (mode === 'board') {
+    if (!deps.board) {
+      // Degrade visibly rather than silently: the board path is the fast one, but a
+      // missing pool means no fast path, and a duck that says nothing looks broken.
+      log?.warn?.('tts.board_player_unavailable', { fallback: 'donald', why: 'no transport pool passed in' })
+      return makeHostPlayer(cfg, deps)
+    }
+    const script = findScript(values['transport.pkgDir'])
+    if (!script.script) {
+      log?.error?.('tts.script_missing', { looked: script.dir, hint: 'set DUCK_PKG_DIR to the duck package root' })
+      return makeHostPlayer(cfg, deps)
+    }
+    log?.debug?.('tts.player', { mode, kind: 'board', script: script.script })
+    return makeBoardPlayer({ values, log, board: deps.board, script: script.script })
+  }
+  return makeHostPlayer(cfg, deps)
+}

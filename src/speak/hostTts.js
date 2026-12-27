@@ -4,9 +4,12 @@
  * This is the M1 path, deliberately not a new synthesiser: the script already
  * handles piper, the Donald Duck DSP chain, the board-side tmpfs handoff and
  * playback, and it has been exercised on this hardware for weeks. The price is a
- * 3-6 s first utterance (piper model load plus a one-time /root/.config creation,
- * finding B17), which the resident worker in M2 removes. Until then the queue at
- * least keeps every later sentence at per-sentence cost.
+ * cost. The measured breakdown of one sentence, corrected 2026-12-27 (the older
+ * "3-6 s piper warm-up" note in B17 was wrong under current conditions): synthesis
+ * is 0.81 s and 0.84 s on two consecutive cold processes, while the board side
+ * spends roughly a second each on an un-reused SSH auth round trip for the
+ * reachability check, the push, the md5 read-back and the playback command. That is
+ * why tts.mode=board exists: the fix is connection reuse, not a resident synth.
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -23,7 +26,7 @@ export function findScript(explicitDir) {
  * @param {{board?: import('../transport/pool.js').Board}} [deps]
  */
 export function makeHostPlayer({ values, log }, deps = {}) {
-  const found = findScript(values['transport.scriptsDir'])
+  const found = findScript(values['transport.pkgDir'])
   if (!found.script) {
     log?.error?.('tts.script_missing', { hint: 'set DUCK_PKG_DIR to the duck package root', looked: found.dir })
   }
@@ -56,7 +59,7 @@ export function makeHostPlayer({ values, log }, deps = {}) {
   return {
     script: found.script,
     /** @param {string} text @returns {Promise<{ok:boolean, ms:number, reason?:string, exit?:number}>} */
-    play(text) {
+    play(text, hooks = {}) {
       const t0 = Date.now()
       if (!found.script) return Promise.resolve({ ok: false, ms: 0, reason: 'run_donald.sh not found' })
       return new Promise((resolve) => {
@@ -68,8 +71,16 @@ export function makeHostPlayer({ values, log }, deps = {}) {
         })
         let tail = ''
         let err = ''
+        let sawStart = false
         child.stdout.on('data', (c) => {
-          tail = (tail + c.toString()).slice(-700)
+          const chunk = c.toString()
+          tail = (tail + chunk).slice(-700)
+          // duckplay now announces PLAY_STARTED before the blocking player runs, so
+          // first audio is timed when the duck opens its beak, not when it shuts.
+          if (!sawStart && /PLAY_STARTED|PLAY_DONE/.test(chunk)) {
+            sawStart = true
+            hooks.onStart?.({ basis: 'script_marker' })
+          }
         })
         // stderr is where duckssh.sh writes the reason it gave up. The previous line
         // called a logger method that does not exist, so every explanation was

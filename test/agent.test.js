@@ -313,3 +313,122 @@ test('stopAll clears the queue, kills the utterance in flight and keeps the guar
 test('speaker requires a player', () => {
   assert.throws(() => new Speaker({}), /player/)
 })
+
+// --- board player: push, verify, play over one multiplexed connection --------
+
+import { playCommand, parseSynthOutput, makeBoardPlayer } from '../src/speak/boardPlayer.js'
+import { makePlayer } from '../src/speak/player.js'
+import path from 'node:path'
+
+// findScript takes the package root and appends speak/scripts itself.
+const PKG = path.join(process.cwd(), '..')
+
+test('the play command verifies the transfer before making any sound', () => {
+  const cmd = playCommand('a.b.wav', { vol: 0.6, md5: 'abc123' })
+  const md5 = cmd.indexOf('MD5_MISMATCH')
+  const start = cmd.indexOf('PLAY_STARTED')
+  const play = cmd.indexOf('pw-play')
+  assert.ok(md5 >= 0 && md5 < start && start < play, 'gate, then announcement, then the blocking player')
+  assert.match(cmd, /exit 4/, 'a partial file must end the command, not play a clipped sentence')
+  assert.match(cmd, /XDG_RUNTIME_DIR/, 'wpctl and pw-play are useless without the runtime dir')
+  assert.match(cmd, /Built-in Audio Stereo/, 'the sink node is looked up every time')
+  assert.equal(playCommand('x.wav', { vol: 0.4 }).includes('MD5_MISMATCH'), false, 'no hash given: nothing to compare against')
+})
+
+test('the synth output is read as a path, or as a failure with a reason', () => {
+  assert.deepEqual(parseSynthOutput('--no-play：文件在 /tmp/duck_run/2026.a.wav'), { ok: true, wav: '/tmp/duck_run/2026.a.wav' })
+  const bad = parseSynthOutput('some python traceback here')
+  assert.equal(bad.ok, false)
+  assert.match(bad.reason, /traceback/)
+  assert.equal(parseSynthOutput('').ok, false, 'no output is a failure, not a silent success')
+})
+
+/** Fake pool: records what was asked and replays a plausible board transcript. */
+function fakeBoard({ putCode = 0, playText = 'MD5_OK\nnode=11 0.60\nPLAY_STARTED\nPLAY_DONE\n', playCode = 0 } = {}) {
+  const calls = []
+  return {
+    calls,
+    async put(p) {
+      calls.push(['put', p])
+      return { code: putCode, ms: 7, text: '' }
+    },
+    async exec(cmd, opts = {}) {
+      calls.push(['exec', cmd])
+      if (opts.onStdout) opts.onStdout(Buffer.from(playText))
+      return { text: playText.trim(), code: playCode, ms: 12 }
+    },
+    // The play step deliberately uses the raw channel (no `tr` block buffering), so
+    // the fake has to answer it the same way or the test proves nothing.
+    async bin(cmd, opts = {}) {
+      calls.push(['bin', cmd])
+      if (opts.onStdout) opts.onStdout(Buffer.from(playText))
+      return { buf: Buffer.from(playText), code: playCode, ms: 12 }
+    },
+    async controlMaster() {
+      return { text: 'mux=alive', code: 0, ms: 3 }
+    },
+  }
+}
+
+const boardValues = { 'audio.volume': 0.6, 'transport.ttsTimeout': 30, 'transport.playTimeout': 60 }
+
+test('board player pushes, plays, and reports first audio before the clip ends', async () => {
+  const board = fakeBoard()
+  let startedAt = -1
+  const player = makeBoardPlayer({
+    values: boardValues,
+    board,
+    synth: () => ({ ok: true, wav: '/tmp/duck_run/x.donald.wav', ms: 800 }),
+  })
+  const t0 = Date.now()
+  const r = await player.play('测试。', {
+    onStart: () => {
+      startedAt = Date.now() - t0
+    },
+  })
+  assert.equal(r.ok, true, r.reason)
+  assert.equal(board.calls[0][0], 'put')
+  assert.equal(board.calls[1][0], 'bin', 'verification and playback must go over the raw channel')
+  assert.match(board.calls[1][1], /pw-play "\/tmp\/x\.donald\.wav"/)
+  assert.ok(startedAt >= 0, 'the start marker must reach the caller')
+})
+
+test('a partial transfer or a missing sink is a failure, never silence mistaken for speech', async () => {
+  const synth = () => ({ ok: true, wav: '/tmp/duck_run/x.wav', ms: 500 })
+  const mismatch = await makeBoardPlayer({ values: boardValues, board: fakeBoard({ playText: 'MD5_MISMATCH deadbeef' }), synth }).play('喂')
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.stage, 'verify')
+  const noSink = await makeBoardPlayer({ values: boardValues, board: fakeBoard({ playText: 'SINK_NOT_FOUND' }), synth }).play('喂')
+  assert.equal(noSink.ok, false)
+  assert.equal(noSink.stage, 'sink')
+  const noPush = await makeBoardPlayer({ values: boardValues, board: fakeBoard({ putCode: 1 }), synth }).play('喂')
+  assert.equal(noPush.ok, false)
+  assert.equal(noPush.stage, 'put')
+  const noWav = await makeBoardPlayer({ values: boardValues, board: fakeBoard(), synth: () => ({ ok: false, reason: 'piper died' }) }).play('喂')
+  assert.equal(noWav.ok, false)
+  assert.equal(noWav.stage, 'synth')
+})
+
+test('the queue times first audio off the marker, not off the return', async () => {
+  // A player that starts quietly and resolves two seconds later is the normal case:
+  // measuring the return would report the clip length as first-audio latency.
+  const sp = new Speaker({ player: { async play(text, hooks) { hooks?.onStart?.({ basis: 'test' }); await new Promise((r) => setTimeout(r, 300)); return { ok: true } } }, guardS: 0 })
+  sp.start()
+  sp.enqueue('一句。')
+  await sp.idle()
+  assert.ok(sp.firstAudioMs < 250, `first audio came back at ${sp.firstAudioMs}ms; the marker was ignored`)
+})
+
+test('tts.mode decides the player, and an unusable fast path degrades out loud', () => {
+  const warns = []
+  const log = { warn: (e, f) => warns.push([e, f]), error: (e, f) => warns.push([e, f]), debug: () => {} }
+  const silent = makePlayer({ values: { 'tts.mode': 'none', 'audio.volume': 0.6 }, log })
+  assert.equal(silent.script, '', 'mode none must not hand out a script it will run')
+  const fallback = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log }, {})
+  assert.equal(fallback.kind, undefined, 'without a pool the board player cannot exist')
+  assert.ok(warns.some((w) => w[0] === 'tts.board_player_unavailable'), 'the fallback has to be logged')
+  const board = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log }, { board: fakeBoard() })
+  assert.equal(board.kind, 'board')
+  makePlayer({ values: { 'tts.mode': 'donaldish', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log })
+  assert.ok(warns.some((w) => w[0] === 'tts.mode_unknown'), 'a typo in the mode is worth a warning')
+})

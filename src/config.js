@@ -34,7 +34,15 @@ export const DEFAULTS = {
   // donald = synthesize and play; synth-only = synthesize only (--no-play, same
   // cost minus the speaker, for latency runs); none = do not touch the board at
   // all, which is how the model and the splitter get measured without audio.
+  // donald     = run_donald.sh does synth+push+play itself: one process and four
+  //              un-reused SSH round trips per sentence; measured 8.1 s to first audio.
+  // board      = synthesise here, then push and play over the multiplexed pool
+  //              (three fewer round trips, first audio timed at play start).
+  // synth-only = synthesise, stay silent (same cost profile minus the speaker).
+  // none       = do not touch the board at all: how the model and the splitter get
+  //              measured without audio in the loop.
   'tts.mode': { env: 'DUCK_TTS_MODE', def: 'donald' },
+  'transport.playTimeout': { env: 'DUCK_PLAY_TIMEOUT', def: 60, kind: 'float' },
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
 
   'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },
@@ -82,7 +90,10 @@ export const DEFAULTS = {
   'servo.neckId': { env: 'DUCK_SERVO_NECK_ID', def: 7, kind: 'int' },
   'servo.turnId': { env: 'DUCK_SERVO_TURN_ID', def: 1, kind: 'int' },
 
-  'transport.scriptsDir': { env: 'DUCK_SCRIPTS_DIR', def: '' },
+  // Root of the duck package (the directory that *contains* speak/scripts), not the
+  // scripts directory itself -- findScript appends the rest. Same variable the
+  // transport shim already uses.
+  'transport.pkgDir': { env: 'DUCK_PKG_DIR', def: '' },
   'transport.mux': { env: 'DUCK_SSH_MUX', def: true, kind: 'bool' },
   'transport.cmTtl': { env: 'DUCK_CM_TTL', def: 600, kind: 'int' },
   'transport.cmdTimeout': { env: 'DUCK_CMD_TIMEOUT', def: 8, kind: 'float' },
@@ -99,7 +110,7 @@ const ENV_ALIAS = {
   DUCK_ASKPASS: 'board.askpass',
   DUCK_CONNECT_TIMEOUT: 'transport.connectTimeout',
   HOST: 'board.host',
-  DUCK_SCRIPTS: 'transport.scriptsDir',
+  DUCK_SCRIPTS: 'transport.pkgDir', // old name for the same value, still honoured
 }
 
 /** Extra keys that have no default but are still read from env. */

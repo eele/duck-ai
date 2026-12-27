@@ -26,8 +26,10 @@ hand-rolled so the package survives an offline sandbox restart.
 ```bash
 cp .env.example .env          # optional; defaults already match a stock board
 node src/index.js doctor      # eight read-only checks against the real board
-node src/index.js ask "用一句话说你是谁"
+node src/index.js ask "用一句话说你是谁"      # console only, no voice
 node src/index.js say "你好，我是小鸭"
+node src/index.js chat "用两句话说说你在做什么"  # answer spoken as it is generated
+DUCK_TTS_MODE=board node src/index.js chat "..." # fast path: reuse one SSH connection
 node src/index.js status      # effective config + mic + mux
 ```
 
@@ -40,7 +42,8 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | --- | --- | --- |
 | `doctor` | 8 read-only checks: SSH, mic, SCO keepalive, sink node, LLM, workers, servo, camera | works |
 | `ask` | one question to the LLM, console only, no voice | works |
-| `say` | speak text through `speak/scripts/run_donald.sh` | works (3-6 s first utterance) |
+| `say` | speak text; each sentence goes through the play queue, same as a real turn | works |
+| `chat` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s with `DUCK_TTS_MODE=board` |
 | `look` | grab a frame and describe it | needs `DUCK_CAMERA_BACKEND=grab` |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |

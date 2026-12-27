@@ -73,6 +73,11 @@ export class Board {
         child.kill('SIGKILL')
       }, timeoutMs)
       child.stdout.on('data', (c) => chunks.push(c))
+      // Optional incremental view, used by the board player to notice the moment
+      // playback starts (the full stdout only arrives when the command returns,
+      // which for a spoken sentence is seconds after the duck actually opened its
+      // beak). Buffering is untouched; this is an extra tap, never a replacement.
+      if (typeof opts.onStdout === 'function') child.stdout.on('data', opts.onStdout)
       child.stderr.on('data', (c) => {
         // stderr is diagnostics only; forward verbatim to the console, never to a file.
         if (this.log) this.log.workerLine('ssh', c.toString())
