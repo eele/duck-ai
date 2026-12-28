@@ -9,6 +9,7 @@
  */
 import path from 'node:path'
 import { detectMic } from '../audio/mic.js'
+import { findBtEnsureScript } from '../audio/headset.js'
 import { findAsrScript } from '../listen/asr.js'
 import { findVadScript } from '../listen/vadWorker.js'
 import { findDaemonScript } from '../speak/ttsDaemon.js'
@@ -58,6 +59,22 @@ export async function runDoctor(board, camera, cfg, log) {
     mic.mic === 'airpods' ? OK : mic.mic === 'onboard' ? WARN : FAIL,
     mic.note,
     { mic: mic.mic, bluez: mic.bluez || '-', onboard: mic.onboard || '-' },
+  )
+
+  // Whether `start airpods` can pull the headset back itself when the probe comes up empty.
+  // A missing script is not fatal -- an already-connected headset still works -- but then a
+  // dropped link means opening a shell and finding the script by hand, and learning that at
+  // the moment you need it is exactly what doctor is for.
+  const bt = findBtEnsureScript(v['transport.pkgDir'], String(v['listen.btScript'] || ''))
+  push(
+    'mic.bt_ensure',
+    v['listen.btEnsure'] === false ? WARN : bt.script ? OK : WARN,
+    v['listen.btEnsure'] === false
+      ? '自动重连已关闭（listen.btEnsure=false）'
+      : bt.script || `未找到 bt_ensure.sh${bt.override ? `（指定路径 ${bt.override} 不存在）` : ''}`,
+    bt.script || v['listen.btEnsure'] === false
+      ? undefined
+      : { hint: '耳机掉线时 start 不会自动重连：设 DUCK_PKG_DIR（或 DUCK_BT_ENSURE_SCRIPT 直指脚本）' },
   )
 
   // 3. SCO keepalive: without it the headset upstream goes silent after 2-3s.

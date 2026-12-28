@@ -49,7 +49,15 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
 | `asr backend` | which recogniser answers a turn: `http` (Qwen3-ASR service) or `local` (on-board dual engine) | works, `http` is the default since 2026-12-29 |
-| `start [轮数] [输入]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> asr worker -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37 |
+| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> asr worker -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Since 2026-12-29 it also **connects the headset** instead of only noticing it is absent (ops-log #55) |
+| `listen [秒] [耳机] [轮数] [--wav f.wav]` | one listening window | works; `--wav` replays a recording through the live path |
+
+Both commands bind the microphone name wherever it appears in the argument list, so
+`start airpods 1` and `start 1 airpods` mean the same thing. They used to be read purely by
+position, which meant `start airpods 1` was parsed as "input = 1, turns = NaN": the strict
+headset plan silently degraded to `auto`, the board microphone took over, and the console
+printed an ordinary startup line. A word that is not a mic name and not a number is now
+reported instead of dropped (ops-log #55).
 
 ### Listening
 

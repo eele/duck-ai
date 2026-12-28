@@ -87,6 +87,13 @@ export const DEFAULTS = {
   'listen.seconds': { env: 'DUCK_LISTEN_SECONDS', def: 8, kind: 'float' },
   // auto = headset first, built-in mic as fallback (sourcePlan carries the numbers)
   'listen.input': { env: 'DUCK_LISTEN_INPUT', def: 'auto' },
+  // Connect the headset instead of noticing that it is not connected. The retry budget is
+  // the script's (asr/scripts/bt_ensure.sh): explicit headset input gets the full three
+  // rounds, `auto` gets one because it also means "fall back to the board mic".
+  'listen.btEnsure': { env: 'DUCK_BT_ENSURE', def: true },
+  'listen.btRounds': { env: 'DUCK_BT_ROUNDS', def: 3 },
+  'listen.btEach': { env: 'DUCK_BT_EACH', def: 12 },
+  'listen.btScript': { env: 'DUCK_BT_ENSURE_SCRIPT', def: '' },
   'listen.keepalive': { env: 'DUCK_LISTEN_KEEPALIVE', def: true, kind: 'bool' },
   'asr.keepaliveScript': { env: 'DUCK_KEEPALIVE_SCRIPT', def: '' },
   'asr.keepalivePath': { env: 'DUCK_KEEPALIVE_PATH', def: '/tmp/bt_keepalive.sh' },

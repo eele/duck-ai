@@ -23,10 +23,12 @@ import { makeSpeaker } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
-import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource } from './listen/asr.js'
+import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource, SOURCE_COMMANDS } from './listen/asr.js'
+import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
 import { findVadScript } from './listen/vadWorker.js'
 import { replayWav } from './listen/replay.js'
+import { parseListenTokens } from './listen/args.js'
 
 /** Silence is a stream event: it is what tells the VAD a sentence has finished. */
 async function replaySilence(worker, seconds) {
@@ -46,7 +48,9 @@ const HELP = `duck-ai -- the talking duck's brain
   duck-ai look [question]   grab a frame and describe it (needs a camera backend)
   duck-ai ask "<text>"      one question to the LLM, printed to console, no voice
   duck-ai status            effective config + mic + mux summary
-  duck-ai start             the full voice loop (milestone M2 -- reports what is missing)
+  duck-ai start [耳机] [轮数]  the full voice loop; 耳机 = airpods|onboard|auto (默认 auto)
+                            airpods 且耳机未连接时会主动 bluetoothctl connect + 切 msbc
+  duck-ai listen [秒] [耳机] [轮数] [--wav f.wav]  一次听窗；--wav 为回放识别
   duck-ai metrics|trace     ring buffer dump of this process (console only, F14)
   duck-ai reset             clear dialogue context of a running service (control port)
 
@@ -54,19 +58,28 @@ Environment overrides config.json; see .env.example.
 `
 
 /**
- * `start [轮数] [输入]` in terms of `listen [秒] [输入] [轮数]`.
+ * `start [耳机] [轮数]` in terms of `listen [秒] [耳机] [轮数]`.
  *
  * A function rather than three inline lines because the prologue that reshapes the
  * command line runs before anything else in main(), and a typo there is a TDZ
  * ReferenceError that kills every command -- which is exactly how `start` shipped in
  * M2: the README said it worked, and nothing had ever dispatched it.
+ *
+ * The tokens are order-independent now (see listen/args.js): reading them purely by
+ * position meant `start airpods 1` was parsed as input="1" / turns=NaN, which dropped the
+ * strict headset plan and quietly listened on the board mic. Output is emitted in listen's
+ * canonical [window, input, turns] order, so listen's own parse of it changes nothing.
  */
 export function startAsListen(argv, defaultInput) {
   // The command name comes back with the arguments on purpose. Returning only the
   // arguments is a design where the caller has to remember a second half of the
   // rewrite; forget it and `start` falls through to `cli.unknown`, which is how this
   // command shipped twice -- once as a TDZ ReferenceError, once as an unknown command.
-  return { cmd: 'listen', args: ['-1', argv[2] ?? String(defaultInput), argv[1] ?? '0'] }
+  const p = parseListenTokens(argv.slice(1), {
+    firstNumber: 'turns',
+    defaults: { windowSec: -1, input: String(defaultInput ?? 'auto'), turns: 0 },
+  })
+  return { cmd: 'listen', args: [String(p.windowSec), p.input, String(p.turns)] }
 }
 
 async function main(argv) {
@@ -184,7 +197,18 @@ async function main(argv) {
       // directions up without hiding a self-hearing bug inside a long session.
       const wavIdx = args.indexOf('--wav')
       const wav = wavIdx > -1 ? String(args[wavIdx + 1] ?? '') : ''
-      const secs = Number(args[0] ?? cfg.values['listen.seconds'])
+      // --wav and its filename are not positional arguments; leaving them in the list would
+      // have the parser report the recording path as an unrecognised microphone name.
+      const positional = wavIdx > -1 ? args.filter((_, i) => i !== wavIdx && i !== wavIdx + 1) : args
+      const listenArgs = parseListenTokens(positional, {
+        firstNumber: 'window',
+        defaults: {
+          windowSec: Number(cfg.values['listen.seconds']),
+          input: String(cfg.values['listen.input']),
+          turns: 0,
+        },
+      })
+      const secs = Number(listenArgs.windowSec)
       // Which recogniser runs decides which script has to exist: `local` needs the 1.4 GB
       // dual engine, `http` needs only the 2 MB VAD (the endpoint detector lives on this
       // side because the service is never told where a sentence ends).
@@ -244,10 +268,56 @@ async function main(argv) {
         return heard ? 0 : 6
       }
 
-      const want = String(args[1] ?? cfg.values['listen.input'])
+      const want = String(listenArgs.input)
+      if (listenArgs.warnings.length) {
+        for (const w of listenArgs.warnings) log.warn('cli.args', { warning: w })
+        process.stdout.write(`⚠ 参数读法：${listenArgs.warnings.join('；')}\n   用法：listen [秒] [airpods|onboard|auto] [轮数] / start [airpods|onboard] [轮数]\n`)
+      }
+      log.info('cli.args', { window_sec: listenArgs.windowSec, input: listenArgs.input, turns: listenArgs.turns })
+      // A headset that is merely switched off or held by the phone is not a condition to
+      // exit on, it is a condition we can act on. Only probe-and-give-up was ever wired
+      // here, so `start airpods` printed 耳机没连 and quit while bt_ensure.sh -- which
+      // reconnects without clearing the link key and switches the profile that actually
+      // grows the input node -- sat in the package unused.
+      const btPlan = planBtEnsure(want, cfg.values)
+      let btAttempt = null
+      if (btPlan) {
+        const probe = await board.exec(SOURCE_COMMANDS.bt, { timeout: 15, label: 'mic.probe' })
+        if (!String(probe.text || '').trim()) {
+          process.stdout.write('🎧 耳机麦不在板上，开始强制连接（这期间请戴上耳机 / 在手机上断开它）\n')
+          btAttempt = await ensureHeadset({
+            script: findBtEnsureScript(
+              cfg.values['transport.pkgDir'],
+              String(cfg.values['listen.btScript'] || ''),
+            ).script,
+            rounds: btPlan.rounds,
+            each: btPlan.each,
+            log,
+            onLine: (l) => process.stdout.write(`   ${l}\n`),
+          })
+          if (!btAttempt.ok && btPlan.strict) {
+            // The script's own diagnosis (phone holding the link / asleep / pairing gone)
+            // is the only actionable part of it, so it goes to the console, not just the log.
+            log.error('bt.ensure.failed', { code: btAttempt.code, note: btAttempt.note })
+            process.stdout.write(`${btAttempt.out}\n想要板载麦：node src/index.js start onboard\n`)
+            return 7
+          }
+          if (!btAttempt.ok) log.warn('bt.ensure.failed', { code: btAttempt.code, note: btAttempt.note, hint: 'auto 模式继续用板载麦' })
+        }
+      }
       const foundSrc = await resolveSource(board, want, log)
       if (!foundSrc.src) {
-        log.error('mic.no_source', { want, tried: foundSrc.tried, hint: '耳机没连/没戴，或板上 aic3104 输入节点不存在' })
+        // The hint has to distinguish "we never tried" from "we tried and it lied" -- the
+        // script exits 0 when bluetoothctl accepted the link, which is not the same as the
+        // input node existing (a headset that stays on a2dp-sink connects and grows nothing).
+        log.error('mic.no_source', {
+          want,
+          tried: foundSrc.tried,
+          bt_ensure: btAttempt ? { ok: btAttempt.ok, code: btAttempt.code, note: btAttempt.note } : 'not attempted',
+          hint: btAttempt?.ok
+            ? '连接脚本报成功但没长出输入节点：八成是 profile 停在 a2dp-sink，在板上跑 pactl set-card-profile bluez_card.<MAC 下划线> headset-head-unit-msbc'
+            : '耳机没连/没戴，或板上 aic3104 输入节点不存在',
+        })
         return 4
       }
       const src = foundSrc.src
@@ -278,7 +348,7 @@ async function main(argv) {
         brain,
         log,
         aliases: cfg.values['steer.aliases'],
-        maxTurns: Number(args[2] ?? 0),
+        maxTurns: Number(listenArgs.turns),
         barge: cfg.values['barge.enabled'],
         bargeCooldownMs: cfg.values['barge.cooldownMs'],
         onTurn: (t) => {

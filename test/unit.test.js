@@ -1,4 +1,5 @@
 import { startAsListen } from '../src/index.js'
+import { parseListenTokens } from '../src/listen/args.js'
 /**
  * Unit tests that need no board, no network and no models.
  * Run: npm test   (node --test)
@@ -306,4 +307,33 @@ test('start maps onto listen without inventing a second voice loop', () => {
   assert.deepEqual(startAsListen(['start', '5'], 'auto').args, ['-1', 'auto', '5'], 'a bare number after start is the turn budget')
   assert.deepEqual(startAsListen(['start', '5', 'airpods'], 'auto').args, ['-1', 'airpods', '5'])
   assert.deepEqual(startAsListen(['start', '0', 'onboard'], 'auto').args, ['-1', 'onboard', '0'], '0 turns means no budget, not "stop now"')
+  // The order the words beg to be typed in. Positional-only parsing read this as
+  // input="1", turns=NaN: the strict headset plan vanished, the board mic took over, and the
+  // console looked like a normal startup.
+  assert.deepEqual(startAsListen(['start', 'airpods'], 'auto').args, ['-1', 'airpods', '0'])
+  assert.deepEqual(startAsListen(['start', 'airpods', '1'], 'auto').args, ['-1', 'airpods', '1'])
+  assert.deepEqual(startAsListen(['start', 'onboard', '2'], 'auto').args, ['-1', 'onboard', '2'])
+  // A turn budget that is not a number must not disable the limit by accident.
+  assert.deepEqual(startAsListen(['start', 'airpods', '一'], 'auto').args, ['-1', 'airpods', '0'])
+})
+
+test('listen arguments bind the microphone wherever it appears', async () => {
+  const d = { windowSec: 8, input: 'auto', turns: 0 }
+  assert.deepEqual(parseListenTokens(['5', 'airpods', '3'], { defaults: d }), {
+    windowSec: 5, input: 'airpods', turns: 3, warnings: [],
+  })
+  // `listen airpods` used to mean "input from config" because the word sat in the seconds slot.
+  assert.equal(parseListenTokens(['airpods'], { defaults: d }).input, 'airpods')
+  assert.equal(parseListenTokens(['airpods'], { defaults: d }).windowSec, 8, 'window falls back to config')
+  assert.equal(parseListenTokens([], { defaults: d }).input, 'auto')
+  assert.equal(parseListenTokens(['-1', 'onboard'], { defaults: d }).windowSec, -1)
+  // A typo has to be said out loud: silently listening on the wrong microphone is how a
+  // "the duck ignores me" report gets filed.
+  const typo = parseListenTokens(['airpod'], { defaults: d })
+  assert.equal(typo.warnings.length, 1, JSON.stringify(typo.warnings))
+  assert.equal(typo.input, 'auto', 'an unrecognised word is not guessed at')
+  // start has no listening window, so a second number is noise rather than a window.
+  const extra = parseListenTokens(['airpods', '2', '7'], { defaults: d, firstNumber: 'turns' })
+  assert.equal(extra.turns, 2)
+  assert.equal(extra.warnings.length, 1)
 })
