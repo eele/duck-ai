@@ -491,7 +491,7 @@ test('a partial transfer or a missing sink is a failure, never silence mistaken 
   const noPush = await makeBoardPlayer({ values: boardValues, board: fakeBoard({ putCode: 1 }), synth }).play('喂')
   assert.equal(noPush.ok, false)
   assert.equal(noPush.stage, 'put')
-  const noWav = await makeBoardPlayer({ values: boardValues, board: fakeBoard(), synth: () => ({ ok: false, reason: 'piper died' }) }).play('喂')
+  const noWav = await makeBoardPlayer({ values: boardValues, board: fakeBoard(), synth: () => ({ ok: false, reason: 'speech service unreachable' }) }).play('喂')
   assert.equal(noWav.ok, false)
   assert.equal(noWav.stage, 'synth')
 })

@@ -8,7 +8,7 @@
  *
  * Boundaries follow plan §5.3, with one refinement that the rule does not state
  * and measurement forced: a full stop is only useful if what precedes it is worth
- * synthesising at all. `好的。` is 3 characters and one full piper invocation, so
+ * synthesising at all. `好的。` is 3 characters and one full synthesis request, so
  * there are two thresholds -- a hard boundary may release at `hardMin` (4) chars,
  * while a comma releases only at `firstMin` (8) chars and only once `commaMin`
  * (12) chars have arrived. Cutting on any boundary at any length makes the duck
@@ -127,7 +127,7 @@ export function speakable(s) {
     .replace(TRAILING_NOISE, '')
     .replace(/\s+/g, ' ')
     .trim()
-  // Nothing left that piper could voice: drop rather than synthesise silence.
+  // Nothing left that a voice could speak: drop rather than synthesise silence.
   const voic = t.replace(/[\s]/g, '').replace(/[。！？；：，、.,;:!?~—-]/g, '')
   return voic.length ? t : ''
 }

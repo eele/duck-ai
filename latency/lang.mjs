@@ -5,7 +5,7 @@
  *
  * Answers come from the configured LLM endpoint; nothing is spoken (`speak: false`)
  * because the question is what text comes back. Voice routing per language is the TTS
- * daemon's own job (it splits by language and picks the English piper voice) and is not
+ * daemon's own job (the speech service is one mixed Chinese/English model) and is not
  * measured here.
  *
  * The control run is `DUCK_LANG_DIRECTIVE=false`, i.e. the same code with one config

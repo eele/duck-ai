@@ -7,7 +7,7 @@ framing, VAD, both engines, the answer loop -- and it does NOT cover accent, dis
 or a real room. Human English audio is still untested; do not let a clean run here be
 reported as "English works".
 
-piper speaks at 22050 Hz, the recogniser wants 16000 Hz mono s16, and there is no
+the speech service answers at 22050 Hz, the recogniser wants 16000 Hz mono s16, and there is no
 ffmpeg in this sandbox, so the resampling is here: linear interpolation. It is not a
 anti-aliased resampler and will alias a little above 8 kHz. For an ASR smoke test that
 is acceptable and is written down rather than discovered later.
@@ -53,9 +53,10 @@ def resample(frames, sr_in, sr_out):
 
 def synth(text, index):
     raw = os.path.join("/tmp", "duck_en_raw_%d.wav" % index)
-    cmd = [sys.executable, SAY, text, "--lang", "en", "-o", raw, "--en-rate", "1.15"]
-    if EXTRA_MODELS:
-        cmd += ["--extra-models-dir", EXTRA_MODELS]
+    # The speech service is one mixed Chinese/English model, so there is no --lang/--en-rate
+    # to pass any more; rate>1 means slower, which is what an ASR fixture wants.
+    cmd = [sys.executable, SAY, text, "-o", raw, "--rate", "1.15"]
+    # (piper's --extra-models-dir went away with the local models)
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0 or not os.path.exists(raw):
         sys.stderr.write("synth failed for %r: %s\n" % (text, (p.stderr or "")[-300:]))
@@ -78,7 +79,7 @@ def convert(raw, text, index):
         frames = frames[0::2]
     out = resample(frames, sr, SR_OUT) if sr != SR_OUT else frames
     seconds = len(out) / SR_OUT
-    # trim the tail silence piper leaves; keep the leading silence the VAD likes
+    # trim the tail silence the service leaves; keep the leading silence the VAD likes
     peak = max((abs(x) for x in out), default=0)
     end = len(out)
     while end > 0 and abs(out[end - 1]) < max(60, peak // 20):

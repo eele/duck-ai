@@ -284,7 +284,7 @@ export class DuckBrain {
     this.turnSeq++
     this.turns++
     // F5: which language the person used decides which language we answer in, and the
-    // speaker's voice follows the same answer (English sentences need the English piper
+    // speaker's voice follows the same answer (a Chinese-only voice reading English text
     // voice -- a Chinese voice reading English is not an accent, it is unreadable).
     this.answerLang = detectLang(userText)
     this.hintSpent = this.values['lang.directive'] !== false && Boolean(langDirective(this.answerLang))

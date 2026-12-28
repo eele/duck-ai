@@ -46,19 +46,35 @@ export const DEFAULTS = {
   // (~30 turns) with no fallback triggered. `donald` still works and stays the explicit
   // opt-out for comparing the two paths.
   'tts.mode': { env: 'DUCK_TTS_MODE', def: 'board' },
-  // Resident synthesis worker: piper + the Donald DSP chain stay loaded between
-  // sentences. Measured on one 2.3 s utterance: 1063 ms through run_donald.sh (three
-  // fresh interpreters) vs 160-230 ms warm here. The DSP was proven byte-identical to
-  // donald.py + gain.py on the same input, so this is a speed change, not a voice
-  // change. A dead worker falls back to the shell path per sentence.
+  // Speech synthesis is the HTTP service, and there is no local engine behind it. The
+  // worker asks it for every sentence; if the service is down the sentence fails and says
+  // so. Keeping piper as a silent fallback was considered and rejected: the duck's voice
+  // would change by itself whenever the network hiccuped, and "which voice said that"
+  // stops being answerable from the log.
+  'tts.url': { env: 'DUCK_TTS_URL', def: 'http://tts-host-redacted:8080' },
+  // `rate` keeps its piper-era meaning: **larger = slower**. The service's `speed` means
+  // the opposite, and the inversion lives in http_tts.rate_to_speed(). Getting this
+  // backwards does not error, it just talks at the wrong tempo, which is why the direction
+  // is asserted numerically in test/tts.test.js.
+  'tts.rate': { env: 'DUCK_TTS_RATE', def: 1.0, kind: 'float' },
+  'tts.httpTimeout': { env: 'DUCK_TTS_HTTP_TIMEOUT', def: 10, kind: 'float' },
+  // Resident worker: the DSP chain and its numpy warm-up stay loaded between sentences.
+  // Synthesis is remote now, but the worker is still what keeps the pitch shift, the gain
+  // stage and its assertions off the critical path (measured 160-230 ms warm vs 1063 ms
+  // through three fresh interpreters).
   'tts.resident': { env: 'DUCK_TTS_RESIDENT', def: true, kind: 'bool' },
   'tts.daemonScript': { env: 'DUCK_TTS_DAEMON', def: '' },
   'tts.python': { env: 'DUCK_TTS_PYTHON', def: 'python3' },
   'tts.daemonTimeout': { env: 'DUCK_TTS_DAEMON_TIMEOUT', def: 25, kind: 'float' },
-  // Donald's recipe. These are also handed to run_donald.sh, because config must not
-  // mean "the voice changes depending on whether a helper process happens to be alive".
+  // Donald's recipe. vibrato and rasp are the two parameters that cost intelligibility
+  // (a moving formant and added noise), so they are config rather than constants and the
+  // defaults come from speak/scripts/tts_clarity.py, which scores the voice by running it
+  // back through ASR. donald.py's own argparse defaults predate that measurement.
   'tts.semitones': { env: 'DUCK_TTS_SEMITONES', def: 7.0, kind: 'float' },
   'tts.timing': { env: 'DUCK_TTS_TIMING', def: 1.0, kind: 'float' },
+  'tts.vibrato': { env: 'DUCK_TTS_VIBRATO', def: 20.0, kind: 'float' },
+  'tts.rasp': { env: 'DUCK_TTS_RASP', def: 0.012, kind: 'float' },
+  'tts.boostDb': { env: 'DUCK_TTS_BOOST_DB', def: 5.0, kind: 'float' },
   'audio.peak': { env: 'DUCK_AUDIO_PEAK', def: 0.95, kind: 'float' },
   'transport.playTimeout': { env: 'DUCK_PLAY_TIMEOUT', def: 60, kind: 'float' },
 
@@ -356,6 +372,24 @@ export function loadConfig(opts = {}) {
 export function validate(cfg) {
   const problems = []
   const v = cfg.values
+  // The speech backend has nothing behind it now, so a typo'd URL is not a degraded voice,
+  // it is a mute duck. Catch the shape here where the message can say what was wrong.
+  if (!/^https?:\/\/[\w.-]+(:\d+)?/.test(String(v['tts.url'] || ''))) {
+    problems.push(`tts.url ${JSON.stringify(v['tts.url'])} is not an http(s)://host[:port] URL; using the default service`)
+    v['tts.url'] = DEFAULTS['tts.url'].def
+  }
+  if (v['tts.rate'] <= 0) {
+    problems.push(`tts.rate ${v['tts.rate']} must be > 0 (larger = slower); using 1.0`)
+    v['tts.rate'] = 1.0
+  }
+  if (v['tts.vibrato'] < 0 || v['tts.vibrato'] > 120) {
+    problems.push(`tts.vibrato ${v['tts.vibrato']} cents outside 0..120; using 20`)
+    v['tts.vibrato'] = 20
+  }
+  if (v['tts.rasp'] < 0 || v['tts.rasp'] > 0.2) {
+    problems.push(`tts.rasp ${v['tts.rasp']} outside 0..0.2; using 0.012`)
+    v['tts.rasp'] = 0.012
+  }
   if (v['asr.minSilence'] < 0.35) {
     problems.push(`asr.minSilence ${v['asr.minSilence']} < 0.35 (decision D6: the tail point cannot go below this)`)
     v['asr.minSilence'] = 0.35

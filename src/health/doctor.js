@@ -141,6 +141,32 @@ export async function runDoctor(board, camera, cfg, log) {
     push('asr.backend', OK, `local (asr_live.py 双引擎) :: vad=${vadName}`)
   }
 
+  // 6c. speech backend. There is deliberately no local engine behind this one, so an
+  // unreachable service is not a degraded voice, it is a mute duck: FAIL, not WARN.
+  // Probing /health (not /tts) because a health check costs nothing and a synthesis probe
+  // would speak a sentence into nobody's ears.
+  if (v['tts.mode'] === 'board') {
+    const ctl = AbortSignal.timeout(Math.round(Number(v['tts.httpTimeout'] ?? 10) * 1000))
+    let status = FAIL
+    let note = ''
+    try {
+      const res = await fetch(String(v['tts.url']).replace(/\/$/, '') + '/health', { signal: ctl })
+      const j = await res.json().catch(() => ({}))
+      status = res.ok && Number(j.sample_rate) > 0 ? OK : FAIL
+      note = `${j.model_file || j.model_dir || '?'} ${j.sample_rate}Hz ${j.provider || '?'} `
+        + `max_chars=${j.max_chars ?? '?'} threads=${j.threads ?? '?'}`
+      if (!res.ok || !j.sample_rate) note = `异常响应 ${res.status}: ${JSON.stringify(j).slice(0, 80)}`
+    } catch (e) {
+      note = `不可达 (${e.name === 'TimeoutError' ? '超时' : e.message}) -- 没有本地兑底，句子会全部失败`
+    }
+    push(
+      'speak.backend',
+      status,
+      `http ${v['tts.url']} :: ${note} :: 唐老鸭本地 DSP semitones=${v['tts.semitones']} `
+      + `vibrato=${v['tts.vibrato']} rasp=${v['tts.rasp']} boost=${v['tts.boostDb']}dB`,
+    )
+  }
+
   // 7. servo state, reported only. Servo stays unpowered until the user says the
   //    battery swap happened (decision D10).
   const servo = await board.exec('robotctl system info 2>&1 | head -3', { label: 'doctor.servo' })

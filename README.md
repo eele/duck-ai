@@ -120,6 +120,43 @@ every `mergeMs` look merged and every latency number optimistic, and the referen
 recording contains a second take that the truth file does not annotate, so scoring
 everything against a 62 s truth would score one transcription twice.
 
+### Speech backend
+
+Synthesis is HTTP; the Donald voice is local. Both halves are needed and neither substitutes
+for the other.
+
+```bash
+node src/index.js doctor                 # speak.backend: FAIL if the service is unreachable
+node src/index.js listen --wav /tmp/take.wav
+DUCK_TTS_URL=http://127.0.0.1:8080 node src/index.js start
+```
+
+| Key | Default | Note |
+|---|---|---|
+| `tts.url` | `http://tts-host-redacted:8080` | only engine; no local fallback exists |
+| `tts.rate` | `1.0` | larger = slower (service `speed` is its reciprocal) |
+| `tts.semitones` | `7` | the character: rubberband pitch shift with formants |
+| `tts.vibrato` | `20` cents | measured, was 45 - see below |
+| `tts.rasp` | `0.012` | measured, was 0.022 |
+| `tts.boostDb` | `5` | kept for taste: no measurable CER effect |
+| `tts.httpTimeout` | `10` s | per sentence |
+
+Measured on 2026-12-28 through the resident worker: `synth_ms` 149 and 150 for two
+sentences of one answer, `tts: requests=3 ok=3 fallback=0 backend=http`, `first_audio`
+784 ms end to end with the board playing the file. Synthesis cost per sentence is 161-276 ms
+including the DSP and the gain stage, so the network round trip is inside the budget the
+local pipeline used to consume - and the host CPU no longer does synthesis at all.
+
+The intelligibility numbers and the reason the defaults moved are in
+`speak/README.md` §0.5; the short version is that vibrato (a moving formant) measurably cost
+understanding and the 2.5 kHz lift did not, which is the opposite of what the parameters
+looked like on paper.
+
+**Known limit that is not the duck's fault**: the service mis-articulates English words
+inside Chinese sentences (`radxa` -> `Rex`, `volume` -> 闹钟). The un-shifted reference row
+scores the same, so no DSP setting fixes it; the only levers are rewriting the text or a
+separate English voice, and there is now only one voice.
+
 ### Eyes
 
 The duck has one camera and two ways to get a picture out of it. They differ in what
@@ -206,15 +243,26 @@ The knobs that matter most:
 - `DUCK_SERVO_ENABLED` (`0`) - stays off until the operator confirms the battery
   swap; head movement is not enabled by any code path by default.
 - `DUCK_LOG_LEVEL` (`info`) - `debug` adds per-command SSH timings.
-- `DUCK_TTS_RESIDENT` (`true`) - keep piper and the Donald DSP chain loaded between
-  sentences: 1063 ms -> 113-230 ms per sentence. It is not a different voice: the worker
-  calls donald.py's and gain.py's own `main()`, and the same dry wav through both paths
-  gives byte-identical output. If the worker will not start, every sentence falls back
+- `DUCK_TTS_RESIDENT` (`true`) - keep the Donald DSP chain and its numpy warm-up loaded
+  between sentences: 1063 ms -> 113-276 ms per sentence. It is not a different voice: the
+  worker calls donald.py's and gain.py's own `main()`, and the same dry wav through both
+  paths gives byte-identical output. If the worker will not start, every sentence falls back
   to `run_donald.sh` and after three failed starts the resident path switches itself off.
-- `DUCK_TTS_SEMITONES` (7), `DUCK_TTS_TIMING` (1), `DUCK_AUDIO_PEAK` (0.95) - Donald's
-  recipe, handed to **both** synthesis paths. Config must not mean "the voice changes
-  depending on whether a helper process happens to be alive".
-- `DUCK_TTS_MODE` (`donald`) - `board` synthesises here and pushes one clip, playing
+  Synthesis itself is one HTTP round trip either way, so the worker no longer holds a model.
+- `DUCK_TTS_URL` (`http://tts-host-redacted:8080`) - the speech service, and the **only**
+  speech engine. There is no local model behind it: unreachable service = every sentence
+  fails with the service's own error, and `doctor` reports FAIL rather than WARN, because
+  "degraded voice" would be a lie about a mute duck.
+- `DUCK_TTS_RATE` (1.0) - **larger = slower**, the piper-era meaning kept on purpose. The
+  service's `speed` means the opposite; the inversion lives in one function
+  (`http_tts.rate_to_speed`) and its direction is asserted numerically in `test/tts.test.js`,
+  because getting it backwards produces no error, only a duck that talks too fast forever.
+- `DUCK_TTS_VIBRATO` (20), `DUCK_TTS_RASP` (0.012), `DUCK_TTS_BOOST_DB` (5) - the part of
+  Donald's recipe that trades character against intelligibility. The defaults are what
+  `speak/scripts/tts_clarity.py` measured (speak -> ASR -> CER over 39 sentences), not
+  donald.py's argparse defaults, which predate that measurement: the old values scored
+  3.0% CER against 2.0% now.
+`DUCK_TTS_MODE` (`donald`) - `board` synthesises here and pushes one clip, playing
   on the board: measured first audio 8091 ms -> 1407 ms median. Not the default yet;
   it has to stay stable over many turns first.
 - `DUCK_LISTEN_INPUT` (`auto`) - `auto` tries the headset then the built-in mic;
@@ -264,12 +312,12 @@ The knobs that matter most:
   /tmp/'` also matches the remote shell running the `pkill`, which takes down the SSH
   session answering us and surfaces as `exit=255` - indistinguishable from a network
   hiccup.
-- **The synthesis worker pins its own cwd and its model directory.** piper resolves the
-  Chinese g2pW model relative to the cwd and, when it is missing, tries to download
-  134 MB - which with no network is not an error but 25-200 s of silence in the middle
-  of a sentence. `download_dir` is passed absolutely and the worker chdirs to its own
-  empty directory, because "which directory the program was started in" must not decide
-  whether the duck can speak.
+- **Nothing in the speech path may depend on the current directory.** The reason was
+  concrete: piper resolved its Chinese g2pW model relative to the cwd and, when it was
+  missing, started a 134 MB download - which is not an error message but 25-200 s of
+  silence in the middle of a sentence. Moving synthesis to the service removed that
+  hazard; the worker still chdirs to its own empty directory, not because something needs
+  it now but so a re-added path dependency cannot come back unnoticed.
 - **A protocol line is one JSON object, and stdout is reserved for it.** donald.py and
   gain.py print progress on stdout; the worker holds stdout aside and redirects their
   chatter to stderr. And the request id travels *inside* the request body - an id that
@@ -299,7 +347,7 @@ silently disable mux reuse is caught offline.
 ## English recognition
 
 ```bash
-python3 latency/make_en_samples.py        # piper speech, resampled to 16 kHz mono
+python3 latency/make_en_samples.py        # service speech, resampled to 16 kHz mono
 DUCK_TURNS_DIR=/tmp/duck_en_samples DUCK_TTS_MODE=none node latency/turns.mjs 8
 ```
 
@@ -307,7 +355,7 @@ Measured 2026-12-27 on synthesised speech: 6 usable utterances, 6 recognised
 (`what is the weather today` -> `What is the weatherer today?`, one artefact), TTFA
 P50 537 ms. Synthesised audio covers framing, VAD, both engines and the answer loop;
 it does not cover accent, disfluency or a room, so **human English audio is still
-untested** and a clean run here must not be reported as "English works". piper speaks
-at 22050 Hz and there is no ffmpeg in this sandbox, so the resampling is linear
+untested** and a clean run here must not be reported as "English works". The speech
+service answers at 22050 Hz and there is no ffmpeg in this sandbox, so the resampling is linear
 interpolation in the generator - it aliases a little above 8 kHz, which is a
 deliberate, stated trade rather than an unknown.

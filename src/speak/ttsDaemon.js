@@ -339,8 +339,17 @@ export function makeTtsDaemon(cfg, { board } = {}) {
     log,
     timeoutMs: Math.round(Number(values['tts.daemonTimeout'] ?? 25) * 1000),
     request: {
+      // The synthesis service and the recipe that keeps the voice intelligible. `url` is
+      // sent per request rather than only as the worker's env so one process can be
+      // pointed at a different service without restarting it (and so the log line shows
+      // which service answered).
+      url: String(values['tts.url'] || 'http://tts-host-redacted:8080'),
+      rate: Number(values['tts.rate'] ?? 1),
       semitones: Number(values['tts.semitones'] ?? 7),
       timing: Number(values['tts.timing'] ?? 1),
+      vibrato: Number(values['tts.vibrato'] ?? 20),
+      rasp: Number(values['tts.rasp'] ?? 0.012),
+      boost_db: Number(values['tts.boostDb'] ?? 5),
       peak: Number(values['audio.peak'] ?? 0.95),
     },
     // The board path is the only one that times synthesis separately; the donald path

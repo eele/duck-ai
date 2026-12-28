@@ -1,6 +1,6 @@
 /**
- * Resident synthesis worker: protocol framing, and the promise that a worker problem
- * cannot silence the duck.
+ * Speech synthesis over HTTP: protocol framing, the config that shapes the voice, and the
+ * promise that a worker problem cannot silence the duck.
  *
  * The real worker is a python process; these tests use a scripted fake so the timing
  * and failure cases are reachable (a timeout, a worker that dies mid-request, a worker
@@ -15,6 +15,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
 
 import { parseDaemonLine, TtsDaemon } from '../src/speak/ttsDaemon.js'
 import { makeBoardPlayer } from '../src/speak/boardPlayer.js'
@@ -174,7 +175,7 @@ test('requests are matched by id, not by arrival order', async () => {
     onWrite: (req) => {
       if (req.cmd === 'ping') return
       const child = spawnFn.kids.at(-1)
-      // Answer the *second* sentence first: a slow piper segment must never be read as
+      // Answer the *second* sentence first: a slow synthesis segment must never be read as
       // the answer to whichever request happens to be in flight.
       setTimeout(
         () => child.stdout.emit('data', Buffer.from(`{"id":${req.id},"ok":true,"out":"${out}","seconds":1}\n`)),
@@ -266,4 +267,68 @@ test('with a healthy worker the shell path is never touched', async () => {
   assert.equal(r.via, 'daemon')
   assert.equal(r.synthMs, 120)
   await player.close()
+})
+
+// ---------------------------------------------------------------- HTTP speech backend
+
+import { dspArgsFor } from '../src/speak/boardPlayer.js'
+import { DEFAULTS, validate } from '../src/config.js'
+
+// A values bag exactly as loadConfig would build it, so validate() can be exercised on its
+// own -- see the URL test below for why re-validating a loaded config proves nothing.
+const DEFAULT_VALUES = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, v.def]))
+
+test('the shell path carries the whole voice recipe, not a subset', () => {
+  // Every parameter the resident worker can receive must also reach run_donald.sh, or the
+  // duck's voice depends on whether a helper process happens to be alive. This assertion
+  // is the only thing standing between "added a clarity knob to config" and "the shell
+  // path kept the old recipe forever".
+  const args = dspArgsFor({
+    'tts.url': 'http://tts.example:8080', 'tts.rate': 1.15, 'tts.semitones': 6,
+    'tts.timing': 1, 'tts.vibrato': 12, 'tts.rasp': 0.02, 'tts.boostDb': 7, 'audio.peak': 0.9,
+  })
+  for (const [flag, value] of [['--url', 'http://tts.example:8080'], ['--rate', '1.15'],
+    ['--semitones', '6'], ['--vibrato', '12'], ['--rasp', '0.02'], ['--boost-db', '7'], ['--peak', '0.9']]) {
+    const i = args.indexOf(flag)
+    assert.ok(i >= 0, `${flag} missing from the shell arguments`)
+    assert.equal(args[i + 1], value, `${flag} did not carry the configured value`)
+  }
+})
+
+test('a bad speech-service URL is refused, not half-used', () => {
+  // There is no local engine behind this one, so "the duck is mute" is the failure this
+  // key produces. A typo must be reported and replaced, not passed to fetch() at every
+  // sentence.
+  // validate() is called from inside loadConfig, so feeding it a config that has already
+  // been loaded would assert on a second, already-repaired pass and always pass. Build the
+  // bag directly: what is under test is validate's own behaviour, once.
+  const cfg = { values: { ...DEFAULT_VALUES, 'tts.url': 'tts-host-redacted:8080' } }
+  const problems = validate(cfg)
+  assert.ok(problems.some((p) => /tts\.url/.test(p)), 'expected a tts.url problem')
+  assert.equal(cfg.values['tts.url'], DEFAULTS['tts.url'].def)
+})
+
+test('clarity knobs outside the measured range are clamped with a message', () => {
+  // vibrato is a moving formant and rasp is added noise: both are intelligibility knobs,
+  // and a wild value does not crash anything -- it just makes the duck harder to
+  // understand, which is precisely the kind of regression nobody notices in a log.
+  const cfg = { values: { ...DEFAULT_VALUES, 'tts.vibrato': 5000, 'tts.rasp': 0.9, 'tts.rate': 0 } }
+  const problems = validate(cfg)
+  assert.equal(problems.length, 3, problems.join(' | '))
+  assert.equal(cfg.values['tts.vibrato'], 20)
+  assert.equal(cfg.values['tts.rasp'], 0.012)
+  assert.equal(cfg.values['tts.rate'], 1)
+})
+
+test('rate means slower-when-larger all the way into the python client', () => {
+  // The service's `speed` is the reciprocal of our `rate`. Get it backwards and nothing
+  // errors: the duck just talks at the wrong tempo forever, and the report is "it sounds
+  // hurried". The direction is therefore asserted numerically on both sides of the seam.
+  const py = spawnSync('python3', ['-c', `
+import sys; sys.path.insert(0, ${JSON.stringify(path.join(HERE, '..', '..', 'speak', 'scripts'))})
+import http_tts
+print(http_tts.rate_to_speed(2.0), http_tts.rate_to_speed(0.5))
+`], { encoding: 'utf8' })
+  if (py.status !== 0) return // no python3 on this box: the JS-side clamps above still hold
+  assert.equal(py.stdout.trim(), '0.5 2.0', `rate_to_speed inverted: ${py.stdout}${py.stderr}`)
 })

@@ -2,10 +2,11 @@
  * TTS player that reuses speak/scripts/run_donald.sh.
  *
  * This is the M1 path, deliberately not a new synthesiser: the script already
- * handles piper, the Donald Duck DSP chain, the board-side tmpfs handoff and
+ * handles the HTTP speech service, the Donald Duck DSP chain, the board-side tmpfs
+ * handoff and
  * playback, and it has been exercised on this hardware for weeks. The price is a
  * cost. The measured breakdown of one sentence, corrected 2026-12-27 (the older
- * "3-6 s piper warm-up" note in B17 was wrong under current conditions): synthesis
+ * "3-6 s warm-up" note in B17 was wrong under current conditions): synthesis
  * is 0.81 s and 0.84 s on two consecutive cold processes, while the board side
  * spends roughly a second each on an un-reused SSH auth round trip for the
  * reachability check, the push, the md5 read-back and the playback command. That is

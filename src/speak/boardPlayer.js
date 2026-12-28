@@ -10,12 +10,13 @@
  *   md5 read-back         ~1.0 s
  *   volume + play         ~1.0 s + the clip's own duration
  *
- * So the cold-start myth (B17) was wrong: piper is not the bottleneck, four
+ * So the cold-start myth (B17) was wrong: the speech service is not the bottleneck, four
  * un-multiplexed SSH round trips are. The pool already keeps one ControlMaster
  * alive (2108 ms cold, 46 ms warm), which collapses three of those.
  *
  * Synthesis has two backends, and both are the duck's real voice. The resident worker
- * (tts.daemon, default) keeps piper and the Donald DSP chain loaded: 1063 ms ->
+ * (tts.resident, default) keeps the Donald DSP chain and its numpy warm-up loaded;
+ * synthesis is one HTTP round trip per sentence, so the worker no longer holds a model: 1063 ms ->
  * 160-230 ms per sentence, with the DSP stage verified byte-identical against
  * donald.py + gain.py on the same input. `run_donald.sh` is the fallback and is still
  * what runs when the worker is unavailable. What must not happen is the voice depending
@@ -75,21 +76,41 @@ export function parseSynthOutput(stdout) {
   return { ok: false, wav: '', reason: stdout ? stdout.slice(-200) : 'no output from the synth script' }
 }
 
+/**
+ * The CLI arguments that define the voice, derived from config.
+ *
+ * Extracted from makeBoardPlayer because an inline array is invisible to tests: the last
+ * time a voice parameter was added, the shell path silently kept using the old recipe and
+ * nobody noticed until somebody listened. "Does the shell path carry the whole recipe" is
+ * a one-line assertion, but only if the array can be built without a board.
+ */
+export function dspArgsFor(values) {
+  return [
+    // The same recipe the resident worker is given. If the shell path carried a subset,
+    // the duck's voice would depend on whether a helper process happens to be alive, and
+    // no log line would say so.
+    '--url', String(values['tts.url'] ?? 'http://tts-host-redacted:8080'),
+    '--rate', String(values['tts.rate'] ?? 1),
+    '--semitones', String(values['tts.semitones'] ?? 7),
+    '--timing', String(values['tts.timing'] ?? 1),
+    '--vibrato', String(values['tts.vibrato'] ?? 20),
+    '--rasp', String(values['tts.rasp'] ?? 0.012),
+    '--boost-db', String(values['tts.boostDb'] ?? 5),
+    '--peak', String(values['audio.peak'] ?? 0.95),
+  ]
+}
+
 export function makeBoardPlayer({ values, log, board, script, synth: synthOverride, daemon }) {
   if (!board) throw new Error('board player needs a board (transport pool)')
   // The seam exists for tests and for the resident worker: the push / verify / play
-  // choreography below is the part worth testing, and it must not depend on running
-  // piper.
+  // choreography below is the part worth testing, and it must not depend on reaching a
+  // speech service.
   const synth = synthOverride ?? null
   if (!synth && !script) throw new Error('board player needs the run_donald.sh path')
   const vol = Number(values['audio.volume'])
   const synthTimeout = Math.round(Number(values['transport.ttsTimeout'] ?? 30) * 1000)
   const playTimeout = Math.round(Number(values['transport.playTimeout'] ?? 60) * 1000)
-  const dspArgs = [
-    '--semitones', String(values['tts.semitones'] ?? 7),
-    '--timing', String(values['tts.timing'] ?? 1),
-    '--peak', String(values['audio.peak'] ?? 0.95),
-  ]
+  const dspArgs = dspArgsFor(values)
 
   /** Synthesize only. The scripts own the voice; we only ask for the file. */
   const spawnSynth = (text) =>
