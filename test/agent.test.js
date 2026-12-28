@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SentenceStream, cutSentence, speakable, isVocal, SENTENCE_END } from '../src/agent/textstream.js'
 import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn, detectLang, langDirective, visionDirective, wantsLook } from '../src/agent/persona.js'
-import { trimContext, duckPayloadMutator, toLlmMessages, DuckBrain } from '../src/agent/brain.js'
+import { trimContext, duckPayloadMutator, toLlmMessages, DuckBrain, renderTranscript, clip } from '../src/agent/brain.js'
 import { Speaker } from '../src/speak/speaker.js'
 import { DEFAULTS } from '../src/config.js'
 
@@ -529,6 +529,9 @@ test('tts.mode decides the player, and an unusable fast path degrades out loud',
  */
 function fakeBrain(text, opts = {}) {
   const spoken = []
+  /** Every console event the brain emitted, so "did it get printed" is a testable claim. */
+  const logs = []
+  const rec = (kind) => (ev, fields, extra) => { logs.push({ kind, ev, fields, extra }) }
   /** Everything handed to agent.prompt: a string, or a message list when a frame rides along. */
   const prompts = []
   const speaker = {
@@ -542,10 +545,14 @@ function fakeBrain(text, opts = {}) {
     halt: async () => { spoken.push('__halt__'); return [] },
     busy: () => false,
     activeSentence: () => '',
+    // Real Speaker methods. A fake that is missing one turns a production code path into a
+    // TypeError that only shows up as "async activity after the test ended".
+    stopAll: async () => { if (opts.stopAllThrows) throw new Error('child died'); spoken.push('__stopAll__'); return [] },
+    stats: () => ({}),
   }
   const brain = new DuckBrain({
     values: opts.values ?? { ...DUCKBRAIN_VALUES },
-    log: { info() {}, warn() {}, debug() {}, error() {}, req() {}, res() {} },
+    log: { info: rec('info'), warn: rec('warn'), debug: rec('debug'), error: rec('error'), req: rec('req'), res: rec('res') },
     speaker,
     camera: opts.camera ?? null,
     agent: {
@@ -554,12 +561,13 @@ function fakeBrain(text, opts = {}) {
       abort: () => {},
       prompt: async (p) => {
         prompts.push(p)
+        if (opts.thinking) brain._onEvent({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: opts.thinking } })
         for (const ch of text) brain._onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: ch } })
         brain._onEvent({ type: 'turn_end' })
       },
     },
   })
-  return { brain, spoken, prompts }
+  return { brain, spoken, prompts, logs }
 }
 
 const DUCKBRAIN_VALUES = {
@@ -749,4 +757,79 @@ test('a follow-up grants a frame only while the scene is the topic', async () =>
   // The explicit tier needs no history at all.
   assert.equal(wantsLook('看看你眼前有什么', { lastLookAt: 0, topicMs: 0, now }), true)
   assert.equal(wantsLook('what do you see', { lastLookAt: 0, topicMs: 0, now }), true)
+})
+
+test('the transcript log shows the words and redacts the picture', () => {
+  const b64 = 'A'.repeat(4000)
+  const t = renderTranscript([
+    { role: 'system', content: '你是一只机器鸭……' },
+    { role: 'user', content: [{ type: 'text', text: '看看你眼前有什么' }, { type: 'image', data: b64, mimeType: 'image/jpeg' }] },
+  ], { maxChars: 600 })
+  assert.match(t.text, /看看你眼前有什么/)
+  assert.equal(t.images, 1)
+  assert.ok(!t.text.includes(b64), 'a frame is ~39 KB of base64; pasting it buries the two lines anybody reads')
+  assert.match(t.text, /image\/jpeg ~3000B, not printed/, 'the size stays, because "the picture did not arrive" is a real failure')
+  assert.match(t.text, /system: \[\d+B collapsed/, 'the persona is counted every turn, not pasted every turn')
+  const open = renderTranscript([{ role: 'system', content: '你是一只机器鸭' }], { system: true })
+  assert.equal(open.text, 'system: 你是一只机器鸭')
+})
+
+test('clipped text says how much was left off', () => {
+  assert.equal(clip('abc', 10), 'abc')
+  assert.equal(clip('x'.repeat(100), 40), `${'x'.repeat(40)} …+60chars`)
+  const t = renderTranscript([{ role: 'user', content: 'y'.repeat(100) }], { maxChars: 40 })
+  assert.match(t.text, /…\+60chars/)
+  assert.equal(t.chars, 100, 'chars counts what was sent, not what was printed')
+})
+
+test('what the model was handed reaches the console', async () => {
+  const { brain, logs } = fakeBrain('嘎,一个杯子。')
+  await brain.transformContext([{ role: 'user', content: '那右边呢？' }])
+  const inn = logs.filter((l) => l.ev === 'llm.in')
+  assert.equal(inn.length, 1)
+  assert.match(inn[0].extra.raw, /那右边呢？/)
+  assert.ok(inn[0].fields.chars > 4, 'the byte count has to cover the hint messages too')
+})
+
+test('the answer reaches the console in full, including what the sentence budget skipped', async () => {
+  // The sentence budget stops the duck from *saying* more than `speak.maxSentences`; it does
+  // not abort generation, so the whole reply still comes down the wire. The log therefore
+  // shows what the model wrote while `spoken` shows what the duck said -- the gap between
+  // those two numbers is the cap, and it is the first thing to look at when somebody reports
+  // "the duck answered half a sentence and stopped".
+  const answer = '第一句。第二句。第三句。第四句。' // 4 chars x 4
+  const { brain, logs } = fakeBrain(answer, { values: { ...DUCKBRAIN_VALUES, 'speak.maxSentences': 2 } })
+  await brain.say('讲四句', { speak: true })
+  const out = logs.find((l) => l.ev === 'llm.out')
+  assert.ok(out, 'llm.out is emitted at turn end')
+  assert.equal(out.extra.raw, answer, 'everything the model wrote, not what got spoken')
+  assert.equal(out.fields.chars, 16)
+  assert.equal(out.fields.spoken, 8, 'two sentences went to the speaker; the log says so')
+  const uncapped = fakeBrain(answer, { values: { ...DUCKBRAIN_VALUES, 'speak.maxSentences': 9 } })
+  await uncapped.brain.say('讲四句', { speak: true })
+  const full = uncapped.logs.find((l) => l.ev === 'llm.out')
+  assert.equal(full.fields.spoken, 16, 'with room to speak all four, chars and spoken agree')
+})
+
+test('a thinking block is logged too, since the user asked for the reasoning', async () => {
+  const { brain, logs } = fakeBrain('答案是四。', { thinking: '用户在问数字，我应该…' })
+  await brain.say('四是几', { speak: false })
+  const out = logs.find((l) => l.ev === 'llm.out')
+  assert.match(out.extra.raw, /^thinking: /)
+  assert.ok(out.fields.thinking_chars > 0, 'this endpoint has thinking switched off, so a non-zero count is itself news')
+})
+
+test('the abort the sentence cap fires cannot escape as an unhandled rejection', async () => {
+  // Reaching the cap calls abort() without awaiting it (the duck must stop now, not after
+  // the player child is reaped). An un-held rejected promise is an unhandledRejection, which
+  // kills the node process -- so the rejection has to land in a log line instead.
+  const { brain, logs } = fakeBrain('第一句。第二句。第三句。', {
+    values: { ...DUCKBRAIN_VALUES, 'speak.maxSentences': 1 },
+    stopAllThrows: true,
+  })
+  await brain.say('讲三句', { speak: true })
+  await new Promise((r) => setImmediate(r))
+  const w = logs.find((l) => l.ev === 'brain.cap.abort_failed')
+  assert.ok(w, 'the cap abort failed and the console says so')
+  assert.match(w.fields.err, /child died/)
 })

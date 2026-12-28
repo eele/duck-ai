@@ -245,6 +245,35 @@ trailing-silence decision and is what a person actually waits for). Measured: P5
 the turn budget and says so, splits cold start from steady state, and invalidates a
 turn's end-of-speech number rather than averaging in nonsense.
 
+### What the model was asked, and what it said
+
+The console is the only log sink (D: F14), so both sides of every model call are printed there:
+
+```
+▶ llm.in   msgs=3 chars=560 img=1 answer_lang=zh
+    │ system: [186B collapsed, llm.logSystem=1 prints it]
+    │ system: [366B collapsed, llm.logSystem=1 prints it]
+    │ user: 看看你眼前有什么 [image/jpeg ~29361B, not printed]
+◀ llm.out  turn=1 chars=29 spoken=27 thinking_chars=0
+    │ 我是靓仔，一只机器鸭。
+    │ 你可以叫我 guy。
+    │ 有啥想聊的？
+```
+
+Three rules, all of them there to keep it readable long enough to be used:
+
+* **Images are never printed**, only counted and sized. A frame is ~29 KB of base64, and pasting
+  it between the two lines anyone is trying to read is how logging gets switched off. The size
+  stays because "the picture did not arrive" is a real failure mode.
+* **The persona and the per-turn hints collapse to a byte count** (`DUCK_LLM_LOG_SYSTEM=1` prints
+  them). They are re-sent every turn; identical walls of text every turn are noise.
+* **Long text is clipped with the remainder counted** (`…+612chars`), never silently.
+
+`llm.out` reports `chars` (what came down the wire) and `spoken` (what reached the speaker): a gap
+between them is `speak.maxSentences` doing its job, which is the first thing to look at when the
+duck "answered half a sentence and stopped". `thinking_chars` is normally 0 because this endpoint
+runs with thinking switched off for latency; a non-zero value means the endpoint ignored the flag.
+
 ## Configuration
 
 Precedence: process env > `.env` > `~/.config/duck-ai/config.json` > defaults.

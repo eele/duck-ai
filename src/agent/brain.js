@@ -135,6 +135,65 @@ export function toLlmMessages(messages) {
   return (Array.isArray(messages) ? messages : []).filter((m) => KEEP.includes(m?.role))
 }
 
+/** Cap a piece of text for the console, saying how much was left off. */
+export function clip(s, n) {
+  const t = String(s ?? '')
+  return t.length <= n ? t : `${t.slice(0, n)} …+${t.length - n}chars`
+}
+
+/**
+ * Render the messages going to the model as readable text (requirement: see what the duck
+ * was actually asked, on the console, which is the only sink).
+ *
+ * Images are never printed, only counted and sized: a frame is ~39 KB of base64, and pasting
+ * it between `llm.in` and `llm.out` would bury the two lines anyone is trying to read. The
+ * size is kept because "the picture did not arrive" is a real failure mode.
+ *
+ * @param {Array<{role?: string, content?: any}>} messages
+ * @param {{maxChars?: number, system?: boolean}} [opts]
+ * @returns {{text: string, chars: number, images: number}}
+ */
+export function renderTranscript(messages, { maxChars = 600, system = false } = {}) {
+  const lines = []
+  let chars = 0
+  let images = 0
+  for (const m of Array.isArray(messages) ? messages : []) {
+    const parts = typeof m?.content === 'string'
+      ? [{ type: 'text', text: m.content }]
+      : (Array.isArray(m?.content) ? m.content : [{ type: m?.type ?? 'unknown' }])
+    const segs = []
+    for (const p of parts) {
+      if (p?.type === 'text') {
+        const t = String(p.text ?? '')
+        chars += t.length
+        segs.push(clip(t, maxChars))
+      } else if (p?.type === 'thinking') {
+        const t = String(p.thinking ?? '')
+        segs.push(`[thinking ${t.length}B: ${clip(t, maxChars)}]`)
+      } else if (p?.type === 'image' || p?.type === 'image_url') {
+        images++
+        const b64 = p.type === 'image' ? String(p.data ?? '') : String(p.image_url?.url ?? '').split(',').pop() ?? ''
+        // base64 -> bytes, and an exact byte count is not the point: is it there, and how big.
+        const mime = p.mimeType ?? (p.type === 'image_url' ? 'image' : 'image')
+        segs.push(`[${mime} ~${Math.round(b64.length * 0.75)}B, not printed]`)
+      } else if (p?.type === 'toolCall' || p?.type === 'tool_use') {
+        segs.push(`[tool_call ${p.name ?? '?'}]`)
+      } else {
+        segs.push(`[${p?.type ?? 'content'}]`)
+      }
+    }
+    const body = segs.join(' ')
+    if (m?.role === 'system' && !system) {
+      // The persona and this turn's hints go out every turn; a per-turn wall of identical
+      // text is why people turn logging off. The byte count still proves they were attached.
+      lines.push(`system: [${body.length}B collapsed, llm.logSystem=1 prints it]`)
+      continue
+    }
+    lines.push(`${m?.role ?? '?'}: ${body}`)
+  }
+  return { text: lines.join('\n'), chars, images }
+}
+
 /**
  * Outgoing payload fixups for this endpoint, as a pure function so the three
  * quirks below are testable without a server.
@@ -186,6 +245,9 @@ export class DuckBrain {
     this.visionState = ''
     /** @type {boolean} true when this turn's frame is the previous turn's frame, unsent freshly */
     this.visionReused = false
+    /** Verbatim text off the wire this turn, and its thinking block if the endpoint sent one. */
+    this.rawOut = ''
+    this.rawThink = ''
     /**
      * When a frame was last attached. Follow-ups (「那右边呢？」) carry no look word and are
      * still about the scene, and this is the only fact that says so; see wantsLook.
@@ -253,12 +315,29 @@ export class DuckBrain {
     // room from the conversation and sounds certain of it.
     const vh = visionDirective(this.visionState, { reused: !!this.visionReused })
     if (vh) hints.push({ role: 'system', content: vh })
-    return hints.length ? [...hints, ...kept] : kept
+    const sent = hints.length ? [...hints, ...kept] : kept
+    // Logged here because this is the last point where the messages are still text, and it
+    // is a method: the payload mutator runs inside streamFn, which no test calls (the fake
+    // agent short-circuits it), so a transcript log hung on the mutator could not be tested
+    // without a live server. Tests call transformContext directly, as below.
+    if (this.values['llm.logInput'] !== false) {
+      const t = renderTranscript(sent, {
+        maxChars: Number(this.values['llm.logMaxChars'] ?? 600),
+        system: this.values['llm.logSystem'] === true,
+      })
+      this.log?.req?.('llm.in', { msgs: sent.length, chars: t.chars, img: t.images, answer_lang: this.answerLang }, { raw: t.text })
+    }
+    return sent
   }
 
   _onEvent(event) {
     if (event?.type === 'message_update') {
       const inner = event.assistantMessageEvent
+      // Verbatim wire text, kept separate from the sentences that got spoken: a turn cut by
+      // the sentence budget has a `lastText` that is not what the model wrote, and the whole
+      // reason to print the answer is to see what it wrote.
+      if (inner?.type === 'text_delta') this.rawOut += inner.delta ?? ''
+      if (inner?.type === 'thinking_delta') this.rawThink += inner.delta ?? ''
       if (inner?.type === 'text_delta' && this.stream) {
         this.stream.push(inner.delta ?? '')
         if (inner.delta?.length && this.turnTiming && this.turnTiming.firstDeltaMs < 0) {
@@ -288,6 +367,8 @@ export class DuckBrain {
     // Without these two, "the tail is the LLM" was a guess about 10 s turns that could
     // equally have been the splitter or the queue.
     this.turnTiming = { t0, firstDeltaMs: -1, firstSentenceMs: -1 }
+    this.rawOut = ''
+    this.rawThink = ''
     this.turnSeq++
     this.turns++
     // F5: which language the person used decides which language we answer in, and the
@@ -324,7 +405,13 @@ export class DuckBrain {
           this._capped = true
           this.cappedTurns++
           this.log?.info?.('brain.turn.capped', { turn: this.turnSeq, cap: maxSentences })
-          this.abort()
+          // Deliberately not awaited: the duck has to stop talking now, not after the child
+          // process has been reaped. But an un-held promise that rejects becomes an
+          // unhandledRejection, and that takes the process down mid-sentence -- so the
+          // rejection is held and reported here.
+          this.abort()?.catch?.((e) => this.log?.warn?.('brain.cap.abort_failed', {
+            turn: this.turnSeq, err: String(e?.message ?? e),
+          }))
         }
       },
     })
@@ -408,6 +495,20 @@ export class DuckBrain {
     }
     this.lastText = sentences.join('')
     const genMs = Date.now() - startedAt
+    // What came back, before the sentence budget trimmed it. `spoken` shorter than `chars`
+    // is the cap doing its job; them differing for another reason is a stream bug.
+    if (this.values['llm.logOutput'] !== false) {
+      const maxChars = Number(this.values['llm.logMaxChars'] ?? 600)
+      const body = []
+      if (this.rawThink.trim()) body.push(`thinking: ${clip(this.rawThink, maxChars)}`)
+      body.push(clip(this.rawOut, maxChars))
+      this.log?.res?.('llm.out', {
+        turn: this.turnSeq,
+        chars: this.rawOut.length,
+        spoken: this.lastText.length,
+        thinking_chars: this.rawThink.length,
+      }, { raw: body.join('\n') })
+    }
     let spokenMs = -1
     if (speak && sentences.length && !this._halted) {
       await this.speaker.idle()

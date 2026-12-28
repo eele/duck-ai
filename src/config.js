@@ -150,6 +150,16 @@ export const DEFAULTS = {
   'llm.reasoning': { env: 'DUCK_LLM_REASONING', def: 'none' },
   'llm.timeout': { env: 'DUCK_LLM_TIMEOUT', def: 20, kind: 'float' },
   'llm.contextWindow': { env: 'DUCK_LLM_CONTEXT_WINDOW', def: 32768, kind: 'int' },
+  // F14 says the console is the only sink, so what the model was handed and what it said back
+  // has to be readable there: "the duck answered wrong" is undiagnosable without seeing the
+  // prompt it actually answered. Images are always replaced by a size note -- a frame is 39 KB
+  // of base64 and would push ten screens of noise between the two lines anybody is reading.
+  'llm.logInput': { env: 'DUCK_LLM_LOG_INPUT', def: true, kind: 'bool' },
+  'llm.logOutput': { env: 'DUCK_LLM_LOG_OUTPUT', def: true, kind: 'bool' },
+  // The persona is re-sent every turn and is ~700 chars; collapsing it to a length keeps the
+  // turn readable while still proving the hint went in. 1 to print it too.
+  'llm.logSystem': { env: 'DUCK_LLM_LOG_SYSTEM', def: false, kind: 'bool' },
+  'llm.logMaxChars': { env: 'DUCK_LLM_LOG_MAX_CHARS', def: 600, kind: 'int' },
 
   'ctx.window': { env: 'DUCK_CTX_WINDOW', def: 6, kind: 'int' },
   // Budget for the whole prompt history *including* the persona, because trimContext
@@ -418,6 +428,12 @@ export function validate(cfg) {
   if (v['vision.topicMs'] < 0) {
     problems.push(`vision.topicMs ${v['vision.topicMs']} negative; using 45000`)
     v['vision.topicMs'] = 45000
+  }
+  // A log line that prints nothing is worse than no log line, and one that prints a megabyte
+  // hides everything else: both ends get a complaint.
+  if (v['llm.logMaxChars'] < 40 || v['llm.logMaxChars'] > 20000) {
+    problems.push(`llm.logMaxChars ${v['llm.logMaxChars']} outside 40..20000; using 600`)
+    v['llm.logMaxChars'] = 600
   }
   if (v['tts.vibrato'] < 0 || v['tts.vibrato'] > 120) {
     problems.push(`tts.vibrato ${v['tts.vibrato']} cents outside 0..120; using 20`)
