@@ -21,21 +21,17 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
+import { findAsrHelper } from '../listen/asr.js'
 
-/** Locate bt_ensure.sh the way the other board-side scripts are located. */
+/**
+ * Locate bt_ensure.sh the way every other package script is located -- through
+ * findAsrHelper, so there is one answer to "where do the package scripts live". Its own
+ * list of candidate directories is how this file and listen/asr.js would drift.
+ */
 export function findBtEnsureScript(pkgDir, override = '') {
-  if (override && existsSync(override)) return { script: override, dir: path.dirname(override) }
-  const base = pkgDir ? path.resolve(String(pkgDir)) : ''
-  const dirs = [
-    base ? path.join(base, 'asr', 'scripts') : '',
-    base ? path.join(base, 'duck-ai', 'asr', 'scripts') : '',
-    path.join(process.env.HOME || '', '.duck', 'asr', 'scripts'),
-  ].filter(Boolean)
-  for (const dir of dirs) {
-    const p = path.join(dir, 'bt_ensure.sh')
-    if (existsSync(p)) return { script: p, dir }
-  }
-  return { script: '', dir: '', override: override || '' }
+  if (override && existsSync(override)) return { script: override, dir: path.dirname(override), tried: [override] }
+  const found = findAsrHelper('bt_ensure.sh', pkgDir)
+  return { ...found, override: override || '' }
 }
 
 /**

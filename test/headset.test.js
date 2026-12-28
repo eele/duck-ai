@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from '../src/audio/headset.js'
+import { Keepalive, findAsrHelper } from '../src/listen/asr.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
@@ -46,9 +47,13 @@ const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
 {
   const found = findBtEnsureScript(process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck')
   assert.ok(found.script.endsWith('bt_ensure.sh'), 'the package script must be locatable: ' + found.script)
+  assert.ok(findBtEnsureScript('/nonexistent-package-root').script.endsWith('bt_ensure.sh'), 'a wrong pkgDir must still resolve via the other roots')
   const miss = findBtEnsureScript('/nonexistent', '/nonexistent/bt_ensure.sh')
-  assert.equal(miss.script, '')
   assert.equal(miss.override, '/nonexistent/bt_ensure.sh', 'a bad override has to be reportable')
+  assert.ok(!String(miss.script).startsWith('/nonexistent'), 'a non-existent override must not be used as the script')
+  // A wrong pkgDir is survivable, because the roots also include DUCK_PKG_DIR, the cwd and
+  // the package parent. That is the point of one shared rule: Keepalive gets the same
+  // recovery instead of demanding an explicit path.
 }
 
 // ---- running it ------------------------------------------------------------------------
@@ -84,6 +89,57 @@ const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
   assert.equal(r.ok, false)
   assert.match(r.note, /超时/)
   assert.ok(Date.now() - started < 8000, 'the timeout actually fired')
+}
+
+// ---- the keepalive has to be findable too ----------------------------------------------
+// Same class of defect as the headset connect: the SCO keepalive is what stops a headset
+// microphone from delivering digital zero, and the push path was gated on `asr.keepaliveScript`,
+// whose default is empty -- so the shipped script could never be used unless the operator
+// knew an undocumented variable existed. The symptom an operator actually saw was
+// "not on board and asr.keepaliveScript is unset", i.e. a config complaint about a file
+// that was in the package the whole time.
+function fakeBoard({ onBoard = false, startExit = 0, startText = 'keepalive started pid=1' } = {}) {
+  const calls = []
+  return {
+    calls,
+    async exec(cmd, o = {}) {
+      calls.push({ label: o.label, cmd })
+      if (o.label === 'keepalive.check') return { text: onBoard ? 'YES' : 'NO', code: 0 }
+      if (o.label === 'keepalive.locate') return { text: '/tmp/bt_keepalive.sh', code: 0 }
+      if (o.label === 'keepalive.start') return { text: startText, code: startExit }
+      return { text: '', code: 0 }
+    },
+    async put(p) {
+      calls.push({ put: p })
+      return { code: 0 }
+    },
+  }
+}
+
+{
+  const board = fakeBoard()
+  const ka = new Keepalive({ board, pkgDir: process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck' })
+  const r = await ka.start()
+  const put = board.calls.find((c) => c.put)
+  assert.ok(put, 'an empty asr.keepaliveScript must not block the push: ' + JSON.stringify(r))
+  assert.match(put.put, /asr\/scripts\/bt_keepalive\.sh$/)
+  assert.equal(r.ok, true, JSON.stringify(r))
+}
+
+{
+  // Still a real failure when the script genuinely is not in the package -- but it has to
+  // name the file and the places it looked, not a config key.
+  const board = fakeBoard()
+  const ka = new Keepalive({ board, remote: '/tmp/nope_keepalive.sh', pkgDir: '/nonexistent-package-root' })
+  const r = await ka.start()
+  assert.equal(r.ok, false)
+  assert.match(r.why, /nope_keepalive\.sh/)
+  assert.ok(r.tried?.length >= 2, 'the failure should show where it looked: ' + JSON.stringify(r))
+}
+
+{
+  assert.match(findAsrHelper('bt_ensure.sh', process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck').script, /bt_ensure\.sh$/)
+  assert.equal(findAsrHelper('definitely_not_shipped.sh', '/nonexistent').script, '')
 }
 
 console.log('headset ok')

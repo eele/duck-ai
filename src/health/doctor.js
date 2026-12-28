@@ -10,7 +10,7 @@
 import path from 'node:path'
 import { detectMic } from '../audio/mic.js'
 import { findBtEnsureScript } from '../audio/headset.js'
-import { findAsrScript } from '../listen/asr.js'
+import { findAsrHelper, findAsrScript } from '../listen/asr.js'
 import { findVadScript } from '../listen/vadWorker.js'
 import { findDaemonScript } from '../speak/ttsDaemon.js'
 import { ARROW } from '../log.js'
@@ -86,7 +86,19 @@ export async function runDoctor(board, camera, cfg, log) {
     { label: 'doctor.keepalive' },
   )
   const kaOn = /bt_keepalive|PIDFILE_PRESENT/.test(ka.text)
-  push('audio.keepalive', kaOn ? OK : WARN, kaOn ? 'running' : 'not running (headset mic will die after ~3s)')
+  // "not running" and "cannot be started" are different problems: the first is fixed by
+  // `start airpods` (which pushes the script and starts it), the second needs a package path.
+  const kaLocal = kaOn ? { script: 'x' } : findAsrHelper(String(v['asr.keepalivePath'] || '/tmp/bt_keepalive.sh').split('/').pop(), v['transport.pkgDir'])
+  push(
+    'audio.keepalive',
+    kaOn ? OK : kaLocal.script ? WARN : FAIL,
+    kaOn
+      ? 'running'
+      : kaLocal.script
+        ? `未运行，但板上也没有脚本且包里有副本 -> start 会自动推送并启动（${kaLocal.script}）`
+        : 'not running and bt_keepalive.sh is not in the package (headset mic will deliver zeros)',
+    kaOn || kaLocal.script ? undefined : { hint: '设 DUCK_PKG_DIR 或 DUCK_KEEPALIVE_SCRIPT' },
+  )
 
   // 4. playback sink: the node id changes across wireplumber restarts, so we read
   //    it instead of hard-coding it (B12: it was 36 this boot).

@@ -29,12 +29,44 @@ import path from 'node:path'
  * @param {string} [pkgDir]
  */
 export function findAsrScript(pkgDir) {
-  const roots = [pkgDir, process.env.DUCK_PKG_DIR, path.resolve(process.cwd(), '..')].filter(Boolean)
-  for (const r of roots) {
-    const p = path.join(r, 'asr', 'scripts', 'asr_live.py')
-    if (fs.existsSync(p)) return { script: p, dir: path.dirname(p) }
+  return findAsrHelper('asr_live.py', pkgDir)
+}
+
+/**
+ * Locate one of the scripts the package keeps in asr/scripts/ and that have to end up on
+ * the board. One rule on purpose: `Keepalive` used to require `asr.keepaliveScript`, whose
+ * default is empty, so the push path could never run unless an operator happened to know an
+ * undocumented env var existed -- it reported "not on board" as if the package were broken.
+ * The file name is the only input; everything else is this function's business.
+ *
+ * @param {string} name basename inside asr/scripts/
+ * @param {string} [pkgDir] package root (the folder containing asr/)
+ */
+export function findAsrHelper(name, pkgDir) {
+  const roots = [
+    pkgDir,
+    process.env.DUCK_PKG_DIR,
+    process.cwd(),
+    path.resolve(process.cwd(), '..'),
+    process.env.HOME ? path.join(process.env.HOME, '.duck') : '',
+  ]
+    .filter(Boolean)
+    .map((r) => path.resolve(String(r)))
+  const tried = []
+  for (const r of [...new Set(roots)]) {
+    // The repo itself lives inside the package, so a root may already be duck-ai.
+    for (const dir of [path.join(r, 'asr', 'scripts'), path.join(r, 'scripts')]) {
+      const p = path.join(dir, name)
+      tried.push(p)
+      if (fs.existsSync(p)) return { script: p, dir, tried }
+    }
   }
-  return { script: '', dir: roots[0] ?? '' }
+  return { script: '', dir: '', tried }
+}
+
+/** The SCO keepalive, the one thing that keeps a headset microphone from delivering zeros. */
+export function findKeepaliveScript(pkgDir) {
+  return findAsrHelper('bt_keepalive.sh', pkgDir)
 }
 
 /** Headset microphone: pactl needs XDG_RUNTIME_DIR or it claims there is no server. */
@@ -342,18 +374,34 @@ export async function resolveSource(board, input, log) {
  * the logs all report success while nothing is being heard.
  */
 export class Keepalive {
-  constructor({ board, local, remote = '/tmp/bt_keepalive.sh', log }) {
+  constructor({ board, local, remote = '/tmp/bt_keepalive.sh', log, pkgDir }) {
     this.board = board
     this.local = local
     this.remote = remote
     this.log = log
+    this.pkgDir = pkgDir
     this.started = false
   }
 
   async start() {
     const here = await this.board.exec('test -f ' + this.remote + ' && echo YES || echo NO', { timeout: 10, label: 'keepalive.check' })
     if (!String(here.text || '').includes('YES')) {
-      if (!this.local) return { ok: false, why: 'not on board and asr.keepaliveScript is unset' }
+      // Nothing configured? Find it. The script ships in the package (asr/scripts/
+      // bt_keepalive.sh) and the file name is already known from `remote`, so requiring an
+      // explicit path bought an error message instead of a working microphone.
+      if (!this.local) {
+        const base = String(this.remote).split('/').pop()
+        const found = findAsrHelper(base, this.pkgDir)
+        if (!found.script) {
+          return {
+            ok: false,
+            why: `板上没有 ${this.remote}，包里也找不到 ${base}（设 DUCK_KEEPALIVE_SCRIPT 或 DUCK_PKG_DIR）`,
+            tried: found.tried,
+          }
+        }
+        this.local = found.script
+        this.log?.info?.('keepalive.locate', { local: found.script })
+      }
       const put = await this.board.put(this.local, { label: 'keepalive.push' })
       if (put.code !== 0) return { ok: false, why: 'push failed exit=' + put.code }
       // scp lands wherever the transport's package directory is, which is not

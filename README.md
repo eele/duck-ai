@@ -59,6 +59,14 @@ headset plan silently degraded to `auto`, the board microphone took over, and th
 printed an ordinary startup line. A word that is not a mic name and not a number is now
 reported instead of dropped (ops-log #55).
 
+Anything the loop needs from `asr/scripts/` is **located automatically** (one rule,
+`findAsrHelper`: explicit pkg dir -> `DUCK_PKG_DIR` -> cwd -> package parent -> `~/.duck`)
+and pushed to the board when the board does not have it. That includes the SCO keepalive:
+`DUCK_KEEPALIVE_SCRIPT` is an override, not a requirement -- its default is empty, and an
+early build gated the push on it being set, so a shipped script looked like a missing
+dependency (`why="not on board and asr.keepaliveScript is unset"`, ops-log #57). When it
+cannot find a file it now names the **file and the paths it searched**, never a config key.
+
 ### Listening
 
 ```bash

@@ -95,6 +95,9 @@ export const DEFAULTS = {
   'listen.btEach': { env: 'DUCK_BT_EACH', def: 12 },
   'listen.btScript': { env: 'DUCK_BT_ENSURE_SCRIPT', def: '' },
   'listen.keepalive': { env: 'DUCK_LISTEN_KEEPALIVE', def: true, kind: 'bool' },
+  // Override only. Empty means "locate asr/scripts/bt_keepalive.sh in the package", which is
+  // what almost everyone wants; a required-but-undocumented path is how a shipped script ends
+  // up looking like a missing dependency.
   'asr.keepaliveScript': { env: 'DUCK_KEEPALIVE_SCRIPT', def: '' },
   'asr.keepalivePath': { env: 'DUCK_KEEPALIVE_PATH', def: '/tmp/bt_keepalive.sh' },
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
