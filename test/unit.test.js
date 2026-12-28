@@ -297,6 +297,26 @@ test('.env.example only names settings that actually exist', () => {
   assert.deepEqual(missing, [], `.env.example is missing settings that exist: ${missing.join(', ')}`)
 })
 
+test('the settings schema has no duplicate key and no invented kind', () => {
+  // Two things that both happened while editing this file, and neither is visible at
+  // runtime: a key written twice in the object literal silently keeps the *last* one (so the
+  // first definition's env name and default are dead code that reads like live code), and a
+  // `kind` that coerce() does not know falls through its default branch and hands back a
+  // *string* for what every caller treats as a number.
+  const src = readFileSync(new URL('../src/config.js', import.meta.url), 'utf8')
+  const body = src.slice(src.indexOf('export const DEFAULTS'))
+  const keys = [...body.matchAll(/^\s{2}'([^']+)':\s*\{/gm)].map((m) => m[1])
+  const dupes = keys.filter((k, i) => keys.indexOf(k) !== i)
+  assert.deepEqual([...new Set(dupes)], [], `settings defined twice in DEFAULTS: ${[...new Set(dupes)].join(', ')}`)
+  assert.ok(keys.length >= 40, 'the extraction found the schema: ' + keys.length)
+  const known = new Set(['int', 'float', 'list', 'bool', 'secret', undefined])
+  const bad = Object.entries(DEFAULTS).filter(([, s]) => !known.has(s.kind)).map(([k, s]) => `${k} kind=${s.kind}`)
+  assert.deepEqual(bad, [], `unknown coerce() kinds (they silently return strings): ${bad.join(', ')}`)
+  const envs = Object.entries(DEFAULTS).map(([, s]) => s.env).filter(Boolean)
+  const envDupes = envs.filter((e, i) => envs.indexOf(e) !== i)
+  assert.deepEqual([...new Set(envDupes)], [], `two settings share one env var: ${[...new Set(envDupes)].join(', ')}`)
+})
+
 test('start maps onto listen without inventing a second voice loop', () => {
   // start [轮数] [输入] -> listen [秒=-1] [输入] [轮数]. The order swap is the whole
   // reason this is a tested function: the day it was inline, `args` was read before it

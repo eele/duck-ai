@@ -184,6 +184,13 @@ export class DuckBrain {
     this.langMismatch = 0
     /** @type {''|'seen'|'failed'} what the model is told about its eyes this turn */
     this.visionState = ''
+    /** @type {boolean} true when this turn's frame is the previous turn's frame, unsent freshly */
+    this.visionReused = false
+    /**
+     * When a frame was last attached. Follow-ups (「那右边呢？」) carry no look word and are
+     * still about the scene, and this is the only fact that says so; see wantsLook.
+     */
+    this.lastLookAt = 0
     /** @type {{grab: (req?: object) => Promise<any>}|null} the duck's eyes, when wired up */
     this.camera = camera ?? null
 
@@ -244,7 +251,7 @@ export class DuckBrain {
     // look was asked for and did not work) or ''. The 'failed' case is the one that
     // matters -- told it has eyes and handed nothing to look at, a model describes the
     // room from the conversation and sounds certain of it.
-    const vh = visionDirective(this.visionState)
+    const vh = visionDirective(this.visionState, { reused: !!this.visionReused })
     if (vh) hints.push({ role: 'system', content: vh })
     return hints.length ? [...hints, ...kept] : kept
   }
@@ -334,21 +341,32 @@ export class DuckBrain {
       // exactly one honest answer and it is not in the text.
       let image = opts.image ?? null
       this.visionState = image ? 'seen' : ''
+      // Whether this turn's frame is a re-send of the previous one. The prompt has to know:
+      // asked about a direction, a model holding the same static frame tends to conclude its
+      // eyes failed rather than that the head cannot turn.
+      this.visionReused = false
+      if (image) this.lastLookAt = Date.now()
       // An image the caller supplied still has to be size-checked, or a 2 MB frame from a
       // `look` command turns the request into an endpoint error and the duck answers from
       // memory while believing it saw something.
-      if (!image && this.camera && this.values['vision.enabled'] !== false && this.values['vision.auto'] !== false && wantsLook(userText)) {
+      const askedToLook = wantsLook(userText, {
+        lastLookAt: this.lastLookAt,
+        topicMs: Number(this.values['vision.topicMs'] ?? 45000),
+      })
+      if (!image && this.camera && this.values['vision.enabled'] !== false && this.values['vision.auto'] !== false && askedToLook) {
         const t = Date.now()
         const got = await this.camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
         if (got?.ok && got.image) {
           image = got.image
           this.visionState = 'seen'
-          this.log?.info?.('brain.look', { ms: Date.now() - t, bytes: image.bytes, backend: got.backend, rotated: image.rotated ?? 0 })
+          this.visionReused = !!got.cached
+          this.lastLookAt = Date.now()
+          this.log?.info?.('brain.look', { ms: Date.now() - t, bytes: image.bytes, backend: got.backend, rotated: image.rotated ?? 0, cached: !!got.cached })
         } else {
           this.visionState = 'failed'
           this.log?.warn?.('brain.look.fail', { ms: Date.now() - t, reason: got?.reason ?? 'no frame', backend: got?.backend })
         }
-      } else if (!image && this.values['vision.enabled'] !== false && !this.camera && wantsLook(userText)) {
+      } else if (!image && this.values['vision.enabled'] !== false && !this.camera && askedToLook) {
         // No camera wired at all (backend off): still tell the model not to invent,
         // otherwise the persona's "我的眼睛" turns into a confident hallucination.
         this.visionState = 'failed'

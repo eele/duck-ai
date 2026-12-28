@@ -237,6 +237,8 @@ async function main(argv) {
           aliases: cfg.values['steer.aliases'],
           barge: cfg.values['barge.enabled'],
           bargeCooldownMs: cfg.values['barge.cooldownMs'],
+          echoWindowMs: cfg.values['barge.echoWindowMs'],
+          echoThreshold: cfg.values['barge.echoThreshold'],
           onTurn: (t) => {
             if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
             else if (t.kind === 'barge') process.stdout.write('🤫 闭嘴了（打断词）\n')
@@ -351,6 +353,8 @@ async function main(argv) {
         maxTurns: Number(listenArgs.turns),
         barge: cfg.values['barge.enabled'],
         bargeCooldownMs: cfg.values['barge.cooldownMs'],
+        echoWindowMs: cfg.values['barge.echoWindowMs'],
+        echoThreshold: cfg.values['barge.echoThreshold'],
         onTurn: (t) => {
           if (t.kind === 'stop') process.stdout.write(`🤫 闭嘴了（${t.text}）\n`)
           else if (t.kind === 'barge') process.stdout.write('🤫 闭嘴了（打断词）\n')

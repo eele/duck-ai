@@ -149,6 +149,13 @@ export class AsrWorker {
     this.droppedWhileSpeaking = 0
     /** Gate closed while the duck talks or the tail guard runs (half-duplex). */
     this.gateOpen = () => true
+    /**
+     * Capability flags the voice loop reads. `partials` is what decides whether barge-in can
+     * act at all (see VoiceLoop.canBarge), so it has to be declared here rather than inferred
+     * from whether onPartial happens to be assigned -- the loop assigns it unconditionally.
+     */
+    this.partials = true
+    this.backend = 'local'
   }
 
   start() {

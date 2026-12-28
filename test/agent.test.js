@@ -632,6 +632,34 @@ test('a model with no frame is told to admit it, not to describe the room', () =
   assert.equal(visionDirective(''), '')
   assert.match(visionDirective('failed'), /not working|admit/i)
   assert.match(visionDirective('seen'), /your own eyes/)
+  // The persona's blindness sentence was being used for 「this view does not contain the
+  // corner you asked about」, which on a duck whose head cannot turn is not the same fact.
+  assert.match(PERSONA, /只有这条消息真的没附画面/)
+})
+
+test('a reused frame is described as the whole view, not as fresh sight', () => {
+  const fresh = visionDirective('seen')
+  const reused = visionDirective('seen', { reused: true })
+  assert.notEqual(reused, fresh, 'told a stale frame is "taken just now", a model asked about another direction concludes its eyes failed')
+  assert.match(reused, /same frame/)
+  assert.match(reused, /cannot turn your head/)
+  assert.match(reused, /do not claim you are blind/)
+  assert.doesNotMatch(fresh, /blind/, 'a fresh frame needs no apology')
+})
+
+test('the reused-frame hint is what actually reaches the model', async () => {
+  let n = 0
+  const { brain } = fakeBrain('嘎,一个杯子。', {
+    camera: { grab: async () => { n++; return { ok: true, backend: 'grab', cached: n > 1, image: jpegImage() } } },
+  })
+  await brain.say('看看你眼前有什么')
+  assert.equal(brain.visionReused, false, 'the first frame cannot be a repeat')
+  await brain.say('那右边呢？')
+  assert.equal(brain.visionReused, true, 'the camera said cached, and the prompt has to know')
+  const sys = (await brain.transformContext([{ role: 'user', content: 'x' }]))
+    .filter((m) => m.role === 'system').map((m) => (typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('')))
+    .join('\n')
+  assert.match(sys, /same frame/, 'the hint goes in as a system message or it is not on the wire')
 })
 
 test('a look question attaches the frame to the prompt as an image part', async () => {
@@ -687,4 +715,38 @@ test('a look that is not asked for costs no camera call', async () => {
   const { brain } = fakeBrain('嘎,音量六十。', { camera: { grab: async () => { grabs++; return { ok: true, image: jpegImage() } } } })
   await brain.say('把音量调到六十')
   assert.equal(grabs, 0, 'a frame costs about a second and the vendor viewer blinks: only pay it for a question about the room')
+})
+
+test('the follow-up that carries no look word still gets a frame', async () => {
+  // The reported failure: "第一次能看到，第二次之后就回复看不到了". Turn 1 was 「看看你眼前
+  // 有什么」, which matches the keyword gate. Turn 2 was 「那右边呢？」, which contains no look
+  // word at all -- so no frame was attached, and a multimodal model with no picture truthfully
+  // said it could not see. The keyword gate was the bug; the camera had been fine the whole time
+  // (three grabs in a row on the board, 2.1 s each, before anything here was written).
+  let grabs = 0
+  const { brain, prompts } = fakeBrain('嘎,一个杯子。', {
+    camera: { grab: async () => { grabs++; return { ok: true, backend: 'grab', image: jpegImage() } } },
+  })
+  await brain.say('你看看你眼前有什么')
+  assert.equal(grabs, 1)
+  await brain.say('那右边呢？')
+  assert.equal(grabs, 2, 'a follow-up while the scene is the topic looks again')
+  assert.equal(brain.visionState, 'seen')
+  assert.ok(Array.isArray(prompts[1]), 'the follow-up prompt carries the picture too')
+  // And an unrelated question must not keep restarting the vendor camera service.
+  await brain.say('你叫什么名字')
+  assert.equal(grabs, 2, 'outside the scene, a bare 「名字」 is not a look request')
+})
+
+test('a follow-up grants a frame only while the scene is the topic', async () => {
+  const now = 1_000_000
+  const fresh = { lastLookAt: now - 5000, topicMs: 45000, now }
+  assert.equal(wantsLook('那右边呢？', fresh), true)
+  assert.equal(wantsLook('那右边呢？', { lastLookAt: 0, topicMs: 45000, now }), false, 'no previous look -> no topic')
+  assert.equal(wantsLook('那右边呢？', { lastLookAt: now - 60_000, topicMs: 45000, now }), false, 'the topic expired')
+  assert.equal(wantsLook('那右边呢？', { lastLookAt: now - 5000, topicMs: 0, now }), false, 'topicMs=0 disables the follow-up tier')
+  assert.equal(wantsLook('今天几点了', fresh), false, 'a question with no pointer at the scene is not a follow-up')
+  // The explicit tier needs no history at all.
+  assert.equal(wantsLook('看看你眼前有什么', { lastLookAt: 0, topicMs: 0, now }), true)
+  assert.equal(wantsLook('what do you see', { lastLookAt: 0, topicMs: 0, now }), true)
 })

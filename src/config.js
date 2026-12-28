@@ -103,7 +103,6 @@ export const DEFAULTS = {
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
 
   'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },
-  'asr.chunk': { env: 'DUCK_ASR_CHUNK', def: 160, kind: 'int' },
   'asr.minSilence': { env: 'DUCK_ASR_MIN_SILENCE', def: 0.35, kind: 'float' },
   'asr.maxSpeech': { env: 'DUCK_ASR_MAX_SPEECH', def: 15, kind: 'float' },
   'asr.refine': { env: 'DUCK_ASR_REFINE', def: true, kind: 'bool' },
@@ -182,6 +181,12 @@ export const DEFAULTS = {
   // generations. 1.5 s also covers the tail guard (D6/D9) so the echo of the word itself
   // cannot fire twice.
   'barge.cooldownMs': { env: 'DUCK_BARGE_COOLDOWN', def: 1500, kind: 'int' },
+  // Echo guard on finals. A recognition request sent while the duck was still talking can
+  // land after it stopped, and the speaker-busy gate cannot see it -- its content is the
+  // duck's own answer. A final that replays this much of what the duck just said is the
+  // microphone hearing the loudspeaker, not a person repeating a word. 0 is off.
+  'barge.echoWindowMs': { env: 'DUCK_ECHO_WINDOW_MS', def: 8000, kind: 'int' },
+  'barge.echoThreshold': { env: 'DUCK_ECHO_THRESHOLD', def: 0.75, kind: 'float' },
   'steer.aliases': { env: 'DUCK_STEER_ALIASES', def: [], kind: 'list' },
 
   // Sentence-level early release (section 5.3): first cut after a boundary at
@@ -211,6 +216,11 @@ export const DEFAULTS = {
   'vision.enabled': { env: 'DUCK_VISION', def: true, kind: 'bool' },
   'vision.auto': { env: 'DUCK_VISION_AUTO', def: true, kind: 'bool' },
   'vision.maxBytes': { env: 'DUCK_VISION_MAX_BYTES', def: 400000, kind: 'int' },
+  // How long a scene stays "the topic" after a frame. Follow-ups (「那右边呢？」) carry no look
+  // word and are still about what the duck is looking at, but they must not justify restarting
+  // the vendor camera service in an unrelated conversation, so they only count inside this
+  // window. 45 s is one look-and-comment exchange, not a whole conversation.
+  'vision.topicMs': { env: 'DUCK_VISION_TOPIC_MS', def: 45000, kind: 'int' },
   'camera.cropZoom': { env: 'DUCK_CAMERA_CROP', def: 1, kind: 'int' },
   // mediad's signalling is plain ws on 8443 (not wss): see src/camera/signalling.js.
   'camera.signalPort': { env: 'DUCK_CAMERA_SIGNAL_PORT', def: 8443, kind: 'int' },
@@ -391,6 +401,23 @@ export function validate(cfg) {
   if (v['tts.rate'] <= 0) {
     problems.push(`tts.rate ${v['tts.rate']} must be > 0 (larger = slower); using 1.0`)
     v['tts.rate'] = 1.0
+  }
+  // An echo threshold of 0.3 would swallow anything the person says that shares a clause with
+  // the duck's answer; 1.0 would never fire. Both are worse than a clamped value with a
+  // printed complaint.
+  if (v['barge.echoThreshold'] < 0.3 || v['barge.echoThreshold'] > 1) {
+    problems.push(`barge.echoThreshold ${v['barge.echoThreshold']} outside 0.3..1; using 0.75`)
+    v['barge.echoThreshold'] = 0.75
+  }
+  // 0 is a real setting here: the echo guard off. Only a negative value is nonsense.
+  if (v['barge.echoWindowMs'] < 0) {
+    problems.push(`barge.echoWindowMs ${v['barge.echoWindowMs']} negative; using 0 (guard off)`)
+    v['barge.echoWindowMs'] = 0
+  }
+  // 0 means "only explicit look words grant a frame", which is a choice; negative is not.
+  if (v['vision.topicMs'] < 0) {
+    problems.push(`vision.topicMs ${v['vision.topicMs']} negative; using 45000`)
+    v['vision.topicMs'] = 45000
   }
   if (v['tts.vibrato'] < 0 || v['tts.vibrato'] > 120) {
     problems.push(`tts.vibrato ${v['tts.vibrato']} cents outside 0..120; using 20`)

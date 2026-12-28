@@ -47,12 +47,51 @@ export function turnDecision(text, aliases = []) {
   return { kind: 'answer', text: t }
 }
 
+/**
+ * How much of `text` is a verbatim replay of something in `spoken`.
+ *
+ * The longest common substring, as a fraction of `text` -- not a bag of shared characters.
+ * A person repeating one word of the duck's sentence is normal conversation; a person
+ * reproducing three quarters of it clause-for-clause is not a person, it is the microphone
+ * hearing the speaker. Contiguity is what separates the two.
+ *
+ * @param {string} text the recognised utterance
+ * @param {string[]} spoken what the duck said recently
+ * @returns {number} 0..1
+ */
+export function echoCoverage(text, spoken = []) {
+  const t = String(text ?? '')
+  if (t.length < 4) return 0
+  const hay = (Array.isArray(spoken) ? spoken : [spoken]).map((s) => String(s ?? '')).join(' ')
+  if (!hay) return 0
+  // Longest common substring, DP over rows of t. Utterances here are a sentence long, so
+  // the O(n*m) table is a few thousand cells; it is not a substring search library because
+  // a library would be the thing that silently starts matching on punctuation.
+  const n = t.length
+  const m = hay.length
+  let prev = new Uint16Array(m + 1)
+  let cur = new Uint16Array(m + 1)
+  let best = 0
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      cur[j] = t[i - 1] === hay[j - 1] ? prev[j - 1] + 1 : 0
+      if (cur[j] > best) best = cur[j]
+    }
+    const tmp = prev
+    prev = cur
+    cur = tmp
+    cur.fill(0)
+  }
+  return best / n
+}
+
 export class VoiceLoop {
   /**
    * @param {{
    *   asr: object, speaker: object, brain: object, log?: object,
    *   aliases?: string[], maxTurns?: number, onTurn?: (t: object) => void,
-   *   barge?: boolean, bargeCooldownMs?: number, now?: () => number
+   *   barge?: boolean, bargeCooldownMs?: number, now?: () => number,
+   *   echoWindowMs?: number, echoThreshold?: number
    * }} opts
    */
   constructor({
@@ -65,6 +104,8 @@ export class VoiceLoop {
     onTurn,
     barge = true,
     bargeCooldownMs = 1500,
+    echoWindowMs = 8000,
+    echoThreshold = 0.75,
     now = () => Date.now(),
   } = {}) {
     if (!asr || !speaker || !brain) throw new Error('VoiceLoop needs asr, speaker and brain')
@@ -84,6 +125,26 @@ export class VoiceLoop {
     this.open = false
     this.barge = Boolean(barge)
     this.bargeCooldownMs = Math.max(0, Number(bargeCooldownMs) || 0)
+    this.echoWindowMs = Math.max(0, Number(echoWindowMs) ?? 8000)
+    this.echoThreshold = Math.min(1, Math.max(0.2, Number(echoThreshold) ?? 0.75))
+    /** What the duck said, with the time it said it, for the echo guard below. */
+    this._spoken = []
+    /**
+     * Barge-in is only worth its cost if something can *act* on what is heard while the duck
+     * talks. That something is partial results, and a one-shot HTTP recogniser has none -- so
+     * with the gate left open we paid the whole price (the duck's own answer, played into the
+     * very earphones whose microphone is recording, transcribed back at us) and bought nothing.
+     * Measured symptom, from the second exchange on: the duck answers its own previous answer,
+     * which to the person reads as "it keeps answering the first question".
+     */
+    this.canBarge = this.barge && asr.partials !== false
+    if (this.barge && !this.canBarge) {
+      log?.warn?.('loop.barge.disabled', {
+        backend: asr.backend ?? '?',
+        why: '识别后端不出 partial，打断无法生效；改为鸭子说话时关麦，否则鸭子会听见自己',
+        hint: '想要打断：asr.backend=local',
+      })
+    }
     this._bargeUntil = 0
     /** Cumulative text of the partial currently being heard, to take its delta. */
     this._heard = ''
@@ -93,7 +154,7 @@ export class VoiceLoop {
     // is then enforced where it belongs -- in what is *allowed to act on* what was heard
     // (see handleFinal's gate and handlePartial) -- not by cutting the audio, because a
     // cut microphone cannot hear "暂停" either.
-    asr.gateOpen = () => this.barge || !speaker.busy()
+    asr.gateOpen = () => this.canBarge || !speaker.busy()
     asr.onFinal = (p) => this.handleFinal(p)
     asr.onPartial = (p) => this.handlePartial(p)
   }
@@ -109,7 +170,7 @@ export class VoiceLoop {
    * @param {{text?: string}} p
    */
   async handlePartial(p) {
-    if (!this.barge || !this.speaker.busy()) {
+    if (!this.canBarge || !this.speaker.busy()) {
       // Idle partials are ordinary in-flight speech: the delta tracker has to restart or
       // the next utterance inherits the previous one's prefix.
       this._heard = ''
@@ -191,6 +252,18 @@ export class VoiceLoop {
       return this.turns[this.turns.length - 1]
     }
 
+    // The duck's own voice, arriving late. A request that was sent while the duck was still
+    // talking lands after it stopped, so the busy-gate below cannot see it -- and its content
+    // is the duck's own answer, which is how a conversation starts replaying itself. Only a
+    // near-verbatim replay counts; see echoCoverage.
+    const recent = (this._spoken || []).filter((s) => this.now() - s.at <= this.echoWindowMs).map((s) => s.text)
+    const coverage = echoCoverage(decision.text, recent)
+    if (coverage >= this.echoThreshold) {
+      this.gated++
+      this.log?.debug?.('loop.echo_ignored', { coverage: +coverage.toFixed(2), chars: decision.text.length, window_ms: this.echoWindowMs })
+      return { kind: 'ignore', reason: 'echo', coverage }
+    }
+
     // §5.4: the duck is talking, so this utterance is either the whitelist or noise. A
     // question spoken over an answer is dropped -- the microphone is open to hear "暂停",
     // not to be answered mid-answer.
@@ -235,6 +308,12 @@ export class VoiceLoop {
       refineMs: p?.refineMs ?? -1,
     }
     this.turns.push(turn)
+    // Remember what the duck said, so the microphone hearing it can be recognised as such
+    // later. Every generated sentence goes in, not just the ones that finished playing: a
+    // barge-in mid-answer leaves the tail of the text in the air and still on the speaker.
+    for (const s of result?.sentences ?? []) this._spoken.push({ text: String(s), at: this.now() })
+    const horizon = this.now() - Math.max(this.echoWindowMs, 30000)
+    this._spoken = this._spoken.filter((s) => s.at >= horizon).slice(-80)
     this.log?.info?.('loop.turn', {
       ttfa_ms: turn.ttfaMs,
       sentences: turn.sentences,

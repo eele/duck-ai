@@ -207,6 +207,15 @@ export class HttpAsr {
     this.dupSeconds = 0
     this.vad = opts.vad
     this.bytes = 0
+    /**
+     * Capability flags the voice loop reads. This backend answers one request with one text
+     * and nothing else, so there is no streaming result to interrupt on: `onPartial` is
+     * never called here, and declaring `partials = false` is what stops the loop from buying
+     * the cost of an open microphone (hearing the duck's own answer through the listener's
+     * own earphones) while getting none of the barge-in benefit.
+     */
+    this.partials = false
+    this.backend = 'http'
     /** @type {object[]} */
     this._finals = []
     this.droppedWhileSpeaking = 0

@@ -14,7 +14,10 @@ export const PERSONA = [
   '回答语言跟着用户走：中文问就中文答，英文问就英文答；混着说就按主要语言。',
   '说话像说话：短句、口语，一次不超过三句；不要用 markdown、不要列表、不要括号注释。',
   '永远不说"摄像头""相机""镜头""camera"，一律说"我的眼睛"；也不要提"图片""分辨率""模型"这类后台词。',
-  '看不着就说不着：拿不到画面就说"我这边眼睛不通，看不到"，绝不编造画面内容。',
+  // The escape sentence below was being reached for when the picture was there but did not
+  // contain what the person asked about (「那右边呢？」 on a duck whose head cannot turn).
+  // "拿不到画面" read to the model as "我没法按你要的角度看", and it denied its eyes were working.
+  '看不着就说不着：只有这条消息真的没附画面时，才说"我这边眼睛不通，看不到"。有画面就照画面说；画面里找不到用户问的东西，就说"这个角度看不得"或者说说画面里有的，不要把话推给眼睛不通。绝不编造画面内容。',
   '不确定就说不确定，别把猜测讲成事实。',
   '工具调用不要念出来，"我现在调用 duck_look"这种话禁止；要说就说"我看看"。',
   '用户说"暂停"或"wait"就是让你停下：立刻停当前话，等下一句。',
@@ -155,9 +158,16 @@ export function langDirective(lang) {
  * there and that it came from its own eyes, or it will treat it as somebody else's photo
  * and answer about "your photo".
  */
-export function visionDirective(state) {
+export function visionDirective(state, { reused = false } = {}) {
   if (state === 'seen') {
-    return 'Attached to this message is one frame from your own eyes, taken just now. Describe what is actually in it; if something is unclear, say it is unclear.'
+    const where = reused
+      // 「那右边呢？」 with the same frame is not answerable with a new view, and a model that
+      // cannot find the requested corner tends to reach for the persona's blindness escape
+      // sentence. Measured: the identical payload answered correctly once and refused once
+      // across two runs, so this is probability, not a bug in the payload.
+      ? 'This is the same frame as your last look, and it is the whole view you can get right now: you cannot turn your head. If the user asks about a direction or an object that is not clearly in it, say what this view does show and that it is all your eyes can reach — do not claim you are blind.'
+      : 'taken just now, the whole view your eyes can reach'
+    return `Attached to this message is one frame from your own eyes, ${where}. Describe what is actually in it; if something is unclear, say it is unclear.`
   }
   if (state === 'failed') {
     return 'Your eyes are not working right now: no frame could be taken for this message. If the user asks what you see, admit it in duck style instead of describing anything.'
@@ -172,6 +182,36 @@ export function visionDirective(state) {
  */
 const LOOK_WORDS = /(看见|看到|看到什么|看什么|看看|瞧|眼前|面前|样子| surroundings|what do you see|what can you see|describe (what|your)|look at|do you see|can you see)/i
 
-export function wantsLook(text) {
-  return LOOK_WORDS.test(String(text ?? ''))
+/**
+ * Follow-ups: words that point at the scene without naming the act of looking. 「那右边
+ * 呢？」「这是什么？」「现在呢？」 are all about what the duck is looking at, and none of
+ * them contains 看.
+ *
+ * Alone, this list would grab a frame for every 「这个」 in an unrelated conversation (each
+ * grab on this board stops the vendor camera service for a second), so it is only consulted
+ * while the scene is the topic -- see the `topicMs` gate in wantsLook.
+ */
+const LOOK_FOLLOWUP = /(这个|那个|这些|那些|这边|那边|这里|那儿|手里|手上|手上拿|前面|后面|左边|右边|上边|下边|现在|还在|再看|再看|仔细|清楚|一点|呢[？?]|what about|this|that|there|here|now|again)/i
+
+/**
+ * Does this utterance ask about the surroundings?
+ *
+ * Two tiers, because the two ways to be wrong cost different amounts. An explicit look word
+ * grabs unconditionally: a missed one costs a duck that claims it did not look. A bare
+ * deictic follow-up only grabs **while the scene is the topic** (a frame was attached within
+ * `topicMs`), because a false positive there costs a mediad restart and a two-second pause
+ * in the middle of an unrelated sentence.
+ *
+ * @param {string} text
+ * @param {{lastLookAt?: number, topicMs?: number, now?: number}} [opts]
+ */
+export function wantsLook(text, opts = {}) {
+  const t = String(text ?? '')
+  if (LOOK_WORDS.test(t)) return true
+  const lastLookAt = Number(opts.lastLookAt ?? 0)
+  const topicMs = Number(opts.topicMs ?? 45000)
+  if (!(lastLookAt > 0) || !(topicMs > 0)) return false
+  const now = Number(opts.now ?? Date.now())
+  if (now - lastLookAt > topicMs) return false
+  return LOOK_FOLLOWUP.test(t)
 }

@@ -6,10 +6,15 @@
  * reporting a latency it did not actually achieve.
  */
 import assert from 'node:assert/strict'
-import { VoiceLoop, turnDecision, percentile } from '../src/listen/loop.js'
+import { VoiceLoop, turnDecision, percentile, echoCoverage } from '../src/listen/loop.js'
 
 class FakeAsr {
-  constructor() {
+  constructor({ partials = true } = {}) {
+    // The capability the loop reads to decide whether barge-in can act. A one-shot HTTP
+    // backend sets it false, and that has to be visible here or this fake would silently
+    // stand in for a backend that cannot exist.
+    this.partials = partials
+    this.backend = partials ? 'local' : 'http'
     this.gateOpen = () => true
     this.onFinal = null
     this.onPartial = null
@@ -84,7 +89,7 @@ let clock = 1000
 const now = () => clock
 
 function harness(opts = {}) {
-  const asr = new FakeAsr()
+  const asr = new FakeAsr({ partials: opts.partials ?? true })
   const speaker = new FakeSpeaker(opts.speaker ?? {})
   const brain = new FakeBrain({ ...(opts.brain ?? {}), speaker })
   const loop = new VoiceLoop({
@@ -125,6 +130,72 @@ function harness(opts = {}) {
   assert.equal(turn.kind, 'gated')
   assert.equal(brain.asks.length, 0, 'a question shouted over an answer is not answered')
   assert.equal(loop.stats().gated, 1)
+}
+
+// ...but only when a partial can actually act on it. On the one-shot backend the gate stayed
+// open for a benefit that does not exist there, and the duck transcribed its own answer out
+// of the listener's own earphones and answered it -- which the user saw as "it keeps answering
+// the first question".
+{
+  const warns = []
+  const log = { warn: (k, o) => warns.push([k, o]), info() {}, debug() {}, error() {}, req() {}, res() {} }
+  const { asr, speaker } = harness({ partials: false })
+  const loop2 = new VoiceLoop({ asr, speaker, brain: new FakeBrain({ speaker }), log, barge: true, now })
+  speaker._busy = true
+  assert.equal(asr.gateOpen(), false, 'no partials -> the mic is gated while the duck speaks')
+  assert.equal(asr.feed(Buffer.alloc(1920)), false)
+  assert.equal(loop2.canBarge, false)
+  assert.deepEqual(warns.map((w) => w[0]), ['loop.barge.disabled'], 'the lost feature is announced, not silently dropped')
+  assert.match(warns[0][1].hint, /local/)
+  speaker._busy = false
+  assert.equal(asr.gateOpen(), true, 'idle again -> listening again')
+}
+
+// The echo that arrives *after* the duck stopped: the request went out while it was still
+// talking, so the busy-gate cannot see the answer. Without this guard the loop answers its
+// own sentence, from the second exchange onward.
+{
+  const asr = new FakeAsr()
+  const speaker = new FakeSpeaker({})
+  const asks = []
+  const duckLines = []
+  // A brain that actually answers with something other than the question, because the echo we
+  // are testing for is the duck's own sentence coming back through the microphone.
+  const brain = {
+    async say(t) {
+      asks.push(t)
+      const a = `好的，我把${t}办好了，这样你应该听得比较清楚了哦`
+      duckLines.push(a)
+      await speaker.play(a)
+      return { text: a, sentences: [a], ms: 0 }
+    },
+    async interrupt() {},
+  }
+  const loop = new VoiceLoop({ asr, speaker, brain, now, echoWindowMs: 8000, echoThreshold: 0.75 })
+  clock += 1000
+  await loop.handleFinal({ text: '音量调到六十' })
+  assert.equal(asks.length, 1)
+  // The duck's own words, coming back from the microphone a moment after it stopped.
+  clock += 1500
+  const echoed = await loop.handleFinal({ text: duckLines[0] })
+  assert.equal(echoed.reason, 'echo', 'a replay of the duck\'s own answer is not a question: ' + JSON.stringify(echoed))
+  assert.equal(asks.length, 1, 'the echo must not start a turn')
+  // A person who reuses two characters of the duck's sentence is still a person.
+  clock += 1500
+  await loop.handleFinal({ text: '六十改成八十吧' })
+  assert.equal(asks.length, 2, 'a partial-word overlap is not an echo')
+}
+
+// A stop word is short on purpose, and the guard must not eat it: "停" is 1 character, so the
+// minimum length for an echo judgement is above it.
+{
+  assert.equal(echoCoverage('暂停', ['好的，我暂停了，还有什么要说的']), 0, 'short texts are never judged')
+  const answer = '好的，我把音量调到六十了，这样你应该听得比较清楚'
+  assert.ok(echoCoverage(answer, [answer]) >= 0.99)
+  assert.ok(echoCoverage(answer.slice(0, 12), [answer]) > 0.75)
+  assert.ok(echoCoverage('今天天气怎么样', [answer]) < 0.2, 'an unrelated question scores near zero')
+  assert.ok(echoCoverage('六十改成八十吧', [answer]) < 0.75, 'reusing one number is not replaying the sentence')
+  assert.equal(echoCoverage('任何句子', []), 0, 'nothing spoken -> nothing echoed')
 }
 
 // One outburst is one interrupt: the engine re-emits the partial every frame.
