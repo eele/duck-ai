@@ -395,3 +395,34 @@ test('listen arguments bind the microphone wherever it appears', async () => {
   assert.equal(extra.turns, 2)
   assert.equal(extra.warnings.length, 1)
 })
+
+test('the CLI hands makeSpeaker its real board and waits for the audio it queued', () => {
+  // makeSpeaker(cfg, board, log) is a positional signature in a language that checks nothing.
+  // When `look` passed (cfg, log, board) the player got the logger as its board and the board
+  // as its logger: playback threw into an object with no .warn(), so the command printed the
+  // whole answer, exited 0, and made no sound -- the silence was the only symptom available.
+  const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8')
+  // The comment that explains this bug quotes the broken call, so the scanner reads the code
+  // with comment lines removed. (Yes, the first version of this test failed on its own prose.)
+  const code = src.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
+  for (const m of code.matchAll(/makeSpeaker\(([^)]*)\)/g)) {
+    const args = m[1].split(',').map((s) => s.trim())
+    assert.equal(args.length, 3, `makeSpeaker(${m[1]}) takes exactly (cfg, board, log)`)
+    assert.equal(args[1], 'board', `makeSpeaker(${m[1]}): the board must be the second argument`)
+    assert.equal(args[2], 'log', `makeSpeaker(${m[1]}): the logger must be the third -- a swapped logger cannot report its own failure`)
+  }
+
+  // The other half of the same bug: brain.say() resolves when the text is streamed, and the
+  // sentences are still queued. A one-shot command that exits there never plays them.
+  const caseBody = (name) => {
+    const start = src.indexOf(`case '${name}'`)
+    assert.ok(start > 0, `case '${name}' exists`)
+    const next = src.indexOf('case \'', start + 6)
+    return src.slice(start, next > 0 ? next : src.length).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')
+  }
+  for (const name of ['say', 'chat', 'look']) {
+    const body = caseBody(name)
+    assert.match(body, /await speaker\.idle\(\)/, `'${name}' must wait for the queue it filled`)
+    assert.match(body, /speaker\.close\?\.\(\)/, `'${name}' must retire the resident worker instead of leaking it`)
+  }
+})

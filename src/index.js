@@ -113,7 +113,14 @@ async function main(argv) {
       // Grabbed here rather than left to the brain's keyword gate: this command *is* the
       // look, so it must not depend on the phrasing matching, nor on vision.auto.
       const shot = await camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
-      const speaker = await makeSpeaker(cfg, log, board, { noMux: true })
+      await warmMux(board, log)
+      // makeSpeaker's signature is (cfg, board, log). This line used to read
+      // makeSpeaker(cfg, log, board, { noMux: true }): javascript accepts any order, so the
+      // player was handed the logger as its board and the board as its logger. Playback then
+      // threw inside a logger that has no .warn(), which is why the command printed the whole
+      // answer, exited 0, and never made a sound. `{ noMux: true }` was read by nothing either
+      // -- an option nobody consumes is a claim about behaviour, and it went with the fix.
+      const speaker = makeSpeaker(cfg, board, log)
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const before = brain.turns
       const said = await brain.say(question, shot?.ok && shot.image ? { image: shot.image } : {})
@@ -125,7 +132,18 @@ async function main(argv) {
       // Speaking is already handled inside say() (the injected speaker), so there is no
       // second play call here -- a second one would say the sentence twice.
       process.stdout.write(`${brain.lastText || '(空)'}\n`)
-      return before === brain.turns - 1 ? 0 : 1
+      // brain.say() resolves when the text has been streamed, not when the room is quiet: the
+      // sentences it produced are still sitting in the speaker's queue. Without this wait the
+      // process exits between "the answer is on screen" and "the board started playing", which
+      // is precisely what "the log shows the reasoning but the duck never spoke" means.
+      await speaker.idle()
+      const st = speaker.stats()
+      log.info('cli.look.done', { played: st.played, dropped: st.dropped, first_audio_ms: st.first_audio_ms, tts: speaker.daemonStatus?.() })
+      await speaker.close?.()
+      if (before !== brain.turns - 1) return 1
+      // 5 = the turn happened and nothing was heard. Exit 0 would tell a script that the duck
+      // said it out loud, which is the one thing this command is for.
+      return st.played > 0 ? 0 : 5
     }
 
     case 'doctor': {
@@ -187,8 +205,13 @@ async function main(argv) {
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const r = await brain.say(text)
       process.stdout.write(`${r.text}\n`)
-      log.info('cli.chat.done', { sentences: r.sentences.length, ms: r.ms, ...brain.stats() })
-      return r.sentences.length ? 0 : 6
+      // Same reason as `look`: the tail of a multi-sentence answer is still in the queue at this
+      // point, and an un-awaited queue is audio the operator never hears.
+      await speaker.idle()
+      const st = speaker.stats()
+      log.info('cli.chat.done', { sentences: r.sentences.length, ms: r.ms, ...st, ...brain.stats() })
+      await speaker.close?.()
+      return r.sentences.length ? (st.played > 0 ? 0 : 5) : 6
     }
 
     case 'listen': {
