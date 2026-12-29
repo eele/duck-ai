@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SentenceStream, cutSentence, speakable, isVocal, SENTENCE_END } from '../src/agent/textstream.js'
-import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn, detectLang, langDirective, visionDirective, wantsLook } from '../src/agent/persona.js'
+import { PERSONA, duckify, dejargon, isStopWord, matchStopWordIn, detectLang, langDirective, visionDirective, wantsLook, sceneish } from '../src/agent/persona.js'
 import { trimContext, duckPayloadMutator, toLlmMessages, DuckBrain, renderTranscript, clip } from '../src/agent/brain.js'
 import { Speaker } from '../src/speak/speaker.js'
 import { DEFAULTS } from '../src/config.js'
@@ -664,12 +664,88 @@ test('look detection catches the question without swallowing ordinary ones', () 
 })
 
 test('a model with no frame is told to admit it, not to describe the room', () => {
-  assert.equal(visionDirective(''), '')
   assert.match(visionDirective('failed'), /not working|admit/i)
   assert.match(visionDirective('seen'), /your own eyes/)
   // The persona's blindness sentence was being used for 「this view does not contain the
   // corner you asked about」, which on a duck whose head cannot turn is not the same fact.
-  assert.match(PERSONA, /只有这条消息真的没附画面/)
+  assert.match(PERSONA, /不要把话推给眼睛不通/)
+})
+
+test('the two kinds of "no picture" get two different instructions', async () => {
+  // An empty directive here is not neutrality: the persona carries a sentence about broken
+  // eyes, and a model handed neither picture nor instruction reaches for it. That is how a
+  // duck with a working camera answered every voice question with 「我眼睛不通」 while the
+  // same question phrased with 看看 got a correct description of the room.
+  const notAsked = visionDirective('not_asked')
+  assert.match(notAsked, /did not ask you to look/i, 'the reason for the missing frame is stated')
+  assert.match(notAsked, /do not claim your eyes are broken/i)
+  assert.match(notAsked, /看看/, 'and the way to actually get a frame is said out loud')
+  // The first version of this hint made the duck answer 「这句没看」 to 「今天天气怎么样」 --
+  // a true statement about a question that was never about the room. So it is not attached at
+  // all unless the question could be about the scene: see sceneish.
+  assert.equal(visionDirective(''), '', 'nothing asked of the eyes, nothing said about them')
+  assert.notEqual(notAsked, visionDirective('failed'), 'the two states must not collapse')
+  // The persona now distinguishes the two, gates the whole clause on a question about the
+  // eyes, and the old blanket license is gone.
+  assert.match(PERSONA, /这条消息没让咱看/)
+  assert.match(PERSONA, /别扯眼睛/, 'an unrelated question must not get an answer about eyes')
+  assert.ok(!/只有这条消息真的没附画面时，才说/.test(PERSONA), 'a missing frame alone no longer implies a broken camera')
+})
+
+test('a declined look is logged, because "the duck said 看不到" is otherwise unsolvable', async () => {
+  const { brain, logs } = fakeBrain('嘎。', {
+    camera: { grab: async () => ({ ok: true, backend: 'grab', image: jpegImage() }) },
+  })
+  await brain.say('今天天气怎么样')
+  const skip = logs.find((l) => l.ev === 'brain.look.skip')
+  assert.ok(skip, 'the one fact that decided the answer was in no log line at all')
+  assert.equal(skip.fields.reason, 'no_look_word')
+  assert.equal(brain.visionState, '', 'a question about the weather gets no note about the eyes')
+})
+
+test('the note about a missing frame rides only on questions it could apply to', async () => {
+  assert.equal(sceneish('那右边呢？'), true)
+  assert.equal(sceneish('这是什么'), true)
+  assert.equal(sceneish('今天天气怎么样'), false)
+  assert.equal(sceneish('把音量调大一点'), false)
+  // A follow-up with no previous look is declined by the gate but stays scene-ish, so the
+  // model gets the "I did not look this time" instruction instead of the blindness one.
+  const { brain } = fakeBrain('嘎。', {
+    camera: { grab: async () => ({ ok: true, backend: 'grab', image: jpegImage() }) },
+  })
+  await brain.say('那右边呢？')
+  assert.equal(brain.visionState, 'not_asked')
+  const hints = await brain.transformContext([{ role: 'user', content: '那右边呢？' }])
+  const note = hints.filter((m) => m.role === 'system').map((m) => m.content).find((c) => /did not ask you to look/.test(c))
+  assert.ok(note, 'the scene question carries the note')
+  assert.match(note, /do not claim your eyes are broken/i)
+})
+
+test('the first sentence of a session can ask about the room without saying 看', async () => {
+  // Both older tiers miss this one: 「这是什么」 has no 看 in it, and the follow-up tier needs
+  // a previous look, which the first sentence of a session cannot have. So the duck opened
+  // every voice session by claiming it was blind.
+  let grabs = 0
+  const { brain } = fakeBrain('嘎，是一张桌子。', {
+    camera: { grab: async () => { grabs++; return { ok: true, backend: 'grab', image: jpegImage() } } },
+  })
+  await brain.say('这是什么')
+  assert.equal(grabs, 1, 'a pointer plus a question about the room grabs, with no history')
+  assert.equal(brain.visionState, 'seen')
+})
+
+test('a scene question is a pointer and a question, not either alone', () => {
+  const fresh = { lastLookAt: 0, topicMs: 45000, now: 1_000_000 }
+  assert.equal(wantsLook('这是什么', fresh), true)
+  assert.equal(wantsLook('周围有什么', fresh), true)
+  assert.equal(wantsLook('这儿的盒子里是什么', fresh), true)
+  assert.equal(wantsLook('你眼前是什么样子', fresh), true)
+  // A bare pointer stays cheap: every grab restarts the vendor camera service and puts a
+  // second of black video on whoever is watching it.
+  assert.equal(wantsLook('把这个拿起来', fresh), false, 'a pointer with no question is an instruction, not a look')
+  assert.equal(wantsLook('今天天气怎么样', fresh), false, 'a question with no pointer is about the weather')
+  assert.equal(wantsLook('这个是什么意思', fresh), false, '「这个」 here points at a word, not at the room')
+  assert.equal(wantsLook('这个多少钱', fresh), false, 'price is not a sight')
 })
 
 test('a reused frame is described as the whole view, not as fresh sight', () => {

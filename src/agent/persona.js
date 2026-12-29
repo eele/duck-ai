@@ -21,7 +21,13 @@ export const PERSONA = [
   // The escape sentence below was being reached for when the picture was there but did not
   // contain what the person asked about (「那右边呢？」 on a duck whose head cannot turn).
   // "拿不到画面" read to the model as "我没法按你要的角度看", and it denied its eyes were working.
-  '看不着就说不着：只有这条消息真的没附画面时，才说"我这边眼睛不通，看不到"。有画面就照画面说；画面里找不到用户问的东西，就说"这个角度看不得"或者说说画面里有的，不要把话推给眼睛不通。绝不编造画面内容。',
+  // 「没附画面」 has two causes and the first version of this sentence conflated them: the
+  // eyes failing, and this message not having asked for a look. The result was a duck with a
+  // working camera answering every voice question with "我眼睛不通", while the same question
+  // phrased with 看看 got a correct description. And once the distinction was written down
+  // without a scope, it answered 「今天天气怎么样」 with 「这句没看」 -- so the whole clause is
+  // now gated on a question that is actually about the eyes.
+  '有人问到你看见什么，才提眼睛，而且先分清两种没看着：这条消息说眼睛不通，就说"我这边眼睛不通"；这条消息没让咱看，就说"这句没看"，让人说一声"看看"。跟眼睛无关的话，别扯眼睛。有画面就照画面说；画面里找不到用户问的东西，就说"这个角度看不得"或者说说画面里有的，不要把话推给眼睛不通。绝不编造画面内容。',
   '不确定就说不确定，别把猜测讲成事实。',
   '工具调用不要念出来，"我现在调用 duck_look"这种话禁止；要说就说"我看看"。',
   '用户说"暂停"或"wait"就是让你停下：立刻停当前话，等下一句。',
@@ -176,7 +182,29 @@ export function visionDirective(state, { reused = false } = {}) {
   if (state === 'failed') {
     return 'Your eyes are not working right now: no frame could be taken for this message. If the user asks what you see, admit it in duck style instead of describing anything.'
   }
-  return ''
+  // '' is the state where nothing at all was asked of the eyes: no note, because a note about
+  // a missing frame on a question about the weather pulls the answer off topic anyway.
+  if (state !== 'not_asked') return ''
+  // The state where a question about the scene arrived without a frame. Left silent, this
+  // produced a gap the model filled with the persona's blindness confession -- which is the
+  // bug this branch exists to kill. The eyes are fine; nobody asked them to look.
+  return 'No frame is attached to this message because this message did not ask you to look, not because your eyes are broken. If the question is about the surroundings, say you have not taken a look this time and that saying 「看看」 gets you one. Do not claim your eyes are broken, and do not describe the room from memory.'
+}
+
+/**
+ * Could this sentence be about what is around the duck?
+ *
+ * Used to decide whether to tell the model anything about the missing frame at all. Told
+ * about a missing frame on every turn, it answered 「今天天气怎么样」 with 「这句没看」: the note
+ * was true and irrelevant, and it won anyway. Silence stays the default, and the note rides
+ * along only on the questions where it could apply.
+ */
+export function sceneish(text) {
+  const t = String(text ?? '')
+  if (!t) return false
+  // The tight pointer list, not LOOK_FOLLOWUP: that one carries 「一点」「现在」「清楚」 for the
+  // topic-gated tier, and 「把音量调大一点」 is about the volume, not the room.
+  return LOOK_WORDS.test(t) || (SCENE_POINTER.test(t) && !NOT_ABOUT_THE_ROOM.test(t))
 }
 
 /**
@@ -209,9 +237,32 @@ const LOOK_FOLLOWUP = /(这个|那个|这些|那些|这边|那边|这里|那儿|
  * @param {string} text
  * @param {{lastLookAt?: number, topicMs?: number, now?: number}} [opts]
  */
+/**
+ * A scene question: a pointer at the physical surroundings plus an interrogative shape.
+ *
+ * This is the tier that answers 「这是什么？」 in a fresh session. The two older tiers both
+ * miss it -- 「这是什么」 has no 看 in it, and the follow-up tier needs a previous look, which
+ * the first sentence of a session cannot have. Measured on this duck: 「这是什么」「周围有什么」
+ * 「这儿有什么」 each took a turn that answered "看不到" while 「看看眼前有什么」 described the room
+ * correctly, and the difference was only the wording.
+ *
+ * The interrogative half deliberately leaves out the particles 呢/吗 and the question mark.
+ * 「那右边呢？」 is a follow-up -- it points back at a look that already happened -- and those
+ * belong to the history-gated tier below, where a wrong guess costs a wasted frame in a
+ * conversation that was never about the room. 「这是什么」 carries its question in itself, so
+ * it needs no history. English needs nothing here: LOOK_WORDS above already carries
+ * 「what do you see」「describe what」「look at」, and an unqualified English 「this」 or 「what」
+ * in this tier would grab the camera for half of any sentence.
+ */
+const SCENE_POINTER = /(这是|那是|这个|这些|那个|那些|这边|这里|这儿|那边|那里|那儿|前面|后面|左边|右边|手里|手上|桌上|眼前|面前|周围|身边|镜头|画面|屋子|房间|桌子|柜子|盒子)/
+const ASK_SHAPE = /(什么|哪儿|哪里|哪个|哪样|谁|多少|几|样子|怎样|怎么样)/
+const NOT_ABOUT_THE_ROOM = /(意思|时候|办法|怎么办|为什么|怎么|名字|时间|价格|多少钱)/
+
 export function wantsLook(text, opts = {}) {
   const t = String(text ?? '')
   if (LOOK_WORDS.test(t)) return true
+  // Needs no history: this is the tier a session's very first sentence can use.
+  if (SCENE_POINTER.test(t) && ASK_SHAPE.test(t) && !NOT_ABOUT_THE_ROOM.test(t)) return true
   const lastLookAt = Number(opts.lastLookAt ?? 0)
   const topicMs = Number(opts.topicMs ?? 45000)
   if (!(lastLookAt > 0) || !(topicMs > 0)) return false

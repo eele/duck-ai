@@ -17,7 +17,7 @@
 import { Agent } from '@earendil-works/pi-agent-core'
 import { createModels, createProvider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
-import { PERSONA, duckify, isStopWord, detectLang, langDirective, visionDirective, wantsLook } from './persona.js'
+import { PERSONA, duckify, isStopWord, detectLang, langDirective, visionDirective, wantsLook, sceneish } from './persona.js'
 import { SentenceStream } from './textstream.js'
 
 /**
@@ -314,9 +314,11 @@ export class DuckBrain {
       if (h) hints.push({ role: 'system', content: h })
     }
     // `visionState` is set per turn in say(): 'seen' (a frame is attached), 'failed' (a
-    // look was asked for and did not work) or ''. The 'failed' case is the one that
-    // matters -- told it has eyes and handed nothing to look at, a model describes the
-    // room from the conversation and sounds certain of it.
+    // look was asked for and did not work) or 'not_asked' (nothing was asked). 'failed' and
+    // 'not_asked' need to stay different states: told it has eyes and handed nothing, a
+    // model describes the room from the conversation; told the eyes are broken, it confesses
+    // to a broken camera it does not have. Both are wrong answers, and they need different
+    // corrections.
     const vh = visionDirective(this.visionState, { reused: !!this.visionReused })
     if (vh) hints.push({ role: 'system', content: vh })
     const sent = hints.length ? [...hints, ...kept] : kept
@@ -450,7 +452,7 @@ export class DuckBrain {
       // The look happens before the question is asked, because "what do you see?" has
       // exactly one honest answer and it is not in the text.
       let image = opts.image ?? null
-      this.visionState = image ? 'seen' : ''
+      this.visionState = image ? 'seen' : (sceneish(userText) ? 'not_asked' : '')
       // Whether this turn's frame is a re-send of the previous one. The prompt has to know:
       // asked about a direction, a model holding the same static frame tends to conclude its
       // eyes failed rather than that the head cannot turn.
@@ -480,6 +482,16 @@ export class DuckBrain {
         // No camera wired at all (backend off): still tell the model not to invent,
         // otherwise the persona's "我的眼睛" turns into a confident hallucination.
         this.visionState = 'failed'
+      } else if (!image && !askedToLook && this.camera && this.values['vision.enabled'] !== false) {
+        // The gate declined. Logged, because "the duck answered 看不到" is otherwise a
+        // three-file investigation: the frame, the grab and the prompt all look healthy from
+        // where the other vision logs are, and the one fact that decided the answer -- that
+        // the sentence matched no look word -- was in no line at all.
+        this.log?.info?.('brain.look.skip', {
+          reason: this.values['vision.auto'] === false ? 'vision.auto=off' : 'no_look_word',
+          sceneish: sceneish(userText),
+          text: String(userText ?? '').slice(0, 40),
+        })
       }
       if (image && image.bytes > Number(this.values['vision.maxBytes'] ?? 400000)) {
         this.log?.warn?.('brain.look.too_big', { bytes: image.bytes, max: Number(this.values['vision.maxBytes'] ?? 400000) })
