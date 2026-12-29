@@ -12,7 +12,7 @@
  *   node tools/look.mjs                       # save to /tmp/duck-look.jpg
  *   node tools/look.mjs --out shots/now.jpg
  *   DUCK_CAMERA_BACKEND=webrtc node tools/look.mjs --ask "what is in front of me?"
- *   node tools/look.mjs --host 192.0.2.77 --frames 20
+ *   node tools/look.mjs --host $DUCK_HOST --frames 20
  */
 import { writeFileSync } from 'node:fs'
 import { Eyes } from '../src/camera/consume.js'

@@ -36,6 +36,7 @@ import { SignallingClient, signallingUrl } from './signalling.js'
 import { Eyes } from './consume.js'
 import { rotateJpeg, findFfmpeg } from './decode.js'
 import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -127,13 +128,59 @@ export class Camera {
    *
    * mediad is restarted by the script on every exit path, including a killed one.
    */
+  /**
+   * The board needs a password to stop the vendor camera service, and that password cannot be
+   * written in this file: this package is a git repo that gets pushed, and a credential in a
+   * pushed file is one you have to *change*, not one you can delete. Resolution order:
+   *   1. board.sudoPassword           (DUCK_SUDO_PASSWORD, or the env file above the repo)
+   *   2. the program at board.askpass (DUCK_ASKPASS) -- the same program SSH is fed the login
+   *      password from, so the secret keeps exactly one home
+   *   3. nothing: `sudo -n`, which fails with a readable error instead of typing a password an
+   *      earlier author happened to have left in a source file
+   * The value has to travel to the board inside the command (this ssh transport has no stdin),
+   * so it is base64'd to survive quoting. That keeps it out of every log line and out of the
+   * repository; it does not hide it from a process list on the board, which is a property of an
+   * exec-only transport. The real answer, if that ever matters, is a board sudo password that
+   * is not also somebody's login name.
+   */
+  _sudoPass() {
+    if (this._sudoPassCached !== undefined) return this._sudoPassCached
+    const direct = String(this.cfg['board.sudoPassword'] ?? '').trim()
+    if (direct) { this._sudoPassCached = { value: direct, source: 'board.sudoPassword' }; return this._sudoPassCached }
+    const prog = String(this.cfg['board.askpass'] ?? '').trim()
+    if (prog) {
+      // the askpass file is a shell script, and on a Windows-mounted directory the execute bit
+      // is not trustworthy, so run it through bash rather than exec it directly
+      try {
+        const v = execFileSync('bash', [prog], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+        if (v) { this._sudoPassCached = { value: v, source: 'board.askpass' }; return this._sudoPassCached }
+      } catch (e) {
+        this._sudoPassCached = { value: '', source: `board.askpass failed: ${e?.message ?? e}` }
+        return this._sudoPassCached
+      }
+    }
+    this._sudoPassCached = { value: '', source: 'none' }
+    return this._sudoPassCached
+  }
+
+  /** Wrap a command in sudo without this file ever naming the password. */
+  _sudo(cmd) {
+    const body = `bash -c '${String(cmd).replace(/'/g, "'\\''")}'`
+    const p = this._sudoPass()
+    if (!p.value) return { cmd: `sudo -n ${body}`, source: p.source }
+    const b64 = Buffer.from(`${p.value}\n`, 'utf8').toString('base64')
+    return { cmd: `echo ${b64} | base64 -d | sudo -S -p '' ${body}`, source: p.source }
+  }
+
   async _grabByRestart(req) {
     const t0 = Date.now()
     const out = String(this.cfg['camera.grabOut'] || '/tmp/duck_snap.jpg')
     const w = Number(this.cfg['camera.width'] || 640)
     const h = Number(this.cfg['camera.height'] || 360)
     const q = Number(this.cfg['camera.jpegQuality'] || 80)
-    const sudo = (cmd) => `echo REDACTED-BOARD-LOGIN | sudo -S -p '' bash -c '${cmd.replace(/'/g, "'\\''")}'`
+    // root is genuinely needed here: mediad runs as a vendor systemd service and nothing short
+    // of root can stop it; see ops-log/04 for the same command by hand
+    const sudo = (cmd) => this._sudo(cmd).cmd
     let script
     try {
       script = readFileSync(GRAB_SCRIPT, 'utf8')
@@ -150,8 +197,10 @@ export class Camera {
     const r = await this.board.exec(sudo(`bash /tmp/board_grab.sh ${out} ${w} ${h} ${q}`), { label: 'camera.grab', timeout: 60 })
     if (!r.text.includes('SNAP_OK')) {
       this.lastError = r.text.slice(0, 160)
+      // the password-less path fails in a way that looks like a permissions bug and is not one
+      const hint = this._sudoPass().value ? '' : ' | no sudo password: set DUCK_SUDO_PASSWORD or DUCK_ASKPASS (see ../ENVIRONMENT.md)'
       this.log?.error?.('camera.grab.fail', { exit: r.code, out: r.text.slice(0, 200), ms: Date.now() - t0 })
-      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `grab failed: ${r.text.slice(0, 140) || 'no frame'}` }
+      return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `grab failed: ${r.text.slice(0, 140) || 'no frame'}${hint}` }
     }
     const got = await this.board.bin(`cat ${out}`, { label: 'camera.fetch', timeout: 30 })
     void this.board.exec(sudo(`rm -f ${out}`), { label: 'camera.cleanup' })

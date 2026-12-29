@@ -89,7 +89,7 @@ export function dspArgsFor(values) {
     // The same recipe the resident worker is given. If the shell path carried a subset,
     // the duck's voice would depend on whether a helper process happens to be alive, and
     // no log line would say so.
-    '--url', String(values['tts.url'] ?? 'http://tts-host-redacted:8080'),
+    '--url', String(values['tts.url'] ?? ''),
     '--rate', String(values['tts.rate'] ?? 1),
     '--semitones', String(values['tts.semitones'] ?? 7),
     '--timing', String(values['tts.timing'] ?? 1),

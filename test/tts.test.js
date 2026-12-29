@@ -278,19 +278,29 @@ import { DEFAULTS, validate } from '../src/config.js'
 // own -- see the URL test below for why re-validating a loaded config proves nothing.
 const DEFAULT_VALUES = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, v.def]))
 
+// The address fields are no longer defaults -- they are installation facts and live outside this
+// repository -- so validate() legitimately complains about them on a bare bag. Every test below
+// adds plausible ones so a failure means the knob under test, not four unrelated empty fields.
+const CONNECTED = {
+  'board.host': 'board.test', 'board.user': 'duckling',
+  'tts.url': 'http://tts.test:8080', 'llm.base': 'http://llm.test:6086/v1',
+  'asr.api.url': 'http://asr.test:8080/transcribe',
+}
+const BASE = { ...DEFAULT_VALUES, ...CONNECTED }
+
 test('the duck says the whole answer unless a sentence budget is asked for', () => {
   // The default used to be 3, which silently swallowed the end of every answer. 0 is now the
   // documented "no limit"; a negative value is not a looser limit but a broken one -- it
   // would stop the first sentence of every turn -- so it is reported and reset.
-  const bare = { values: { ...DEFAULT_VALUES } }
+  const bare = { values: { ...BASE } }
   assert.deepEqual(validate(bare), [])
   assert.equal(DEFAULT_VALUES['speak.maxSentences'], 0, 'no sentence budget by default')
-  const neg = { values: { ...DEFAULT_VALUES, 'speak.maxSentences': -1 } }
+  const neg = { values: { ...BASE, 'speak.maxSentences': -1 } }
   const problems = validate(neg)
   assert.equal(problems.length, 1)
   assert.match(problems[0], /speak\.maxSentences -1/)
   assert.equal(neg.values['speak.maxSentences'], 0)
-  const capped = { values: { ...DEFAULT_VALUES, 'speak.maxSentences': 2 } }
+  const capped = { values: { ...BASE, 'speak.maxSentences': 2 } }
   assert.deepEqual(validate(capped), [], 'an explicit budget is still a legal thing to want')
 })
 
@@ -300,7 +310,7 @@ test('the token ceiling is big enough to never bite, and refuse to be tiny', () 
   // is shorter than a normal answer. Keep the parameter, keep it visible, keep it out of the
   // way, and let brain.turn.length_capped catch the case where it is ever reached.
   assert.equal(DEFAULT_VALUES['llm.maxTokens'], 1024)
-  const tiny = { values: { ...DEFAULT_VALUES, 'llm.maxTokens': 8 } }
+  const tiny = { values: { ...BASE, 'llm.maxTokens': 8 } }
   const problems = validate(tiny)
   assert.equal(problems.length, 1)
   assert.match(problems[0], /maxTokens 8/)
@@ -331,7 +341,7 @@ test('a bad speech-service URL is refused, not half-used', () => {
   // validate() is called from inside loadConfig, so feeding it a config that has already
   // been loaded would assert on a second, already-repaired pass and always pass. Build the
   // bag directly: what is under test is validate's own behaviour, once.
-  const cfg = { values: { ...DEFAULT_VALUES, 'tts.url': 'tts-host-redacted:8080' } }
+  const cfg = { values: { ...BASE, 'tts.url': 'tts.test:8080' } }
   const problems = validate(cfg)
   assert.ok(problems.some((p) => /tts\.url/.test(p)), 'expected a tts.url problem')
   assert.equal(cfg.values['tts.url'], DEFAULTS['tts.url'].def)
@@ -341,7 +351,7 @@ test('clarity knobs outside the measured range are clamped with a message', () =
   // vibrato is a moving formant and rasp is added noise: both are intelligibility knobs,
   // and a wild value does not crash anything -- it just makes the duck harder to
   // understand, which is precisely the kind of regression nobody notices in a log.
-  const cfg = { values: { ...DEFAULT_VALUES, 'tts.vibrato': 5000, 'tts.rasp': 0.9, 'tts.rate': 0 } }
+  const cfg = { values: { ...BASE, 'tts.vibrato': 5000, 'tts.rasp': 0.9, 'tts.rate': 0 } }
   const problems = validate(cfg)
   assert.equal(problems.length, 3, problems.join(' | '))
   assert.equal(cfg.values['tts.vibrato'], 20)

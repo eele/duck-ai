@@ -343,7 +343,7 @@ export function makeTtsDaemon(cfg, { board } = {}) {
       // sent per request rather than only as the worker's env so one process can be
       // pointed at a different service without restarting it (and so the log line shows
       // which service answered).
-      url: String(values['tts.url'] || 'http://tts-host-redacted:8080'),
+      url: String(values['tts.url'] ?? ''),
       rate: Number(values['tts.rate'] ?? 1),
       semitones: Number(values['tts.semitones'] ?? 7),
       timing: Number(values['tts.timing'] ?? 1),

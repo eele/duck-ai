@@ -21,10 +21,21 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
  * legacy names the shell scripts already use, so one export works for both.
  */
 export const DEFAULTS = {
-  'board.host': { env: 'DUCK_HOST', def: 'board-host-redacted' },
-  'board.user': { env: 'DUCK_USER', def: 'REDACTED-BOARD-LOGIN' },
+  // No default: this is a tunnel hostname that only resolves for this installation, and the
+  // rule for this repository is that installation facts (addresses, hostnames, credentials)
+  // live in `env/duck.env` one directory up. `doctor` and `validate` say so when it is empty.
+  'board.host': { env: 'DUCK_HOST', def: '' },
+  // No default on purpose. The login name is not a secret by itself, but on this board it
+  // happens to be the same string as the sudo password, and the rule for this repository is
+  // that credentials live outside it (see `env/duck.env`, one directory up). Empty means "set
+  // DUCK_USER"; `doctor` says so rather than letting ssh fail on `ssh @host`.
+  'board.user': { env: 'DUCK_USER', def: '' },
   'board.port': { env: 'DUCK_SSH_PORT', def: 22, kind: 'int' },
   'board.sshPassword': { env: 'DUCK_SSH_PASSWORD', def: '', kind: 'secret' },
+  // The board needs a password for sudo (stopping the vendor camera service). It used to be
+  // typed into src/camera/capture.js, which put it in a pushed file and in git history. It is
+  // read from here or from the askpass program above; nothing in this repository carries it.
+  'board.sudoPassword': { env: 'DUCK_SUDO_PASSWORD', def: '', kind: 'secret' },
   'board.askpass': { env: 'DUCK_ASKPASS', def: '' },
 
   'audio.volume': { env: 'DUCKVOL', def: 0.6, kind: 'float' },
@@ -51,7 +62,10 @@ export const DEFAULTS = {
   // so. Keeping piper as a silent fallback was considered and rejected: the duck's voice
   // would change by itself whenever the network hiccuped, and "which voice said that"
   // stops being answerable from the log.
-  'tts.url': { env: 'DUCK_TTS_URL', def: 'http://tts-host-redacted:8080' },
+  // No default, same rule as board.host: the service address is an installation fact. The
+  // voice has no local fallback (D12), so an empty URL here means a mute duck, and validate()
+  // reports it as a problem instead of quietly substituting an address it no longer knows.
+  'tts.url': { env: 'DUCK_TTS_URL', def: '' },
   // `rate` keeps its piper-era meaning: **larger = slower**. The service's `speed` means
   // the opposite, and the inversion lives in http_tts.rate_to_speed(). Getting this
   // backwards does not error, it just talks at the wrong tempo, which is why the direction
@@ -113,7 +127,9 @@ export const DEFAULTS = {
   // network outage -- and it is also the only backend that can produce partial results,
   // so barge-in on a stop word needs it (see asrHttp.js).
   'asr.backend': { env: 'DUCK_ASR_BACKEND', def: 'http', enum: ['http', 'local'] },
-  'asr.api.url': { env: 'DUCK_ASR_API_URL', def: 'http://asr-host-redacted:8080/transcribe' },
+  // No default: the address of the speech-recognition service is an installation fact, like
+  // board.host. Empty is legal only with asr.backend=local; validate() says so for http.
+  'asr.api.url': { env: 'DUCK_ASR_API_URL', def: '' },
   // auto is right for this duck (it hears both languages and the model is told to
   // decide); zh/en are there because a misdetected language brings the wrong script.
   'asr.api.language': { env: 'DUCK_ASR_API_LANG', def: 'auto', enum: ['auto', 'zh', 'en'] },
@@ -142,7 +158,8 @@ export const DEFAULTS = {
   'vad.minSpeech': { env: 'DUCK_VAD_MINSPEECH', def: 0.1, kind: 'float' },
   'vad.frameMs': { env: 'DUCK_VAD_FRAME_MS', def: 60, kind: 'int' },
 
-  'llm.base': { env: 'DUCK_LLM_BASE', def: 'http://192.0.2.7:6086/v1' },
+  // No default: an IP that only exists on this LAN is an installation fact, not a code default.
+  'llm.base': { env: 'DUCK_LLM_BASE', def: '' },
   'llm.model': { env: 'DUCK_LLM_MODEL', def: 'qwen3.8-flash-next' },
   'llm.key': { env: 'DUCK_LLM_KEY', def: 'EMPTY', kind: 'secret' },
   // Cap on the model's own answer. Not removed, deliberately: with this parameter omitted the
@@ -375,8 +392,24 @@ export function loadConfig(opts = {}) {
     }
   }
 
-  const fileEnv = path.join(HERE, '..', '.env')
-  const dotenv = fs.existsSync(fileEnv) ? parseDotenv(fs.readFileSync(fileEnv, 'utf8')) : {}
+  // Secrets live outside this repository, by rule: the package is pushed to git, and a
+  // credential that has been pushed has to be *changed*, not deleted. Both files are read,
+  // the repo-local `.env` first so a developer can still override; the file the owner actually
+  // fills in is `env/duck.env` one directory above the repo, which is not under git. A search
+  // path rather than a required export is deliberate -- the alternative is that every tool,
+  // test and doctor run in this tree silently loses the board it was working against.
+  const dotenvFiles = [path.join(HERE, '..', '.env'), path.join(HERE, '..', '..', 'env', 'duck.env')]
+  const dotenv = {}
+  const dotenvSource = {}
+  for (const f of dotenvFiles) {
+    if (!fs.existsSync(f)) continue
+    const source = f === dotenvFiles[0] ? '.env' : '.env:duck'
+    for (const [k, v] of Object.entries(parseDotenv(fs.readFileSync(f, 'utf8')))) {
+      // earlier file wins; remember which one, because "where did this value come from" is the
+      // question anybody asks when the board is talking to the wrong duck
+      if (!(k in dotenv)) { dotenv[k] = v; dotenvSource[k] = source }
+    }
+  }
 
   let fileVals = opts.file
   if (!fileVals && fs.existsSync(configFilePath())) {
@@ -396,12 +429,13 @@ export function loadConfig(opts = {}) {
     values[real] = v
     // Keep the exact variable/file key, not just the layer: a wrong volume that
     // says "env:DUCKVOL" is fixable in one second, one that says "env" is not.
-    sources[real] = source === 'env' || source === '.env' ? `${source}:${key}` : source
+    if (source === 'env' || source.startsWith('.env')) sources[real] = `${source}:${key}`
+    else sources[real] = source
     return true
   }
 
   if (fileVals) for (const [k, v] of Object.entries(fileVals)) apply(k, v, 'config.json')
-  for (const [k, v] of Object.entries(dotenv)) apply(k, v, '.env')
+  for (const [k, v] of Object.entries(dotenv)) apply(k, v, dotenvSource[k] ?? '.env')
   for (const [k, v] of Object.entries(env)) apply(k, v, 'env')
 
   const problems = validate({ values })
@@ -415,8 +449,13 @@ export function validate(cfg) {
   // The speech backend has nothing behind it now, so a typo'd URL is not a degraded voice,
   // it is a mute duck. Catch the shape here where the message can say what was wrong.
   if (!/^https?:\/\/[\w.-]+(:\d+)?/.test(String(v['tts.url'] || ''))) {
-    problems.push(`tts.url ${JSON.stringify(v['tts.url'])} is not an http(s)://host[:port] URL; using the default service`)
-    v['tts.url'] = DEFAULTS['tts.url'].def
+    // There is no default to fall back to any more, and there must not be one: the whole point
+    // of D12 is that the duck never changes voice by itself. Empty therefore stays empty and
+    // becomes a loud problem, not a silent address someone else's LAN happens to answer.
+    problems.push(v['tts.url']
+      ? `tts.url ${JSON.stringify(v['tts.url'])} is not an http(s)://host[:port] URL; the duck will be mute`
+      : `tts.url is empty: set DUCK_TTS_URL (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env, not in this repo). The duck will be mute.`)
+    v['tts.url'] = ''
   }
   if (v['tts.rate'] <= 0) {
     problems.push(`tts.rate ${v['tts.rate']} must be > 0 (larger = slower); using 1.0`)
@@ -504,7 +543,23 @@ export function validate(cfg) {
     v['log.file'] = 'off'
   }
   if (!/^https?:\/\//.test(String(v['llm.base']))) {
-    problems.push(`llm.base ${v['llm.base']} is not a URL`)
+    problems.push(String(v['llm.base'])
+      ? `llm.base ${v['llm.base']} is not a URL`
+      : 'llm.base is empty: set DUCK_LLM_BASE (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env). The duck cannot think.')
+  }
+  // The board address used to be a code default, which made "it works on my network" a property
+  // of the source. Now it is an installation fact and an unconfigured tree says so here rather
+  // than ssh failing later with `Could not resolve hostname ""`.
+  if (!String(v['board.host']).trim()) {
+    problems.push('board.host is empty: set DUCK_HOST (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env). Commands that touch the board will fail.')
+  }
+  // The HTTP recogniser is the default engine, so an empty address is not "ASR off", it is
+  // "duck cannot hear" -- same class of failure as the voice, reported the same way.
+  if (String(v['asr.backend']) === 'http' && !String(v['asr.api.url']).trim()) {
+    problems.push('asr.api.url is empty while asr.backend=http: set DUCK_ASR_API_URL (../ENVIRONMENT.md), or use asr.backend=local. The duck cannot hear.')
+  }
+  if (!String(v['board.user']).trim()) {
+    problems.push('board.user is empty: set DUCK_USER (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env). Commands that touch the board will fail.')
   }
   return problems
 }

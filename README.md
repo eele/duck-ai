@@ -15,7 +15,7 @@ installed and usable.
 - The duck tool package next to this repo (`speak/scripts/duckssh.sh`,
   `speak/scripts/run_donald.sh`). Override with `DUCK_PKG_DIR` if it lives
   elsewhere.
-- Board reachable over SSH (`board-host-redacted` by default), LLM endpoint reachable
+- Board reachable over SSH (address in `DUCK_HOST`), LLM endpoint reachable
   from this machine.
 
 No npm dependencies: SSH transport, PNG encoding and UYVY decoding are all
@@ -96,7 +96,7 @@ Two engines are available and one config key picks between them.
 
 | | `asr.backend=http` (default) | `asr.backend=local` |
 | --- | --- | --- |
-| recogniser | `POST http://asr-host-redacted:8080/transcribe` | X-ASR streaming + SenseVoice refine, in this process |
+| recogniser | `POST $DUCK_ASR_API_URL` | X-ASR streaming + SenseVoice refine, in this process |
 | CER on the 10-sentence reference corpus | **3.9 %** | 10.0 % |
 | load on this machine | one 2 MB Silero VAD | 1.4 GB of models |
 | partial results while you talk | none (one-shot endpoint) | yes |
@@ -149,7 +149,7 @@ DUCK_TTS_URL=http://127.0.0.1:8080 node src/index.js start
 
 | Key | Default | Note |
 |---|---|---|
-| `tts.url` | `http://tts-host-redacted:8080` | only engine; no local fallback exists |
+| `tts.url` | set by `DUCK_TTS_URL` | only engine; no local fallback exists |
 | `tts.rate` | `1.0` | larger = slower (service `speed` is its reciprocal) |
 | `tts.semitones` | `7` | the character: rubberband pitch shift with formants |
 | `tts.vibrato` | `20` cents | measured, was 45 - see below |
@@ -189,7 +189,7 @@ already has. `webrtc` is the target: `mediad` offers, we answer, the H.264 depac
 and SDP are verified against the live `mediad`; the media plane has never completed a
 DTLS handshake, because the sandbox this is developed in has no LAN address of its own
 (only `172.17.0.1/31`) to advertise in its ICE candidates. It is not a code bug and it
-needs ~10 minutes on a machine that holds a `192.168.x` address to settle.
+needs ~10 minutes on a machine that holds a LAN address of its own to settle.
 
 Manual run, from a shell in the repo:
 
@@ -311,7 +311,7 @@ The knobs that matter most:
   paths gives byte-identical output. If the worker will not start, every sentence falls back
   to `run_donald.sh` and after three failed starts the resident path switches itself off.
   Synthesis itself is one HTTP round trip either way, so the worker no longer holds a model.
-- `DUCK_TTS_URL` (`http://tts-host-redacted:8080`) - the speech service, and the **only**
+- `DUCK_TTS_URL` - the speech service, and the **only**
   speech engine. There is no local model behind it: unreachable service = every sentence
   fails with the service's own error, and `doctor` reports FAIL rather than WARN, because
   "degraded voice" would be a lie about a mute duck.

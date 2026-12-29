@@ -7,7 +7,9 @@ import { parseListenTokens } from '../src/listen/args.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import zlib from 'node:zlib'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { parseDotenv, loadConfig, redacted, DEFAULTS, SECRET_RE } from '../src/config.js'
 import { Logger, sanitize } from '../src/log.js'
 import { uyvyToRgb, resizeRgb, rgbToPng } from '../src/camera/codec.js'
@@ -125,7 +127,7 @@ test('png encoder produces a readable header with the right size', () => {
 })
 
 // --- camera backends -------------------------------------------------------
-const stubCfg = (backend) => ({ values: valuesOf({ 'camera.backend': backend }), log: undefined })
+const stubCfg = (backend, over = {}) => ({ values: valuesOf({ 'camera.backend': backend, ...over }), log: undefined })
 
 test('camera backend off says so instead of inventing a frame', async () => {
   const cam = new Camera(stubCfg('off'), null)
@@ -193,7 +195,40 @@ test('camera backend grab stages the board script and never touches mediad twice
   const push = board.calls.find((c) => c.label === 'camera.push')
   assert.ok(push, 'the script is pushed by content, since a board-only copy drifts silently')
   assert.match(push.cmd, /base64 -d > \/tmp\/board_grab\.sh/)
-  assert.match(board.calls.find((c) => c.label === 'camera.grab').cmd, /sudo -S/, 'root is needed to stop a vendor service')
+  assert.match(board.calls.find((c) => c.label === 'camera.grab').cmd, /sudo (-S|-n)/, 'root is needed to stop a vendor service')
+})
+
+test('the sudo password comes from config, never from this repository', async () => {
+  const PASS = 'a-password-that-is-not-in-the-repo'
+  const board = fakeGrabBoard()
+  const cam = new Camera(stubCfg('grab', { 'board.sudoPassword': PASS }), board)
+  await cam.grab({})
+  const cmd = board.calls.find((c) => c.label === 'camera.grab').cmd
+  assert.match(cmd, /sudo -S/, 'with a password it must be typed, not skipped')
+  assert.ok(!cmd.includes(PASS), 'the password must never appear in the command, the log, or the repo')
+  const b64 = cmd.match(/echo (\S+) \| base64 -d/)[1]
+  assert.equal(Buffer.from(b64, 'base64').toString('utf8').trim(), PASS, 'base64 only, to survive quoting')
+})
+
+test('no password at all fails as sudo -n and names the two places to set it', async () => {
+  const board = fakeGrabBoard()
+  const cam = new Camera(stubCfg('grab', { 'board.sudoPassword': '', 'board.askpass': '' }), board)
+  const r = await cam.grab({})
+  assert.equal(r.ok, false)
+  assert.match(board.calls.find((c) => c.label === 'camera.grab').cmd, /sudo -n/, 'batch mode: fail loudly instead of typing nothing')
+  assert.match(r.reason, /DUCK_SUDO_PASSWORD/, 'the fix has to be in the error, not in a doc nobody opens')
+})
+
+test('askpass is read from a file outside the repo, not exec-bit trusted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'duckask-'))
+  const prog = join(dir, 'askpass.sh')
+  writeFileSync(prog, '#!/bin/sh\necho from-askpass\n', { mode: 0o600 })
+  const board = fakeGrabBoard()
+  const cam = new Camera(stubCfg('grab', { 'board.sudoPassword': '', 'board.askpass': prog }), board)
+  await cam.grab({})
+  const cmd = board.calls.find((c) => c.label === 'camera.grab').cmd
+  assert.match(cmd, /base64 -d \| sudo -S/, 'the askpass program supplies the password')
+  assert.equal(Buffer.from(cmd.match(/echo (\S+) \| base64/)[1], 'base64').toString('utf8').trim(), 'from-askpass')
 })
 
 test('grab result becomes a cached image and does not re-enter the board', async () => {

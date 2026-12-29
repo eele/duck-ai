@@ -18,6 +18,7 @@ const OFFER = fs.readFileSync(path.join(HERE, 'fixtures', 'mediad-offer.sdp'), '
 
 const PRODUCER = { id: 'de308f20-f99f-4577-aa03-dcb73f3bee7a', meta: { api_version: '17', name: 'duck-a237', release: '0.23.2', serial: '21899528ee344219' } }
 
+// RFC 5737 TEST-NET-1: a routable-looking LAN address that is nobody's machine.
 const LAN_ICE = 'candidate:4 1 UDP 2015363583 192.0.2.77 41504 typ host'
 const LOOP_ICE = 'candidate:1 1 UDP 2015363327 127.0.0.1 56384 typ host'
 
@@ -49,7 +50,7 @@ const clientWith = (script, opts = {}) => {
 test('url is plain ws on 8443, never wss', () => {
   assert.equal(DEFAULT_SIGNAL_PORT, 8443)
   assert.equal(signallingUrl('192.0.2.77'), 'ws://192.0.2.77:8443')
-  assert.doesNotMatch(signallingUrl('board-host-redacted'), /^wss:/, 'wss yields no answer from mediad and reads like a dead port')
+  assert.doesNotMatch(signallingUrl('board.test'), /^wss:/, 'wss yields no answer from mediad and reads like a dead port')
 })
 
 test('the offer parses: H264 on 96 with red/ulpfec/rtx alongside it', () => {
