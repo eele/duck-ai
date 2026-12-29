@@ -235,7 +235,15 @@ export class VoiceLoop {
     this._heard = ''
     const decision = turnDecision(p?.text, this.aliases)
     if (decision.kind === 'ignore') {
-      this.log?.debug?.('loop.ignore', { reason: decision.reason })
+      // Info, with the text. This is the line that separates 「the microphone was deaf」 from
+      // 「the recogniser heard a noise」 from 「you said something with no content in it」, and at
+      // debug with no text it separated nothing: every one of those three leaves the same
+      // empty-looking trace, and the duck's behaviour from the outside is identical.
+      this.log?.info?.('loop.ignore', {
+        reason: decision.reason,
+        heard: String(p?.text ?? '').slice(0, 40),
+        audio_s: p?.audioS ?? -1,
+      })
       return decision
     }
     if (decision.kind === 'stop') {
@@ -315,6 +323,10 @@ export class VoiceLoop {
     const horizon = this.now() - Math.max(this.echoWindowMs, 30000)
     this._spoken = this._spoken.filter((s) => s.at >= horizon).slice(-80)
     this.log?.info?.('loop.turn', {
+      // What was actually heard. `chars` alone made 「the duck answered the wrong question」
+      // undiagnosable: 6 characters tells you nothing about whether the microphone, the
+      // recogniser or the model is the one that lied.
+      text: turn.text.slice(0, 60),
       ttfa_ms: turn.ttfaMs,
       sentences: turn.sentences,
       gen_ms: turn.genMs,

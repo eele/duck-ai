@@ -372,3 +372,25 @@ console.log('loop ok')
 }
 assert.equal(turnDecision('嗯').kind, 'answer', 'a single real character is still speech')
 assert.equal(turnDecision('闭嘴').kind, 'stop')
+
+// what the duck thought it heard, in the log. `chars: 6` cannot distinguish a deaf
+// microphone from a recogniser hearing a noise from the model answering the wrong thing,
+// and those three look identical from the outside.
+{
+  const infos = []
+  const log = { info: (ev, f) => infos.push([ev, f]), warn() {}, debug() {}, error() {} }
+  const asr = new FakeAsr()
+  const speaker = new FakeSpeaker()
+  const brain = new FakeBrain({ speaker })
+  const loop = new VoiceLoop({ asr, speaker, brain, log, barge: false, now })
+  await loop.handleFinal({ text: '。', audioS: 1.4 })
+  const ign = infos.find(([ev]) => ev === 'loop.ignore')
+  assert.ok(ign, 'a discarded recognition leaves a line at info level, not debug')
+  assert.equal(ign[1].reason, 'content_free')
+  assert.equal(ign[1].heard, '。', 'what came out of the recogniser, even when it was thrown away')
+  assert.equal(ign[1].audio_s, 1.4)
+
+  await loop.handleFinal({ text: '今天几点了', audioS: 1.1 })
+  const turnLine = infos.find(([ev]) => ev === 'loop.turn')
+  assert.equal(turnLine[1].text, '今天几点了', 'an answered turn carries the text it answered')
+}

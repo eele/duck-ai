@@ -337,6 +337,14 @@ export class Capture {
  * a -30 dBFS noise floor (2.7x) -- neither VAD nor the recogniser can work with that.
  * The fallback stays wired because a headset is a shared device: it walks off to a
  * phone without asking, and then the board's own mic is all there is.
+ *
+ * The ordering has one failure mode the plan cannot see, and it is the common one: a
+ * headset node that exists but hears nothing. Existence is the only thing resolveSource
+ * can test, and a muted-by-in-ear-detection or degraded-SCO source passes that test while
+ * delivering numbers indistinguishable from silence. So the plan does not try to be smart
+ * about it; probeSource measures whatever the plan picked, and mic_level --selftest puts a
+ * known signal in the room. `start onboard` is the answer when the headset is not being
+ * worn -- measured 2026-12-29, the board mic transcribed the duck's own sentence verbatim.
  */
 export function sourcePlan(input) {
   const mode = String(input ?? 'auto').toLowerCase()
@@ -346,6 +354,72 @@ export function sourcePlan(input) {
 }
 
 export const SOURCE_COMMANDS = { bt: BT_SOURCE_QUERY, onboard: SOURCE_QUERY }
+
+/**
+ * Amplitude of captured s16le mono PCM. Pure, because "is the microphone alive" is the
+ * single question this project has been unable to answer from its own logs, and the answer
+ * must not depend on a board, an SSH session or a model being present.
+ *
+ * `voiced` counts samples over 1500 (about -36 dBFS), the same threshold tools/mic_level.mjs
+ * has always used, so numbers stay comparable with the measurements in ops-log.
+ */
+export function pcmLevel(buf) {
+  const n = Math.floor(buf.length / 2)
+  if (!n) return { samples: 0, rms: 0, peak: 0, voiced: 0, voicedPct: 0, seconds: 0 }
+  let sum = 0
+  let peak = 0
+  let voiced = 0
+  for (let i = 0; i < n; i++) {
+    const v = buf.readInt16LE(i * 2)
+    const a = Math.abs(v)
+    sum += v * v
+    if (a > peak) peak = a
+    if (a > 1500) voiced++
+  }
+  return {
+    samples: n,
+    seconds: n / 16000,
+    rms: Math.sqrt(sum / n),
+    peak,
+    voiced,
+    voicedPct: (100 * voiced) / n,
+  }
+}
+
+/**
+ * Capture a couple of seconds from a resolved source and measure it.
+ *
+ * This exists because `pw-record` exiting 0 says nothing about whether anything is being
+ * heard. A headset link that has quietly gone deaf -- earbuds on a desk, in-ear detection
+ * muted, SCO degraded -- keeps the PipeWire input node alive, so resolveSource is happy, the
+ * loop is happy, and the duck answers 「听不到」 to everything. Measured on this duck, same
+ * minute, same room: headset node rms 150 / voiced 0.19%, onboard while the duck spoke
+ * rms 7814 / voiced 46%, and the recognizer returned the sentence verbatim off the latter.
+ *
+ * Deliberately no verdict here: two seconds of a quiet room is low on a healthy microphone
+ * too. The numbers are what belongs in the log; the verdict needs a known signal in the
+ * room, which is what --selftest supplies by having the duck say something.
+ */
+export async function probeSource(board, src, { secs = 2, log } = {}) {
+  const child = board.stream(recordCommand(src), { label: 'mic-probe' })
+  const chunks = []
+  child.stdout?.on?.('data', (b) => chunks.push(b))
+  child.stderr?.on?.('data', () => {})
+  await new Promise((r) => setTimeout(r, secs * 1000))
+  // Measure from what arrived, then tear down: killing the local ssh does not guarantee the
+  // remote pw-record notices, and awaiting close unconditionally is how this hung before.
+  child.kill?.('SIGTERM')
+  await Promise.race([
+    // No `on` at all (a fake board) leaves this pending, which is fine: the timeout wins.
+    new Promise((r) => child.on?.('close', r)),
+    new Promise((r) => setTimeout(r, 2000)),
+  ])
+  const buf = Buffer.concat(chunks)
+  const level = pcmLevel(buf)
+  const out = { ok: level.samples > 0, bytes: buf.length, ...level }
+  log?.info?.('mic.probe', { src, secs, bytes: out.bytes, rms: +out.rms.toFixed(1), peak: out.peak, voiced_pct: +out.voicedPct.toFixed(2) })
+  return out
+}
 
 /**
  * Resolve a recording source on the board, trying the plan in order.

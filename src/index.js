@@ -23,7 +23,7 @@ import { makeSpeaker } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
-import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource, SOURCE_COMMANDS } from './listen/asr.js'
+import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource, SOURCE_COMMANDS, probeSource } from './listen/asr.js'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
 import { findVadScript } from './listen/vadWorker.js'
@@ -364,6 +364,28 @@ async function main(argv) {
           return 5
         }
       }
+      // Measure the microphone we just chose, before the first question depends on it. Two
+      // numbers on one line is the difference between a 30-second answer and another evening:
+      // a deaf headset source looks exactly like a connected one everywhere else in the log.
+      // No verdict here -- two seconds of a quiet room is quiet on a healthy mic too; the
+      // verdict needs a known signal, which is `tools/mic_level.mjs --selftest`.
+      const probe = await probeSource(board, src, { secs: 2, log })
+      const micName = foundSrc.kind === 'bt' ? '耳机麦' : '板载麦'
+      if (!probe.ok) {
+        log.error('mic.probe', {
+          src,
+          bytes: probe.bytes,
+          hint: '2 秒内一个样本都没收到：pw-record 起不来 / 节点被占 / SSH 断。这不是“安静”，是没采到',
+        })
+        process.stdout.write(`🎤 ${micName} 采集完全没起来（bytes=0）——不是安静，是没采到。试 node src/index.js start onboard\n`)
+        await keep?.stop?.().catch(() => {})
+        return 6
+      }
+      process.stdout.write(
+        `🎤 ${micName} ${src}\n` +
+          `   2s 底噪：rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
+          (foundSrc.kind === 'bt' ? '   ← 想确认它真在听：node tools/mic_level.mjs --selftest；耳机没戴就 start onboard\n' : '\n'),
+      )
       const speaker = makeSpeaker(cfg, board, log)
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const asr = makeAsr({ cfg, log })
