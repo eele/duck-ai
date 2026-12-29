@@ -278,6 +278,35 @@ import { DEFAULTS, validate } from '../src/config.js'
 // own -- see the URL test below for why re-validating a loaded config proves nothing.
 const DEFAULT_VALUES = Object.fromEntries(Object.entries(DEFAULTS).map(([k, v]) => [k, v.def]))
 
+test('the duck says the whole answer unless a sentence budget is asked for', () => {
+  // The default used to be 3, which silently swallowed the end of every answer. 0 is now the
+  // documented "no limit"; a negative value is not a looser limit but a broken one -- it
+  // would stop the first sentence of every turn -- so it is reported and reset.
+  const bare = { values: { ...DEFAULT_VALUES } }
+  assert.deepEqual(validate(bare), [])
+  assert.equal(DEFAULT_VALUES['speak.maxSentences'], 0, 'no sentence budget by default')
+  const neg = { values: { ...DEFAULT_VALUES, 'speak.maxSentences': -1 } }
+  const problems = validate(neg)
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /speak\.maxSentences -1/)
+  assert.equal(neg.values['speak.maxSentences'], 0)
+  const capped = { values: { ...DEFAULT_VALUES, 'speak.maxSentences': 2 } }
+  assert.deepEqual(validate(capped), [], 'an explicit budget is still a legal thing to want')
+})
+
+test('the token ceiling is big enough to never bite, and refuse to be tiny', () => {
+  // Omitting max_tokens does not mean "unlimited": the endpoint applies its own small default
+  // and nothing anywhere says so. 96 was the old value -- about sixty Chinese characters, which
+  // is shorter than a normal answer. Keep the parameter, keep it visible, keep it out of the
+  // way, and let brain.turn.length_capped catch the case where it is ever reached.
+  assert.equal(DEFAULT_VALUES['llm.maxTokens'], 1024)
+  const tiny = { values: { ...DEFAULT_VALUES, 'llm.maxTokens': 8 } }
+  const problems = validate(tiny)
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /maxTokens 8/)
+  assert.equal(tiny.values['llm.maxTokens'], 1024)
+})
+
 test('the shell path carries the whole voice recipe, not a subset', () => {
   // Every parameter the resident worker can receive must also reach run_donald.sh, or the
   // duck's voice depends on whether a helper process happens to be alive. This assertion

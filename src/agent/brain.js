@@ -237,6 +237,10 @@ export class DuckBrain {
     this.turns = 0
     /** Turns cut short by the sentence budget (see speak.maxSentences). */
     this.cappedTurns = 0
+    /** Turns the endpoint itself stopped for running out of tokens (see llm.maxTokens). */
+    this.lengthCapped = 0
+    /** Why the last turn stopped: 'stop' | 'length' | 'aborted' | 'error' | ''. */
+    this.stopReason = ''
     /** F5: the language of the question being answered, set per turn in say(). */
     this.answerLang = 'zh'
     /** Answers that came back in the wrong language. A count, not a fix. */
@@ -346,6 +350,24 @@ export class DuckBrain {
       }
       return
     }
+    if (event?.type === 'message_end') {
+      // Nested here, not inside message_update above: an event that never arrives cannot
+      // report anything, and this one arrives once per turn at the end.
+      // The endpoint reports *why* it stopped. Without this, running into llm.maxTokens looks
+      // exactly like a model that had finished talking, and the report that arrives is "the
+      // duck answers in fragments".
+      const sr = event.message?.stopReason
+      if (sr) this.stopReason = sr
+      if (sr === 'length') {
+        this.lengthCapped++
+        this.log?.warn?.('brain.turn.length_capped', {
+          turn: this.turnSeq,
+          chars: this.rawOut.length,
+          max_tokens: Number(this.values['llm.maxTokens']),
+          hint: 'answer was cut off by max_tokens; raise DUCK_LLM_MAX_TOKENS',
+        })
+      }
+    }
     if (event?.type === 'turn_end' || event?.type === 'agent_end') {
       // Nothing to do: prompt() resolving is the completion signal, and the
       // sentence stream is flushed there, not here, so ordering stays sane.
@@ -369,6 +391,7 @@ export class DuckBrain {
     this.turnTiming = { t0, firstDeltaMs: -1, firstSentenceMs: -1 }
     this.rawOut = ''
     this.rawThink = ''
+    this.stopReason = ''
     this.turnSeq++
     this.turns++
     // F5: which language the person used decides which language we answer in, and the
@@ -386,11 +409,8 @@ export class DuckBrain {
       maxChars: Number(this.values['speak.maxChars'] ?? 40),
       log: this.log,
       onSentence: (s) => {
-        // Past the cap the sentence is dropped rather than spoken, and generation is
-        // aborted. The persona asks for at most three sentences; the model ignores it,
-        // and one measured turn produced eleven chunks -- about fifty seconds of duck
-        // answering a two-character mis-hearing. A spoken conversation needs a limit
-        // that does not depend on the model behaving.
+        // When a budget is configured, the over-budget sentence is dropped and generation is
+        // aborted. With the default (0) nothing is dropped: the duck reads the whole answer.
         if (this._capped || this._halted) return
         sentences.push(s)
         if (this.turnTiming && this.turnTiming.firstSentenceMs < 0) {
@@ -401,7 +421,7 @@ export class DuckBrain {
           this.speaker.start() // overlap: play while the rest is still being thought
           this.speaker.enqueue(s)
         }
-        if (speak && sentences.length >= maxSentences) {
+        if (speak && maxSentences > 0 && sentences.length >= maxSentences) {
           this._capped = true
           this.cappedTurns++
           this.log?.info?.('brain.turn.capped', { turn: this.turnSeq, cap: maxSentences })
@@ -416,13 +436,16 @@ export class DuckBrain {
       },
     })
     const startedAt = Date.now()
-    const maxSentences = Math.max(1, Number(this.values['speak.maxSentences'] ?? 3))
+    const maxSentences = Math.max(0, Number(this.values['speak.maxSentences'] ?? 0))
     this._capped = false
     // A halt belongs to the turn that was interrupted; the next turn starts clean, and
     // the speaker has to be told the same thing or it keeps refusing the new sentences.
     this._halted = false
     this.speaker.beginTurn?.()
-    this.log?.req?.('brain.turn', { turn: this.turnSeq, chars: String(userText ?? '').length, speak, cap: maxSentences })
+    this.log?.req?.('brain.turn', {
+      turn: this.turnSeq, chars: String(userText ?? '').length, speak,
+      cap: maxSentences > 0 ? maxSentences : 'none',
+    })
     try {
       // The look happens before the question is asked, because "what do you see?" has
       // exactly one honest answer and it is not in the text.
@@ -500,13 +523,23 @@ export class DuckBrain {
     if (this.values['llm.logOutput'] !== false) {
       const maxChars = Number(this.values['llm.logMaxChars'] ?? 600)
       const body = []
+      // Not clipped. `llm.logMaxChars` exists to keep the *input* transcript (persona, hints,
+      // stale turns) from flooding the console; the answer is the thing a person opens the
+      // log to read, and cutting it at 600 chars is how you lose the end of every explanation.
       if (this.rawThink.trim()) body.push(`thinking: ${clip(this.rawThink, maxChars)}`)
-      body.push(clip(this.rawOut, maxChars))
+      body.push(this.rawOut)
+      // `chars` counts visible characters, not wire bytes: the answer arrives with newlines
+      // between sentences and the speaker joins them away, so a raw comparison showed
+      // "chars=152 spoken=145" on a turn where nothing was lost. A log field that looks like
+      // truncation on a healthy turn is worse than no field.
+      const visible = this.rawOut.replace(/\s+/g, '').length
       this.log?.res?.('llm.out', {
         turn: this.turnSeq,
-        chars: this.rawOut.length,
-        spoken: this.lastText.length,
+        chars: visible,
+        spoken: this.lastText.replace(/\s+/g, '').length,
+        raw_chars: this.rawOut.length,
         thinking_chars: this.rawThink.length,
+        stop: this.stopReason || '?',
       }, { raw: body.join('\n') })
     }
     let spokenMs = -1

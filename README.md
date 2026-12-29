@@ -254,7 +254,7 @@ The console is the only log sink (D: F14), so both sides of every model call are
     │ system: [186B collapsed, llm.logSystem=1 prints it]
     │ system: [366B collapsed, llm.logSystem=1 prints it]
     │ user: 看看你眼前有什么 [image/jpeg ~29361B, not printed]
-◀ llm.out  turn=1 chars=29 spoken=27 thinking_chars=0
+◀ llm.out  turn=1 chars=27 spoken=27 raw_chars=29 thinking_chars=0 stop=stop
     │ 我是靓仔，一只机器鸭。
     │ 你可以叫我 guy。
     │ 有啥想聊的？
@@ -269,10 +269,27 @@ Three rules, all of them there to keep it readable long enough to be used:
   them). They are re-sent every turn; identical walls of text every turn are noise.
 * **Long text is clipped with the remainder counted** (`…+612chars`), never silently.
 
-`llm.out` reports `chars` (what came down the wire) and `spoken` (what reached the speaker): a gap
-between them is `speak.maxSentences` doing its job, which is the first thing to look at when the
-duck "answered half a sentence and stopped". `thinking_chars` is normally 0 because this endpoint
-runs with thinking switched off for latency; a non-zero value means the endpoint ignored the flag.
+`llm.out` reports `chars` and `spoken` as **visible** characters (whitespace removed) precisely so
+they can be compared: equal means nothing was lost, a gap means content did not reach the speaker.
+The answer itself is printed in full -- `llm.logMaxChars` clips the *input* transcript only.
+
+### Nothing is held back, and the one limit that stays is loud
+
+By default the duck says the entire answer. Two limits used to prevent that and neither is
+invisible any more:
+
+* **`speak.maxSentences` defaults to 0 = no limit.** It used to be 3, which quietly swallowed the
+  end of every answer; the reason it existed is real (the persona politely asks for three and the
+  model ignores them -- one measured turn produced thirteen chunks, ~50 s of duck answering a
+  two-character mis-hearing), so the mechanism stays and `DUCK_SPEAK_MAX_SENTENCES=3` still works.
+  The persona's own 「一次不超过三句」 was removed with it: a limit that lives only in a prompt
+  truncates answers without leaving a trace in any log.
+* **`llm.maxTokens` is 1024, not removed.** Omitting the parameter does not mean unlimited: the
+  endpoint applies *its* small default and nothing here can see it. 96 (the old value) was about
+  sixty Chinese characters -- shorter than a normal answer. If the ceiling is ever hit, the stop
+  reason is printed every turn (`stop=length`) and `brain.turn.length_capped` warns, because a
+  truncation that looks like a finished answer becomes a bug report about the duck answering in
+  fragments.
 
 ## Configuration
 

@@ -247,7 +247,10 @@ test('chat body uses max_tokens and turns reasoning off explicitly', async () =>
     const llm = new LlmClient({ values: valuesOf({ 'llm.reasoning': 'none' }) })
     const r = await llm.chat([{ role: 'user', content: 'hi' }], { images: ['AAAA'] })
     assert.equal(r.text, '嘎')
-    assert.equal(seen.body.max_tokens, 96)
+    // Read from the schema rather than written as a literal: this number is a product
+    // decision (96 truncated ordinary answers), and a test that repeats an old default is a
+    // test that fails the moment somebody fixes it.
+    assert.equal(seen.body.max_tokens, DEFAULTS['llm.maxTokens'].def)
     assert.equal(seen.body.max_completion_tokens, undefined, 'endpoint rejects the newer parameter name')
     assert.equal(seen.body.reasoning_effort, null)
     assert.equal(seen.body.stream, false)

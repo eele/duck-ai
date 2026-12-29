@@ -145,7 +145,13 @@ export const DEFAULTS = {
   'llm.base': { env: 'DUCK_LLM_BASE', def: 'http://192.0.2.7:6086/v1' },
   'llm.model': { env: 'DUCK_LLM_MODEL', def: 'qwen3.8-flash-next' },
   'llm.key': { env: 'DUCK_LLM_KEY', def: 'EMPTY', kind: 'secret' },
-  'llm.maxTokens': { env: 'DUCK_LLM_MAX_TOKENS', def: 96, kind: 'int' },
+  // Cap on the model's own answer. Not removed, deliberately: with this parameter omitted the
+  // endpoint applies *its* default, which is small and not visible from here -- an invisible
+  // limit is worse than a visible one. 96 (the old default) was ~60 Chinese characters, which
+  // cut ordinary answers off mid-sentence; 1024 is roughly 800 汉字, far past anything the duck
+  // should say out loud. And if it is ever reached, `brain.turn.length_capped` says so: see
+  // _onEvent.
+  'llm.maxTokens': { env: 'DUCK_LLM_MAX_TOKENS', def: 1024, kind: 'int' },
   'llm.temperature': { env: 'DUCK_LLM_TEMPERATURE', def: 0.3, kind: 'float' },
   'llm.reasoning': { env: 'DUCK_LLM_REASONING', def: 'none' },
   'llm.timeout': { env: 'DUCK_LLM_TIMEOUT', def: 20, kind: 'float' },
@@ -207,9 +213,13 @@ export const DEFAULTS = {
   'speak.firstMin': { env: 'DUCK_SPEAK_FIRST_MIN', def: 8, kind: 'int' },
   'speak.commaMin': { env: 'DUCK_SPEAK_COMMA_MIN', def: 12, kind: 'int' },
   'speak.maxChars': { env: 'DUCK_SPEAK_MAX_CHARS', def: 40, kind: 'int' },
-  // Hard per-turn sentence budget. The persona politely asks for <=3 and the model
-  // ignores it; a person waiting for a reply needs a ceiling that holds regardless.
-  'speak.maxSentences': { env: 'DUCK_SPEAK_MAX_SENTENCES', def: 3, kind: 'int' },
+  // Per-turn sentence budget. **0 (the default) = no limit**: the duck says everything the
+  // model wrote, nothing is cut. The mechanism stays because the reason it was built is
+  // measured fact -- the persona politely asked for <=3, the model ignored it, and one turn
+  // produced eleven chunks (~50 s of duck answering a two-character mis-hearing). If that
+  // starts hurting, set DUCK_SPEAK_MAX_SENTENCES again; it still works, it just no longer
+  // defaults to swallowing two thirds of every answer.
+  'speak.maxSentences': { env: 'DUCK_SPEAK_MAX_SENTENCES', def: 0, kind: 'int' },
 
   'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'off' },
   'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },
@@ -430,10 +440,22 @@ export function validate(cfg) {
     v['vision.topicMs'] = 45000
   }
   // A log line that prints nothing is worse than no log line, and one that prints a megabyte
-  // hides everything else: both ends get a complaint.
+  // hides everything else: both ends get a complaint. Applies to the llm.in transcript only --
+  // llm.out prints the answer in full, since reading it is the reason it is logged.
   if (v['llm.logMaxChars'] < 40 || v['llm.logMaxChars'] > 20000) {
     problems.push(`llm.logMaxChars ${v['llm.logMaxChars']} outside 40..20000; using 600`)
     v['llm.logMaxChars'] = 600
+  }
+  // "no limit" is 0; a negative budget would stop the first sentence of every turn.
+  if (v['speak.maxSentences'] < 0) {
+    problems.push(`speak.maxSentences ${v['speak.maxSentences']} negative; using 0 (no limit)`)
+    v['speak.maxSentences'] = 0
+  }
+  // 0/absurdly small here means "whatever the server feels like", which is the invisible
+  // truncation this whole change is about removing.
+  if (v['llm.maxTokens'] < 32) {
+    problems.push(`llm.maxTokens ${v['llm.maxTokens']} is below 32 and would truncate answers invisibly; using 1024`)
+    v['llm.maxTokens'] = 1024
   }
   if (v['tts.vibrato'] < 0 || v['tts.vibrato'] > 120) {
     problems.push(`tts.vibrato ${v['tts.vibrato']} cents outside 0..120; using 20`)

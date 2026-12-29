@@ -149,7 +149,32 @@ test('persona forbids the words that would break the illusion', () => {
   assert.match(PERSONA, /永远不说"摄像头"/)
   assert.match(PERSONA, /我的眼睛/)
   assert.match(PERSONA, /眼睛不通/)
-  assert.match(PERSONA, /不超过三句/)
+})
+
+test('an endpoint that runs out of tokens says so on the console', async () => {
+  // The other truncation, the one we do not control: llm.maxTokens. Raising the default from
+  // 96 to 1024 makes it rare, but rare-and-silent is still a bug report waiting to happen, so
+  // the stop reason is printed every turn and a 'length' stop is a warning.
+  const { brain, logs } = fakeBrain('半句话说到一半', { stopReason: 'length' })
+  await brain.say('说长一点', { speak: false })
+  const w = logs.find((l) => l.ev === 'brain.turn.length_capped')
+  assert.ok(w, 'a length stop must be reported, not mistaken for a finished answer')
+  assert.equal(w.fields.max_tokens, 256, 'the warning quotes the configured ceiling, whatever it is')
+  assert.equal(brain.lengthCapped, 1)
+  assert.equal(logs.find((l) => l.ev === 'llm.out').fields.stop, 'length')
+  const clean = fakeBrain('说完了。')
+  await clean.brain.say('随便', { speak: false })
+  assert.equal(clean.logs.find((l) => l.ev === 'llm.out').fields.stop, 'stop')
+  assert.equal(clean.brain.lengthCapped, 0)
+})
+
+test('the persona carries no length budget of its own', () => {
+  // The persona used to say 「一次不超过三句」. With the code-side budget off by default, that
+  // line would have been the only thing left truncating answers -- and a truncation caused by
+  // a sentence in a prompt leaves nothing in any log.
+  assert.doesNotMatch(PERSONA, /不超过[一二三四五六七八九十\d]+句/)
+  assert.match(PERSONA, /该说多少就说多少/)
+  assert.match(PERSONA, /不要用 markdown/, 'the format rules stay: they protect synthesis, not length')
 })
 
 test('duckify covers both languages and collapses its own doubling', () => {
@@ -563,6 +588,8 @@ function fakeBrain(text, opts = {}) {
         prompts.push(p)
         if (opts.thinking) brain._onEvent({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: opts.thinking } })
         for (const ch of text) brain._onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: ch } })
+        // The endpoint says why it stopped; 'length' means our token ceiling cut it off.
+        brain._onEvent({ type: 'message_end', message: { role: 'assistant', stopReason: opts.stopReason ?? 'stop' } })
         brain._onEvent({ type: 'turn_end' })
       },
     },
@@ -809,6 +836,21 @@ test('the answer reaches the console in full, including what the sentence budget
   await uncapped.brain.say('讲四句', { speak: true })
   const full = uncapped.logs.find((l) => l.ev === 'llm.out')
   assert.equal(full.fields.spoken, 16, 'with room to speak all four, chars and spoken agree')
+})
+
+test('by default nothing is held back: the duck says every sentence it wrote', async () => {
+  // This is the product decision, not an implementation detail: the user asked for the whole
+  // answer out loud. Pinning it because the old default (3) quietly swallowed two thirds of
+  // every answer, and "the duck stopped mid-sentence" looked like a synthesis bug.
+  const answer = '第一句。第二句。第三句。第四句。第五句。第六句。'
+  const { brain, spoken, logs } = fakeBrain(answer, { values: { 'speak.maxChars': 40 } })
+  await brain.say('讲六句', { speak: true })
+  assert.equal(spoken.filter((s) => s !== '__stopAll__').join(''), answer, 'six sentences in, six sentences to the speaker')
+  assert.equal(brain.cappedTurns, 0, 'no turn was reported as capped')
+  assert.ok(!logs.some((l) => l.ev === 'brain.turn.capped'), 'and nothing said so behind the scenes')
+  const out = logs.find((l) => l.ev === 'llm.out')
+  assert.equal(out.fields.chars, out.fields.spoken, 'the log itself must show nothing was lost')
+  assert.equal(brain.lastText, answer)
 })
 
 test('a thinking block is logged too, since the user asked for the reasoning', async () => {
