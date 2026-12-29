@@ -19,6 +19,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseDotenv } from '../src/config.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = join(HERE, '..')
@@ -33,16 +34,25 @@ function trackedFiles() {
   }
 }
 
+// This file quotes the shapes it forbids (an example of the mistake is how you explain the
+// rule), so it is excluded from its own text scan. Everything else in the repository is read.
+const SELF = 'test/secrets.test.js'
+
 /**
- * The real credential, read from where it is allowed to live. Two sources, both outside the
- * repository; if neither is present this machine simply has no duck password to leak.
+ * The real credential, read from where it is allowed to live. Three sources, all outside the
+ * repository: the process environment, and the two paths the env file above the repo names. The
+ * file is parsed rather than imported as config because a broken config module must not be able
+ * to make this check quietly disappear.
  */
 function realSecrets() {
   const out = []
-  const envPass = String(process.env.DUCK_SUDO_PASSWORD ?? process.env.DUCK_SSH_PASSWORD ?? '').trim()
+  const above = existsSync(join(REPO, '..', 'env', 'duck.env'))
+    ? parseDotenv(readFileSync(join(REPO, '..', 'env', 'duck.env'), 'utf8')) : {}
+  const pick = (k) => String(process.env[k] ?? above[k] ?? '').trim()
+  const envPass = pick('DUCK_SUDO_PASSWORD') || pick('DUCK_SSH_PASSWORD')
   if (envPass) out.push({ label: 'DUCK_SUDO_PASSWORD', value: envPass })
-  const askpass = [process.env.DUCK_ASKPASS, process.env.DUCK_PKG_DIR && join(process.env.DUCK_PKG_DIR, 'speak', 'scripts', 'askpass.sh')]
-    .filter(Boolean).find((p) => p && existsSync(p))
+  const askpass = [pick('DUCK_ASKPASS'), pick('DUCK_PKG_DIR') && join(pick('DUCK_PKG_DIR'), 'speak', 'scripts', 'askpass.sh')]
+    .filter(Boolean).find((p) => existsSync(p))
   if (askpass) {
     try {
       // run it rather than parse it: it is a program, and the way it produces the value is its
@@ -62,6 +72,7 @@ test('no credential from this installation appears in a tracked file', (t) => {
 
   const hits = []
   for (const f of files) {
+    if (f === SELF) continue
     let body
     try { body = readFileSync(join(REPO, f), 'utf8') } catch { continue }
     for (const s of secrets) {
@@ -80,6 +91,7 @@ test('nothing types a password into sudo from a tracked file', (t) => {
   const TYPED = /echo\s+['"]?[^\s'"]{3,}['"]?\s*\|\s*sudo\b/
   const hits = []
   for (const f of files) {
+    if (f === SELF) continue // it quotes the shape below, which is what a forbidden shape looks like
     let body
     try { body = readFileSync(join(REPO, f), 'utf8') } catch { continue }
     body.split('\n').forEach((line, i) => {
@@ -119,7 +131,7 @@ test('installation facts -- addresses, hostnames, credentials -- are not in trac
   ]
   const hits = []
   for (const f of files) {
-    if (f === 'test/secrets.test.js') continue // this file, which names the patterns
+    if (f === SELF) continue
     let body
     try { body = readFileSync(join(REPO, f), 'utf8') } catch { continue }
     body.split('\n').forEach((line, i) => {
