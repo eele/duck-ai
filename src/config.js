@@ -122,8 +122,19 @@ export const DEFAULTS = {
   'listen.refuseCooldownS': { env: 'DUCK_LISTEN_REFUSE_COOLDOWN_S', def: 20, kind: 'float' },
   // How many consecutive polls of pure digital zero on the microphone IN USE count as "that
   // route went deaf under us". A live analogue mic always has nonzero hiss, so exact zeros are
-  // not a quiet room; they are a dead route. 3 polls x 5 s = a 15 s verdict, not a twitch.
+  // not a quiet room; they are a dead route. The windows come from the audio stream itself, so
+  // the verdict lands ~3 s after the route dies regardless of how often we poll.
   'listen.deafStreak': { env: 'DUCK_LISTEN_DEAF_STREAK', def: 3, kind: 'int' },
+  // Ask PipeWire to push node changes (`pw-dump -m` over the existing SSH stream) instead of
+  // polling for a headset. The event only decides WHEN to look; the candidate is still measured
+  // before it is trusted, because "蓝牙已连接" and "麦克风在听" are separate facts.
+  'listen.inputEvents': { env: 'DUCK_LISTEN_INPUT_EVENTS', def: true, kind: 'bool' },
+  // The poll becomes a watchdog once events are live: it exists to cover a silently hung event
+  // stream, which nothing else can detect (an idle PipeWire is silent too).
+  'listen.eventPollS': { env: 'DUCK_LISTEN_EVENT_POLL_S', def: 45, kind: 'float' },
+  // `start airpods` additionally mutes the onboard source on the board, so nothing else on the
+  // machine can hear through it while the duck believes it is listening through the earbuds.
+  'listen.exclusiveGate': { env: 'DUCK_LISTEN_EXCLUSIVE_GATE', def: true, kind: 'bool' },
   // Override only. Empty means "locate asr/scripts/bt_keepalive.sh in the package", which is
   // what almost everyone wants; a required-but-undocumented path is how a shipped script ends
   // up looking like a missing dependency.

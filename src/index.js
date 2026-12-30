@@ -18,13 +18,14 @@ import { Board } from './transport/pool.js'
 import { Camera } from './camera/capture.js'
 import { runDoctor } from './health/doctor.js'
 import { LlmClient, SYSTEM_PROMPT } from './llm/client.js'
-import { detectMic } from './audio/mic.js'
+import { detectMic, gateOnboardMic, ensureOnboardUnmuted } from './audio/mic.js'
 import { makeSpeaker } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
 import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource, SOURCE_COMMANDS, probeSource } from './listen/asr.js'
 import { MicRouter } from './listen/micRouter.js'
+import { InputNodeWatcher } from './listen/nodeEvents.js'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
 import { findVadScript } from './listen/vadWorker.js'
@@ -387,6 +388,26 @@ async function main(argv) {
           `   2s 底噪：rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
           (foundSrc.kind === 'bt' ? '   ← 想确认它真在听：node tools/mic_level.mjs --selftest；耳机没戴就 start onboard\n' : '\n'),
       )
+      // `start airpods` is an instruction about the channel, not a preference for it: the
+      // onboard mic gets muted on the board as well as de-routed, so nothing else can hear
+      // through it while the session believes it is listening through the earbuds. Anything
+      // that is NOT exclusive takes a mute off first -- a session killed by SIGKILL never
+      // reaches its cleanup, and a board left muted at the source is a nasty thing to discover
+      // three sessions later.
+      const exclusive = want === 'airpods'
+      let gate = null
+      if (exclusive) {
+        if (cfg.values['listen.exclusiveGate']) gate = await gateOnboardMic(board, { log })
+      } else {
+        await ensureOnboardUnmuted(board, { log })
+      }
+      const releaseGate = async () => {
+        if (!gate) return
+        const g = gate
+        gate = null
+        await g.release().catch(() => {})
+      }
+
       const speaker = makeSpeaker(cfg, board, log)
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const asr = makeAsr({ cfg, log })
@@ -412,6 +433,7 @@ async function main(argv) {
       // before trusting it, and owns the SCO keepalive for as long as a headset mic is the
       // one listening -- the keepalive is part of the route, not a startup ceremony.
       let router = null
+      let watcher = null
       const currentKindRef = { v: foundSrc.kind }
       const cap = new Capture({
         board,
@@ -424,6 +446,14 @@ async function main(argv) {
         },
       })
       if (cfg.values['listen.inputWatch']) {
+        // PipeWire pushes node changes; polling is only how long the reaction takes in the
+        // worst case. The event stream decides WHEN the router looks -- it does not get to
+        // decide whether a candidate is trusted (that is still a measurement), and it is not
+        // allowed to be the only way anything gets noticed: if the child dies, the poll goes
+        // back to the fast interval.
+        watcher = new InputNodeWatcher({ board, log, onNodes: (p) => router?.onNodes(p) })
+        const ev = watcher.start()
+        watcher.onClosed = () => router?.onEventsClosed()
         router = new MicRouter({
           board,
           mode: want,
@@ -439,13 +469,16 @@ async function main(argv) {
               log,
             }),
           intervalMs: Number(cfg.values['listen.inputPollS']) * 1000,
+          watchdogMs: Number(cfg.values['listen.eventPollS']) * 1000,
+          eventsLive: !!(watcher && watcher.child),
+          exclusive,
           probeSecs: Number(cfg.values['listen.switchProbeS']),
           deafPeak: Number(cfg.values['listen.deafPeak']),
           deaderRatio: Number(cfg.values['listen.deaderRatio']),
           refuseCooldownMs: Number(cfg.values['listen.refuseCooldownS']) * 1000,
           deafStreak: Number(cfg.values['listen.deafStreak']),
           utteranceOpen: () => loop.open,
-          onEvent: ({ kind, decision, probe, ref, keepalive, to, current }) => {
+          onEvent: ({ kind, decision, probe, ref, keepalive, to, current, exclusive }) => {
             const nm = (k) => (k === 'bt' ? '耳机麦' : '板载麦')
             const nums = probe && probe.samples
               ? `（rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
@@ -471,8 +504,15 @@ async function main(argv) {
               process.stdout.write(`🎧 耳机麦连上了 —— 但这句还在说，等说完再切收音：${to}\n`)
             } else if (kind === 'deaf') {
               const t = current?.kind === 'bt' ? '耳机麦' : '板载麦'
-              process.stdout.write(`🔇 ${t}在送数字零 —— 连着，但什么都没听见。正在换计划里的另一只麦。\n` +
-                `   如果这只就是你要用的，查它的收音通道：node tools/mic_level.mjs\n`)
+              if (exclusive) {
+                process.stdout.write(`🔇 耳机麦在送数字零 —— 独占模式不换麦。查两件事：耳机是否戴好，以及是否被手机抢走了链路\n`)
+              } else {
+                process.stdout.write(`🔇 ${t}在送数字零 —— 连着，但什么都没听见。正在换计划里的另一只麦。\n` +
+                  `   如果这只就是你要用的，查它的收音通道：node tools/mic_level.mjs\n`)
+              }
+            } else if (kind === 'exclusive_conflict') {
+              process.stdout.write(`🔇 耳机麦不在了 —— 你要求只走耳机，所以没切回板载麦（现在是听不到的状态）。\n` +
+                `   耳机回来会自动接着用；要用板载麦请 node src/index.js start onboard\n`)
             }
           },
         })
@@ -489,7 +529,9 @@ async function main(argv) {
         Promise.all([
           cap.stop().catch(() => {}),
           asr.stop().catch(() => {}),
+          (watcher ? watcher.stop() : Promise.resolve()).catch(() => {}),
           (router ? router.stop() : Promise.resolve(keep?.stop()?.catch(() => {}))).catch(() => {}),
+          releaseGate(),
           speaker.close?.().catch(() => {}),
         ]).finally(() => process.exit(130))
       })
@@ -497,7 +539,11 @@ async function main(argv) {
       cap.start()
       process.stdout.write(
         `🎙  ${foundSrc.kind}:${src} — 听着（${secs}s），${foundSrc.kind === 'bt' ? '戴上耳机' : '对着鸭子'}说话` +
-          (router ? `；每 ${cfg.values['listen.inputPollS']}s 重选一次麦，换麦会打印出来\n` : '\n'),
+          (router
+            ? watcher && watcher.child
+              ? `；换麦靠 PipeWire 事件即时响应（${cfg.values['listen.eventPollS']}s 一次守护轮询），换麦会打印出来\n`
+              : `；每 ${cfg.values['listen.inputPollS']}s 重选一次麦，换麦会打印出来\n`
+            : '\n'),
       )
       // secs < 0: keep listening until the turn budget is spent (or Ctrl-C).
       const deadline = secs > 0 ? Date.now() + secs * 1000 : Infinity
@@ -512,6 +558,8 @@ async function main(argv) {
       await speaker.idle() // let a spoken answer finish before the worker goes away
       await asr.stop()
       await (router ? router.stop() : keep?.stop())
+      if (watcher) await watcher.stop().catch(() => {})
+      await releaseGate()
       log.info('listen.done', { heard_chars: heard.length, tts: speaker.daemonStatus?.(), ...asr.stats() })
       await speaker.close?.()
       if (!heard) {

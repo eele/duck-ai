@@ -110,6 +110,35 @@ recogniser can read. Two conditions are not optional:
 板载麦换名字（`platform-aic3104_analog` ↔ `platform-sound-aic3104`）**不算候选**：
 路由器只管“耳机 vs 板子”，把改名当成候选会每 5 秒假告警一次关于一只根本没变的麦。
 
+### “发现换麦”靠事件，不靠轮询
+
+`pw-dump -m` 跑在同一条 SSH 连接上（不需要板子知道 server 在哪，沙箱本来也没有局域网地址），
+PipeWire 一有节点增减就动。默认 `listen.inputEvents=true`；事件活着时轮询退成
+`listen.eventPollS`（45 秒）的**守护节拍**——它存在的理由只有一个：事件子进程静默挂掉时没人发现。
+
+> 事件只决定**什么时候去看**，不决定**要不要相信**。候选仍然要量过才用，
+> 因为“蓝牙已连上”和“麦克风在听”是两件事（实测：没戴的耳机 rms=150/有声 0.19%，
+> 旁边的板载麦 rms=1307/有声 24.8%）。
+
+| 日志 | 意思 |
+|---|---|
+| `mic.watch.start trigger="pw-dump -m events + watchdog poll"` | 事件通道活着，轮询已是守护 |
+| `mic.events.baseline inputs=[…]` | 开流时的第一份全量快照（里面就有板载麦） |
+| `mic.events added=[bluez_input.A0_9D_XX_XX_XX_XX.headset…]` | 增减的是**输入节点**；MAC 已抹掉，日志不进身份事实 |
+| `mic.events.closed` | 事件流死了 → 轮询回到快节拍 |
+| `mic.events.unparsable dropped=N` | 解析不了某个数组（最多晚一次切换，有守护轮询兜底） |
+
+### `start airpods` = 只走耳机，没有第二条路
+
+`node src/index.js start airpods` 是**指令不是偏好**，三件事一起生效：
+
+1. 路由只认耳机麦，永不退回板载麦（`mic.watch.exclusive` + `🔇 耳机麦不在了 —— …没切回板载麦`）；
+2. 耳机麦哑了也**不拿板载麦救场**（`mic.deaf` 带 `exclusive`，终端告诉你去查佩戴/是否被手机抢链路）；
+3. 板载麦在板上被**静音**（`mic.onboard.gated`，读回 `Mute: yes` 才算成功），所以别的进程也听不到它；
+   会话结束（含 SIGINT）恢复（`mic.onboard.ungated`）。
+   被 SIGKILL 的会话来不及收尾也没关系：**下一次非独占启动会先把锁打开并说明**。
+   不想静音：`DUCK_LISTEN_EXCLUSIVE_GATE=false`（那就只是路由层面的独占）。
+
 判据只有两条硬的 + 一条相对的（`listen.deafPeak` 以下算数字零；`listen.deaderRatio`
 倍于当前麦的哑算“没在听”；相对是因为**安静房间在健康麦上也很低**，绝对阈值会把好麦判死）。
 参考电平来自当前采集的 2 秒滑动窗口（切完即清空：旧麦的电平不能拿来判新麦）。

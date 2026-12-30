@@ -33,6 +33,18 @@ const DEAF_PEAK = 400
 const DEADER_RATIO = 0.3
 /** 2 s of s16le mono at 16k: what the reference level is measured over. */
 const REF_WINDOW_BYTES = 2 * 16000 * 2
+/** Half a second of pure zeros is enough to go look; the verdict still needs the full window. */
+const DEAF_VERIFY_BYTES = Math.floor(0.5 * 16000) * 2
+
+/** Exact digital zero? A live analogue microphone never produces this, which is why it counts. */
+export function allZero(buf) {
+  if (!buf || !buf.length) return false
+  const n = buf.length - (buf.length % 2)
+  for (let i = 0; i < n; i += 2) {
+    if (buf[i] !== 0 || buf[i + 1] !== 0) return false
+  }
+  return n > 0
+}
 
 /**
  * The decision, with no board, no capture and no clock in it, so the rules above can be
@@ -107,6 +119,10 @@ export class MicRouter {
     deaderRatio = DEADER_RATIO,
     refuseCooldownMs = 20000,
     deafStreak = 3,
+    watchdogMs = 45000,
+    eventsLive = false,
+    exclusive = false,
+    deafCheckMs = 400,
     utteranceOpen = () => false,
     onEvent,
   }) {
@@ -126,6 +142,22 @@ export class MicRouter {
     this._deferredFor = ''
     this.deafStreakMax = Math.max(2, Number(deafStreak) || 3)
     this._deafStreak = 0
+    // When the PipeWire event stream is up, the poll is only a watchdog: it exists to cover a
+    // silently hung event child, which nothing else can detect (an idle PipeWire is also
+    // silent, so a byte-timeout would fire in every session). Without events, the poll IS the
+    // trigger and stays fast.
+    this.watchdogMs = Math.max(5000, Number(watchdogMs) || 45000)
+    this.eventsLive = !!eventsLive
+    this.pollMs = this.eventsLive ? this.watchdogMs : this.intervalMs
+    // `start airpods` means "only the headset hears you": in exclusive mode the router never
+    // considers the onboard mic, not even as a rescue when the headset goes deaf. The user
+    // chose the channel; a silent substitution back to the board mic would be the router
+    // disagreeing with an instruction, and the session would sound broken in a way that is
+    // much harder to notice than one loud line saying the headset disappeared.
+    this.exclusive = !!exclusive
+    this.deafCheckMs = Math.max(100, Number(deafCheckMs) || 400)
+    this._zeroBytes = 0
+    this._lastDeafCheck = 0
     this.utteranceOpen = utteranceOpen
     this.onEvent = onEvent
     this.timer = null
@@ -160,6 +192,53 @@ export class MicRouter {
     while (this._refBytes > REF_WINDOW_BYTES && this._ref.length > 1) {
       this._refBytes -= this._ref.shift().length
     }
+    // The deaf verdict itself lives in refresh() (one place, testable), but nothing here should
+    // wait for a timer to notice it: exact zeros are detectable in half a second of audio, so
+    // a run of them schedules a check immediately instead of at the next poll tick. That is the
+    // difference between "12 s of nothing then a verdict" and "about 3 s".
+    if (allZero(buf)) this._zeroBytes += buf.length
+    else this._zeroBytes = 0
+    if (this._zeroBytes >= DEAF_VERIFY_BYTES) {
+      const now = Date.now()
+      if (now - this._lastDeafCheck >= this.deafCheckMs) {
+        this._lastDeafCheck = now
+        this._lastRefresh = this.refresh('deaf-check').catch(() => {})
+      }
+    }
+  }
+
+  /**
+   * PipeWire told us something changed. Whether it matters is a small decision, and it is
+   * made here rather than in the watcher so the rules stay next to the rest of the routing
+   * logic. Anything that cannot change the plan (a sink appeared, someone moved a volume) is
+   * dropped without costing an SSH round trip.
+   */
+  onNodes({ added = [], removed = [] } = {}) {
+    const headsetIn = added.some((n) => String(n).startsWith('bluez_input'))
+    const headsetOut = removed.some((n) => String(n).startsWith('bluez_input'))
+    const currentGone = removed.includes(this.current.src)
+    // In exclusive mode every added input is worth a look: the headset may have come back
+    // under a different node name (profile switch re-creates it as .headset-head-unit-msbc).
+    const matters = headsetIn || headsetOut || currentGone || (this.exclusive && added.length > 0)
+    if (!matters) {
+      this.log?.debug?.('mic.events.ignored', { added: added.length, removed: removed.length })
+      return { action: 'none', reason: 'event_not_relevant' }
+    }
+    const reason = headsetIn ? 'event:headset_appeared' : currentGone ? 'event:current_node_gone' : 'event:headset_gone'
+    // Kept so a caller (and the test file) can await the reaction instead of sleeping on it.
+    this._lastRefresh = this.refresh(reason).catch(() => {})
+    return { action: 'refresh', reason }
+  }
+
+  /** The event stream died: go back to the fast poll, because now it is the only trigger. */
+  onEventsClosed() {
+    this.eventsLive = false
+    this.pollMs = this.intervalMs
+    if (!this.timer) return
+    clearInterval(this.timer)
+    this.timer = setInterval(() => this.refresh('poll').catch(() => {}), this.pollMs)
+    this.timer.unref?.()
+    this.log?.info?.('mic.watch.poll_only', { interval_ms: this.pollMs })
   }
 
   refLevel() {
@@ -190,15 +269,54 @@ export class MicRouter {
         this.log?.warn?.('mic.deaf', {
           src: this.current.src,
           kind: this.current.kind,
-          polls: this.deafStreakMax,
-          note: '连续几轮全是数字零：这只麦连着但什么都没听到，去问计划里的另一只',
+          windows: this.deafStreakMax,
+          exclusive: this.exclusive,
+          note: this.exclusive
+            ? '独占模式：不换麦。这只麦连着但全是数字零，问题在链路/佩戴，不在选择'
+            : '连续几轮全是数字零：这只麦连着但什么都没听到，去问计划里的另一只',
         })
-        this.onEvent?.({ kind: 'deaf', current: { ...this.current } })
+        this.onEvent?.({ kind: 'deaf', current: { ...this.current }, exclusive: this.exclusive })
+        if (this.exclusive) return { action: 'none', reason: 'deaf_exclusive', to: this.current.src }
         // Ask for the other microphone explicitly. Passing the configured mode back would
         // resolve to the same deaf node and the loop would spin on it forever.
         mode = this.current.kind === 'bt' ? 'onboard' : 'bt'
       }
       const resolved = await resolveSource(this.board, mode, this._quietLog)
+      if (this.exclusive && !resolved.src && this.current.kind === 'bt') {
+        // The case that actually happens in exclusive mode: the headset node disappears, the
+        // plan (headset only) answers with nothing, and `no_source_at_all` is otherwise silent.
+        // Silence here is indistinguishable from "it stopped liking me", so it gets one line,
+        // and the route is deliberately kept: when the earbuds come back the node re-appears and
+        // the event stream brings the session back by itself.
+        const key = 'exclusive_gone:' + this.current.src
+        if (this._announcedSrc !== key) {
+          this._announcedSrc = key
+          this.log?.warn?.('mic.watch.exclusive', {
+            kept: this.current.src,
+            note: '耳机麦节点没了；要求只走耳机，所以保持这条路由（现在是听不到的状态），耳机回来会自动接上',
+          })
+          this.onEvent?.({ kind: 'exclusive_conflict', wanted: 'bt', found: '' })
+        }
+        return { action: 'none', reason: 'exclusive_no_source', to: '' }
+      }
+      if (this.exclusive && resolved.src && this.current.kind && resolved.kind && resolved.kind !== this.current.kind) {
+        // "Only the headset" is an instruction, not a preference. Say it out loud once instead
+        // of quietly doing the sensible thing: a duck that answers from a microphone the user
+        // deliberately turned off is worse than a duck that admits the headset walked away.
+        const key = 'exclusive:' + resolved.kind
+        if (this._announcedSrc !== key) {
+          this._announcedSrc = key
+          this.log?.warn?.('mic.watch.exclusive', {
+            wanted: this.current.kind,
+            found: resolved.kind,
+            src: resolved.src,
+            note: '要求只走耳机，所以不切回板载麦',
+          })
+          this.onEvent?.({ kind: 'exclusive_conflict', wanted: this.current.kind, found: resolved.kind })
+        }
+        return { action: 'none', reason: 'exclusive_mode', to: resolved.src }
+      }
+      this._announcedSrc = this._announcedSrc.startsWith('exclusive:') ? '' : this._announcedSrc
       const refused = this._refused.get(resolved.src)
       if (refused && Date.now() - refused.at < this.refuseCooldownMs) {
         // One loud refusal per candidate. Re-probing a deaf headset every five seconds spams
@@ -249,6 +367,20 @@ export class MicRouter {
     let probeKind = ''
     this.keepaliveStartedByUs = false
     if (resolved.src && resolved.src !== this.current.src && resolved.kind === 'bt') {
+      // In exclusive mode the decision "use the headset" was already made by whoever typed
+      // `start airpods`, so there is nothing to protect: bring the SCO keepalive up first and
+      // measure once. That is what makes the fast path fast -- the cold/warm pair below costs
+      // two probe windows, and it exists only to avoid opening an SCO link for a candidate we
+      // might decline.
+      if (this.exclusive) {
+        const k = await this._ensureKeepalive()
+        this.keepaliveStartedByUs = !!k.started
+        probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
+        probeKind = 'exclusive_warm'
+        this._lastProbe = probe
+        this._lastProbeKind = probeKind
+        return planSwitch({ current: this.current, resolved, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
+      }
       // Measure cold first, without touching the SCO keepalive.
       //
       // Two facts pull in opposite directions. An SCO uplink with no downlink goes to digital
@@ -290,7 +422,7 @@ export class MicRouter {
       deafPeak: this.deafPeak,
       deaderRatio: this.deaderRatio,
     })
-    if (d.action === 'refuse' && this.keepaliveStartedByUs) {
+    if (d.action === 'refuse' && this.keepaliveStartedByUs && !this.exclusive) {
       // We opened an SCO link to find out, and the answer was no. Put the board back.
       const k = this.keepalive
       this.keepalive = null
@@ -369,16 +501,32 @@ export class MicRouter {
     if (this.timer) return this
     this.timer = setInterval(() => {
       this.refresh('poll').catch(() => {})
-    }, this.intervalMs)
+    }, this.pollMs)
     this.timer.unref?.()
     this.log?.info?.('mic.watch.start', {
       mode: this.mode,
-      interval_ms: this.intervalMs,
+      interval_ms: this.pollMs,
+      trigger: this.eventsLive ? 'pw-dump -m events + watchdog poll' : 'poll',
+      exclusive: this.exclusive,
       probe_secs: this.probeSecs,
       current: this.current.src,
       kind: this.current.kind,
     })
     return this
+  }
+
+  /** A live event channel makes the poll a watchdog; switching to it mid-session is allowed. */
+  setEventsLive(live) {
+    this.eventsLive = !!live
+    const next = this.eventsLive ? this.watchdogMs : this.intervalMs
+    if (next === this.pollMs) return this.pollMs
+    this.pollMs = next
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = setInterval(() => this.refresh('poll').catch(() => {}), this.pollMs)
+      this.timer.unref?.()
+    }
+    return this.pollMs
   }
 
   async stop() {

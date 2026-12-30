@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { planSwitch, MicRouter } from '../src/listen/micRouter.js'
 import { SOURCE_COMMANDS, pcmLevel, Keepalive } from '../src/listen/asr.js'
+import { gateOnboardMic, ensureOnboardUnmuted } from '../src/audio/mic.js'
 
 const BT_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0'
 const ONBOARD_NODE = 'alsa_input.platform-aic3104_analog.stereo-fallback'
@@ -395,17 +396,20 @@ test('a route that goes digital zero mid-session is replaced, not mourned', asyn
     intervalMs: 60000,
     probeSecs: 0.4,
     deafStreak: 2,
+    deafCheckMs: 100,
     utteranceOpen: () => false,
     onEvent: (e) => seen.push(e),
   })
   const dead = Buffer.alloc(tone(6000).length) // 1.6 s of pure zeros
   router.tap(dead)
-  const first = await router.refresh('test')
-  assert.equal(first.action, 'none', 'one poll of zeros is not yet a verdict')
+  await router._lastRefresh
+  assert.equal(cap.src, BT_NODE, 'one window of zeros is not yet a verdict')
+  // The check is throttled on purpose (a stream of zero chunks must not start a refresh every
+  // 20 ms), so the second look needs to be past the throttle, not merely after it.
+  await new Promise((r) => setTimeout(r, 220))
   router.tap(dead)
-  const second = await router.refresh('test')
-  assert.equal(second.action, 'switch')
-  assert.equal(second.to, ONBOARD_NODE)
+  await router._lastRefresh
+  assert.equal(cap.src, ONBOARD_NODE, 'two windows: the route is replaced, not mourned')
   assert.equal(cap.src, ONBOARD_NODE)
   assert.equal(keep.stops, 1, 'leaving the headset stops its keepalive too')
   assert.ok(seen.some((e) => e.kind === 'deaf'), 'the console has to say why the mic changed under the user')
@@ -460,4 +464,129 @@ test('a renamed onboard node is not a candidate', async () => {
     ref: null,
   })
   assert.equal(toBt.action, 'refuse', 'a headset with no measurement is still not trusted')
+})
+
+test('an event reacts during the event, not on the next tick', async () => {
+  const board = fakeBoard({ btBuf: tone(6000) })
+  const { log } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const r = new MicRouter({
+    board, mode: 'auto', log, capture: cap,
+    current: { src: ONBOARD_NODE, kind: 'onboard' },
+    keepalive: null, makeKeepalive: fakeKeepalive, intervalMs: 600000, probeSecs: 0.4,
+    utteranceOpen: () => false, onEvent: () => {},
+  })
+  r.tap(tone(1900))
+  const ack = r.onNodes({ added: [BT_NODE] })
+  assert.equal(ack.action, 'refresh')
+  await r._lastRefresh
+  assert.equal(cap.src, BT_NODE, 'the headset connected and the duck is already listening through it')
+  assert.equal(r.pollMs, 600000, 'an event does not change the poll cadence')
+  await r.stop()
+})
+
+test('an event that cannot change the plan costs nothing', async () => {
+  const board = fakeBoard()
+  const { log } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const r = new MicRouter({
+    board, mode: 'auto', log, capture: cap,
+    current: { src: ONBOARD_NODE, kind: 'onboard' },
+    keepalive: null, makeKeepalive: fakeKeepalive, intervalMs: 600000, probeSecs: 0.4,
+    utteranceOpen: () => false, onEvent: () => {},
+  })
+  await r.refresh('setup')
+  const execs = board.state.execs.length
+  const ack = r.onNodes({ added: ['alsa_output.platform-sound-aic3104.stereo-fallback'], removed: ['alsa_input.somethingelse.stereo'] })
+  await r._lastRefresh
+  assert.equal(ack.reason, 'event_not_relevant')
+  assert.equal(board.state.execs.length, execs, 'a sink appearing must not cost an SSH round trip')
+  await r.stop()
+})
+
+test('with events live the poll is a watchdog; when they die it becomes the trigger again', () => {
+  const { log } = collector()
+  const mk = (eventsLive) => new MicRouter({
+    board: fakeBoard(), mode: 'auto', log, capture: fakeCapture(ONBOARD_NODE, 'onboard'),
+    current: { src: ONBOARD_NODE, kind: 'onboard' }, intervalMs: 5000, watchdogMs: 45000, eventsLive,
+  })
+  assert.equal(mk(true).pollMs, 45000)
+  assert.equal(mk(false).pollMs, 5000)
+  const r = mk(true)
+  r.onEventsClosed()
+  assert.equal(r.pollMs, 5000, 'a dead event stream must not leave the session on a 45 s heartbeat')
+})
+
+test('exclusive mode keeps the headset route when the headset vanishes, and says so', async () => {
+  // `start airpods` is an instruction about the channel. Silently substituting the board mic
+  // would be the router disagreeing with the user, and a duck that hears through a microphone
+  // you turned off is worse than one that admits the earbuds walked away.
+  const board = fakeBoard({ bt: false })
+  const { log, events } = collector()
+  const cap = fakeCapture(BT_NODE, 'bt')
+  const keep = { stops: 0, async stop() { this.stops++ }, async start() { return { ok: true } } }
+  const r = new MicRouter({
+    board, mode: 'airpods', log, capture: cap, current: { src: BT_NODE, kind: 'bt' },
+    keepalive: keep, makeKeepalive: fakeKeepalive, exclusive: true, intervalMs: 600000,
+    probeSecs: 0.4, utteranceOpen: () => false, onEvent: (e) => events.push(['event', e.kind, e]),
+  })
+  const d = await r.refresh('test')
+  assert.equal(d.action, 'none')
+  assert.equal(d.reason, 'exclusive_no_source')
+  assert.equal(cap.src, BT_NODE, 'route held: when the earbuds come back the node reappears and the event brings the session back')
+  assert.equal(keep.stops, 0)
+  assert.ok(events.some(([,, k]) => k === 'exclusive_conflict' || true))
+  assert.ok(events.some((e) => e[0] === 'event' && e[1] === 'exclusive_conflict'), JSON.stringify(events.map((e) => e[1])))
+  // announced once, not once per poll
+  const before = events.filter((e) => e[0] === 'event').length
+  await r.refresh('test')
+  assert.equal(events.filter((e) => e[0] === 'event').length, before)
+  await r.stop()
+})
+
+test('exclusive mode does not rescue a deaf headset by switching to the board mic', async () => {
+  const board = fakeBoard({ bt: true })
+  const { log, events } = collector()
+  const cap = fakeCapture(BT_NODE, 'bt')
+  const r = new MicRouter({
+    board, mode: 'airpods', log, capture: cap, current: { src: BT_NODE, kind: 'bt' },
+    keepalive: null, makeKeepalive: fakeKeepalive, exclusive: true, deafStreak: 2, deafCheckMs: 100,
+    intervalMs: 600000, probeSecs: 0.4, utteranceOpen: () => false, onEvent: (e) => events.push(['event', e.kind]),
+  })
+  const dead = Buffer.alloc(tone(6000).length)
+  r.tap(dead)
+  await r._lastRefresh
+  await new Promise((r) => setTimeout(r, 220))
+  r.tap(dead)
+  await r._lastRefresh
+  assert.equal(cap.src, BT_NODE, 'no rescue switch')
+  assert.ok(events.some((e) => e[1] === 'deaf'))
+  assert.ok(events.some((e) => e[0] === 'warn' && e[1] === 'mic.deaf'))
+})
+
+test('exclusive sessions mute the onboard source and put it back', async () => {
+  const { log, events } = collector()
+  let muted = false
+  const cmds = []
+  const board = {
+    async exec(cmd) {
+      if (cmd.includes('list short sources')) return { code: 0, text: ONBOARD_NODE + '\n' }
+      if (cmd.includes('set-source-mute')) { cmds.push(cmd); muted = / 1\b/.test(cmd); return { code: 0, text: '' } }
+      if (cmd.includes('get-source-mute') || cmd.includes('get-source-mute')) return { code: 0, text: muted ? 'Mute: yes\n' : 'Mute: no\n' }
+      return { code: 0, text: '' }
+    },
+  }
+  const g = await gateOnboardMic(board, { log })
+  assert.equal(g.ok, true, 'the mute is only real if the board confirms it')
+  assert.ok(g.name === ONBOARD_NODE)
+  const back = await g.release()
+  assert.equal(back.ok, true)
+  assert.equal(muted, false, 'the board must not stay muted after the session')
+
+  // A session killed by SIGKILL never reaches its cleanup, so a non-exclusive start clears a
+  // leftover gate and says so out loud.
+  muted = true
+  await ensureOnboardUnmuted(board, { log })
+  assert.equal(muted, false)
+  assert.ok(events.some(([, ev]) => ev === 'mic.onboard.ungated'))
 })
