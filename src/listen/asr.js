@@ -498,6 +498,17 @@ export class Keepalive {
       if (where) this.remote = where
       await this.board.exec('chmod +x ' + this.remote, { timeout: 10, label: 'keepalive.chmod' })
     }
+    // Reap before starting. `start` only refuses a second loop while its own pidfile is
+    // alive, so a loop whose pidfile is gone -- a session killed without its stop, a reboot
+    // that cleared /run, an agent process that died mid-turn -- keeps feeding silence into
+    // whatever sink it last remembered. One such loop ran for 72 minutes on this board into a
+    // Bluetooth device that had already disconnected, and a keepalive nobody owns is not a
+    // keepalive: it is an unattended SCO link held open against a card that may not exist.
+    const reap = await this.board.exec('bash ' + this.remote + ' stop', { timeout: 15, label: 'keepalive.reap' })
+    const reaped = String(reap.text || '').trim()
+    // The script's own "nothing was running" answers are silent-normal; anything that says it
+    // killed something is a leftover we did not know about, and that is worth one warn line.
+    if (/保活已停|清掉了/.test(reaped)) this.log?.warn?.('keepalive.reap', { detail: reaped.slice(0, 120) })
     const r = await this.board.exec('bash ' + this.remote + ' start', { timeout: 20, label: 'keepalive.start' })
     this.started = true
     const detail = String(r.text || '').trim()

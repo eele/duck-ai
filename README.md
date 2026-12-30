@@ -102,6 +102,13 @@ recogniser can read. Two conditions are not optional:
 | `🔇 耳机不在了 → 已切回板载麦收音` + `mic.switch kind=onboard why=headset_gone keepalive=off` | 回落不等量——没有候选可骗人，每多量一秒就是少听一秒 |
 | `🎧 看到耳机麦 … 但没切过去：比现在这只麦哑得多…（rms=118 有声=0.2%，现在的板载麦：rms=1343 有声=42%）` + `mic.switch.refuse` | 存在≠在听。同一房间实测：戴没戴的耳机 rms=150/有声 0.19%，旁边板载麦 rms=1307/有声 24.8% |
 | `mic.switch.defer reason=utterance_in_progress` | 有话正被听到，下一次 tick 再切 |
+| `🎧 看到耳机麦了，正在量它听不听得见（2 秒）` | 量需要几秒；不说这句，插上耳机后的沉默看起来像“没发现” |
+| `🔇 耳机麦在送数字零 —— 连着，但什么都没听见` + `mic.deaf` | **正在用**的那只麦哑了。连续 3 轮全是精确零才判：真麦永远有底噪，所以这是结论不是提示 |
+| `mic.probe.cold why=digital_zero … next=SCO 保活起来再量一次` | 冷量不合格不直接定罪：不保活的 SCO 上行本来就退化成零 |
+| `mic.keepalive.rollback` | 保活起来重量还是聋 → 把刚开的 SCO 链路关掉。为了“量一下”开的东西，答错了就要还回去 |
+
+板载麦换名字（`platform-aic3104_analog` ↔ `platform-sound-aic3104`）**不算候选**：
+路由器只管“耳机 vs 板子”，把改名当成候选会每 5 秒假告警一次关于一只根本没变的麦。
 
 判据只有两条硬的 + 一条相对的（`listen.deafPeak` 以下算数字零；`listen.deaderRatio`
 倍于当前麦的哑算“没在听”；相对是因为**安静房间在健康麦上也很低**，绝对阈值会把好麦判死）。

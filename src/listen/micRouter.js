@@ -49,6 +49,16 @@ export function planSwitch({ current, resolved, probe, ref, deafPeak = DEAF_PEAK
   if (!to) return { action: 'none', reason: 'no_source_at_all', from, to: '' }
   if (to === from) return { action: 'none', reason: 'same', from, to }
 
+  // Same kind, different node name. PipeWire has called this board's microphone both
+  // alsa_input.platform-aic3104_analog.* and alsa_input.platform-sound-aic3104.*, and the two
+  // mic-name queries in this project tie-break differently, so a different name is not
+  // evidence of a different microphone. The router decides headset-versus-board; a rename
+  // treated as a candidate produced a refusal warning once per poll about a microphone that
+  // had not changed at all -- which is precisely how a working router looks broken.
+  if (current?.kind && current.kind === resolved.kind && resolved.kind !== 'bt') {
+    return { action: 'none', reason: 'same_kind', from, to, kind: resolved.kind }
+  }
+
   // The headset is gone and something else answered. Falling back is never gated: there is
   // no candidate to be fooled by, and every second of probing is a second of not hearing the
   // person who is still talking to the duck.
@@ -96,6 +106,7 @@ export class MicRouter {
     deafPeak = DEAF_PEAK,
     deaderRatio = DEADER_RATIO,
     refuseCooldownMs = 20000,
+    deafStreak = 3,
     utteranceOpen = () => false,
     onEvent,
   }) {
@@ -111,6 +122,10 @@ export class MicRouter {
     this.deafPeak = Number(deafPeak) || DEAF_PEAK
     this.deaderRatio = Number(deaderRatio) || DEADER_RATIO
     this.refuseCooldownMs = Math.max(0, Number(refuseCooldownMs) || 0)
+    this._announcedSrc = ''
+    this._deferredFor = ''
+    this.deafStreakMax = Math.max(2, Number(deafStreak) || 3)
+    this._deafStreak = 0
     this.utteranceOpen = utteranceOpen
     this.onEvent = onEvent
     this.timer = null
@@ -159,7 +174,31 @@ export class MicRouter {
     if (this._busy) return { action: 'none', reason: 'busy' }
     this._busy = true
     try {
-      const resolved = await resolveSource(this.board, this.mode, this._quietLog)
+      // The running microphone is also a claim, and until now nothing ever tested it: the
+      // router measured candidates and never the source already in use, so a route that went
+      // deaf after a healthy start stayed in place for the whole session -- no answers, no
+      // log line, everything above the waveform still "working". Exact zeros are the one
+      // thing a live analogue microphone cannot produce (hiss is always nonzero), so they are
+      // a verdict rather than a hint, and this is the only case where the router acts on the
+      // current source by itself.
+      const live = this.refLevel()
+      if (live.samples >= 16000 && live.peak === 0) this._deafStreak++
+      else this._deafStreak = 0
+      let mode = this.mode
+      if (this._deafStreak >= this.deafStreakMax) {
+        this._deafStreak = 0
+        this.log?.warn?.('mic.deaf', {
+          src: this.current.src,
+          kind: this.current.kind,
+          polls: this.deafStreakMax,
+          note: '连续几轮全是数字零：这只麦连着但什么都没听到，去问计划里的另一只',
+        })
+        this.onEvent?.({ kind: 'deaf', current: { ...this.current } })
+        // Ask for the other microphone explicitly. Passing the configured mode back would
+        // resolve to the same deaf node and the loop would spin on it forever.
+        mode = this.current.kind === 'bt' ? 'onboard' : 'bt'
+      }
+      const resolved = await resolveSource(this.board, mode, this._quietLog)
       const refused = this._refused.get(resolved.src)
       if (refused && Date.now() - refused.at < this.refuseCooldownMs) {
         // One loud refusal per candidate. Re-probing a deaf headset every five seconds spams
@@ -173,11 +212,26 @@ export class MicRouter {
         this.onEvent?.({ kind: 'refuse', decision, probe: this._lastProbe, ref: this._lastRef })
         return decision
       }
-      if (decision.action !== 'switch') return decision
+      if (decision.action !== 'switch') {
+        if (decision.action === 'none' && decision.reason === 'headset_arrived' && this._announcedSrc !== decision.to) {
+          // One notice per headset, not one per poll: this branch is hit every five seconds
+          // while a refused headset sits there, and a console that repeats itself stops being
+          // read. It exists because measuring takes a few seconds, and silence after someone
+          // puts earbuds on reads as "it didn't notice".
+          this._announcedSrc = decision.to
+          this.onEvent?.({ kind: 'arrived', to: decision.to, probe: this._lastProbe, ref: this._lastRef })
+        }
+        return decision
+      }
       if (this.utteranceOpen()) {
         this.log?.info?.('mic.switch.defer', { from: decision.from, to: decision.to, reason: 'utterance_in_progress' })
+        if (this._deferredFor !== decision.to) {
+          this._deferredFor = decision.to
+          this.onEvent?.({ kind: 'defer', to: decision.to })
+        }
         return { ...decision, action: 'none', reason: 'deferred_utterance' }
       }
+      this._deferredFor = ''
       await this._commit(decision)
       return decision
     } catch (e) {
@@ -192,16 +246,43 @@ export class MicRouter {
     const ref = this.refLevel()
     this._lastRef = ref
     let probe = null
+    let probeKind = ''
+    this.keepaliveStartedByUs = false
     if (resolved.src && resolved.src !== this.current.src && resolved.kind === 'bt') {
-      // Start the keepalive before measuring. Without a downlink stream the SCO link
-      // delivers digital zero a couple of seconds after it comes up, so a headset measured
-      // without it is measured dead -- and refused -- for a reason that has nothing to do
-      // with the earbuds.
-      await this._ensureKeepalive()
+      // Measure cold first, without touching the SCO keepalive.
+      //
+      // Two facts pull in opposite directions. An SCO uplink with no downlink goes to digital
+      // zero 2-3 s after the link comes up, so a healthy worn headset also measures as
+      // silence -- refusing on a cold measurement would refuse every real headset. But
+      // starting the keepalive is not free on this board: it opens an SCO/HFP link, and an
+      // SCO link with the earbuds away from the duck is exactly the state that made a session
+      // answer nothing while its own voice went out quietly. So: measure cold, and only
+      // escalate to the keepalive when the cold numbers would otherwise refuse a headset that
+      // might simply be an unmaintained link. If it is still deaf with the keepalive up, the
+      // refusal rolls the keepalive back -- no SCO left running for a microphone we declined
+      // to use.
       probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
+      probeKind = 'cold'
+      const cold = planSwitch({ current: this.current, resolved, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
+      if (cold.action === 'refuse') {
+        this.log?.info?.('mic.probe.cold', {
+          to: resolved.src,
+          why: cold.reason,
+          rms: +probe.rms.toFixed(1),
+          peak: probe.peak,
+          voiced_pct: +probe.voicedPct.toFixed(2),
+          ref_rms: ref.samples ? +ref.rms.toFixed(1) : -1,
+          next: 'SCO 保活起来再量一次（不保活的 SCO 上行本来就会退化成数字零）',
+        })
+        const k = await this._ensureKeepalive()
+        this.keepaliveStartedByUs = !!k.started
+        probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
+        probeKind = 'warm'
+      }
     }
     this._lastProbe = probe
-    return planSwitch({
+    this._lastProbeKind = probeKind
+    const d = planSwitch({
       current: this.current,
       resolved,
       probe,
@@ -209,6 +290,16 @@ export class MicRouter {
       deafPeak: this.deafPeak,
       deaderRatio: this.deaderRatio,
     })
+    if (d.action === 'refuse' && this.keepaliveStartedByUs) {
+      // We opened an SCO link to find out, and the answer was no. Put the board back.
+      const k = this.keepalive
+      this.keepalive = null
+      this.keepaliveStartedByUs = false
+      if (k) await k.stop().catch(() => {})
+      d.keepalive_rolled_back = true
+      this.log?.info?.('mic.keepalive.rollback', { to: d.to, why: d.reason, note: '没切成耳机麦，就不该留着 SCO 链路开着' })
+    }
+    return d
   }
 
   _logDecision(d, reason) {
@@ -221,6 +312,7 @@ export class MicRouter {
       to: d.to,
       why: d.reason,
       probe_rms: this._lastProbe ? +this._lastProbe.rms.toFixed(1) : -1,
+      probe_kind: this._lastProbeKind || '',
       probe_peak: this._lastProbe?.peak ?? -1,
       probe_voiced_pct: this._lastProbe ? +this._lastProbe.voicedPct.toFixed(2) : -1,
       ref_rms: this._lastRef ? +this._lastRef.rms.toFixed(1) : -1,
@@ -232,13 +324,13 @@ export class MicRouter {
   }
 
   async _ensureKeepalive() {
-    if (this.keepalive) return { ok: true, why: 'already_running' }
-    if (!this.makeKeepalive) return { ok: false, why: 'no_factory' }
+    if (this.keepalive) return { ok: true, started: false, why: 'already_running' }
+    if (!this.makeKeepalive) return { ok: false, started: false, why: 'no_factory' }
     const k = this.makeKeepalive()
     const r = await k.start()
     if (r.ok) this.keepalive = k
     else await k.stop().catch(() => {})
-    return r
+    return { ...r, started: !!r.ok }
   }
 
   async _commit(d) {

@@ -443,8 +443,9 @@ async function main(argv) {
           deafPeak: Number(cfg.values['listen.deafPeak']),
           deaderRatio: Number(cfg.values['listen.deaderRatio']),
           refuseCooldownMs: Number(cfg.values['listen.refuseCooldownS']) * 1000,
+          deafStreak: Number(cfg.values['listen.deafStreak']),
           utteranceOpen: () => loop.open,
-          onEvent: ({ kind, decision, probe, ref, keepalive }) => {
+          onEvent: ({ kind, decision, probe, ref, keepalive, to, current }) => {
             const nm = (k) => (k === 'bt' ? '耳机麦' : '板载麦')
             const nums = probe && probe.samples
               ? `（rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
@@ -464,6 +465,14 @@ async function main(argv) {
                 deader_than_current: '比现在这只麦哑得多，八成没戴在耳朵上',
               }[decision.reason] || decision.reason
               process.stdout.write(`🎧 看到耳机麦 ${decision.to}\n   但没切过去：${why}${nums}。戴上耳机再说，或 node src/index.js start airpods\n`)
+            } else if (kind === 'arrived') {
+              process.stdout.write(`🎧 看到耳机麦了，正在量它听不听得见（2 秒）：${to}\n`)
+            } else if (kind === 'defer') {
+              process.stdout.write(`🎧 耳机麦连上了 —— 但这句还在说，等说完再切收音：${to}\n`)
+            } else if (kind === 'deaf') {
+              const t = current?.kind === 'bt' ? '耳机麦' : '板载麦'
+              process.stdout.write(`🔇 ${t}在送数字零 —— 连着，但什么都没听见。正在换计划里的另一只麦。\n` +
+                `   如果这只就是你要用的，查它的收音通道：node tools/mic_level.mjs\n`)
             }
           },
         })

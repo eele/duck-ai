@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { planSwitch, MicRouter } from '../src/listen/micRouter.js'
-import { SOURCE_COMMANDS, pcmLevel } from '../src/listen/asr.js'
+import { SOURCE_COMMANDS, pcmLevel, Keepalive } from '../src/listen/asr.js'
 
 const BT_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0'
 const ONBOARD_NODE = 'alsa_input.platform-aic3104_analog.stereo-fallback'
@@ -46,8 +46,9 @@ function fakeChild(buf) {
  * answering whatever amplitude the test asked for. The point of the whole file is that the
  * router must read the numbers, so the numbers are the thing under test.
  */
-function fakeBoard({ bt: btPresent = true, btAmplitude = 6000, btBuf = null, onboardAmplitude = 6000 } = {}) {
+function fakeBoard({ bt: btPresent = true, btAmplitude = 6000, btBuf = null, btBufs = null, onboardAmplitude = 6000 } = {}) {
   const state = { bt: btPresent, streams: [], execs: [] }
+  let btProbe = 0
   return {
     state,
     async exec(cmd) {
@@ -57,7 +58,13 @@ function fakeBoard({ bt: btPresent = true, btAmplitude = 6000, btBuf = null, onb
     },
     stream(cmd) {
       const probeBt = cmd.includes(BT_NODE)
-      const child = fakeChild(probeBt ? btBuf || tone(btAmplitude) : tone(onboardAmplitude))
+      // `btBufs` answers successive headset probes with different audio, which is the whole
+      // point of the cold/warm pair: cold (SCO unmaintained) and warm (SCO kept alive) are
+      // two measurements of the same node inside one decision.
+      const buf = probeBt
+        ? (btBufs && btBufs.length ? btBufs[Math.min(btProbe++, btBufs.length - 1)] : (btBuf || tone(btAmplitude)))
+        : tone(onboardAmplitude)
+      const child = fakeChild(buf)
       state.streams.push({ cmd, child })
       return child
     },
@@ -229,10 +236,13 @@ test('a headset that exists but hears nothing is refused, out loud', async () =>
   assert.ok(warn, 'a refusal is a warn, because the user asked for it to be visible')
   assert.equal(warn[2].why, 'deader_than_current', 'not digital_zero: the peak clears the hard floor, so only the comparison refuses it')
   assert.ok(warn[2].probe_rms < warn[2].ref_rms, 'the numbers that made the call are in the line')
-  // Measured before the judgement, so the keepalive has to be up first -- an unmaintained
-  // SCO link measures as silence and would be refused for the wrong reason.
-  assert.equal(keep.starts, 1)
-  assert.equal(board.state.streams.length, 1, 'exactly one measurement')
+  // Cold first, then warm: an unmaintained SCO link measures as silence, so a cold refusal
+  // is answered by starting the keepalive and measuring again. Two measurements, one call.
+  assert.equal(keep.starts, 1, 'escalated to the keepalive to measure it fairly')
+  assert.equal(keep.stops, 1, 'and rolled it back: SCO was opened to find out, and the answer was no')
+  assert.equal(board.state.streams.length, 2, 'a cold measurement and a warm one')
+  const cold = events.find(([, ev]) => ev === 'mic.probe.cold')
+  assert.ok(cold, 'the first measurement is logged, or the second one looks like a bug')
 
   // And the same deaf candidate is not re-probed every poll tick.
   const before = board.state.streams.length
@@ -326,4 +336,128 @@ test('the reference level resets on a switch, and taps are a window not a histor
   await router.refresh('test')
   assert.equal(router.refLevel().samples, 0, 'audio from the old microphone must not judge the new one')
   await router.stop()
+})
+
+test('a cold-deaf headset gets one fair chance: keep the SCO alive, then measure again', async () => {
+  // The refusal rule and the reality of this board disagree unless the router escalates: an
+  // SCO uplink with no downlink decays to digital zero within a couple of seconds, so a
+  // perfectly healthy headset worn by a person measures identical to one lying in a drawer.
+  // Cold measurement alone would refuse every real headset. So the cold refusal buys exactly
+  // one re-measurement with the keepalive up -- and if that is still deaf, the keepalive is
+  // taken back down (see the previous test).
+  const board = fakeBoard({ btBufs: [sparse(), tone(6000)] })
+  const { log, events } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const keep = { starts: 0, stops: 0, async start() { this.starts++; return { ok: true } }, async stop() { this.stops++; return { ok: true } } }
+  const seen = []
+  const router = new MicRouter({
+    board,
+    mode: 'auto',
+    log,
+    capture: cap,
+    current: { src: ONBOARD_NODE, kind: 'onboard' },
+    keepalive: null,
+    makeKeepalive: () => keep,
+    intervalMs: 60000,
+    probeSecs: 0.4,
+    utteranceOpen: () => false,
+    onEvent: (e) => seen.push(e),
+  })
+  router.tap(tone(1900))
+  const d = await router.refresh('test')
+  assert.equal(d.action, 'switch', 'warm numbers are fine, so the cold ones did not get the last word')
+  assert.equal(d.to, BT_NODE)
+  assert.equal(keep.starts, 1)
+  assert.equal(keep.stops, 0, 'committed to the headset: the keepalive stays with the route')
+  assert.equal(board.state.streams.length, 2)
+  assert.equal(cap.src, BT_NODE)
+  await router.stop()
+})
+
+test('a route that goes digital zero mid-session is replaced, not mourned', async () => {
+  // Nothing used to look at the microphone already in use, so a session that started healthy
+  // and lost its route stayed mute forever with a clean log. Exact zeros are the discriminator:
+  // a live analogue microphone always has hiss, so this is a verdict and the router is allowed
+  // to act on it without being asked.
+  const board = fakeBoard({ bt: true })
+  const { log, events } = collector()
+  const cap = fakeCapture(BT_NODE, 'bt')
+  const keep = { starts: 0, stops: 0, async start() { this.starts++; return { ok: true } }, async stop() { this.stops++; return { ok: true } } }
+  const seen = []
+  const router = new MicRouter({
+    board,
+    mode: 'auto',
+    log,
+    capture: cap,
+    current: { src: BT_NODE, kind: 'bt' },
+    keepalive: keep,
+    makeKeepalive: () => keep,
+    intervalMs: 60000,
+    probeSecs: 0.4,
+    deafStreak: 2,
+    utteranceOpen: () => false,
+    onEvent: (e) => seen.push(e),
+  })
+  const dead = Buffer.alloc(tone(6000).length) // 1.6 s of pure zeros
+  router.tap(dead)
+  const first = await router.refresh('test')
+  assert.equal(first.action, 'none', 'one poll of zeros is not yet a verdict')
+  router.tap(dead)
+  const second = await router.refresh('test')
+  assert.equal(second.action, 'switch')
+  assert.equal(second.to, ONBOARD_NODE)
+  assert.equal(cap.src, ONBOARD_NODE)
+  assert.equal(keep.stops, 1, 'leaving the headset stops its keepalive too')
+  assert.ok(seen.some((e) => e.kind === 'deaf'), 'the console has to say why the mic changed under the user')
+  assert.ok(events.some(([, ev]) => ev === 'mic.deaf'))
+  await router.stop()
+})
+
+test('Keepalive.start reaps an orphan loop before starting its own', async () => {
+  // The script only refuses a second loop while its pidfile is alive. A loop whose pidfile is
+  // gone -- session killed without its stop, /run cleared by a reboot -- keeps feeding silence
+  // into a device it last remembered. One ran on this board for 72 minutes into a headset that
+  // had already disconnected, and nobody owned it.
+  const cmds = []
+  const board = {
+    async exec(cmd) {
+      cmds.push(cmd)
+      if (cmd.startsWith('test -f')) return { code: 0, text: 'YES\n' }
+      if (cmd.trimEnd().endsWith(' stop')) return { code: 0, text: '清掉了\n' }
+      return { code: 0, text: '保活已启动\n' }
+    },
+    async put() { return { code: 0 } },
+  }
+  const { log, events } = collector()
+  const k = new Keepalive({ board, remote: '/tmp/bt_keepalive.sh', log })
+  await k.start()
+  const iStop = cmds.findIndex((c) => c.trimEnd().endsWith(' stop'))
+  const iStart = cmds.findIndex((c) => c.trimEnd().endsWith(' start'))
+  assert.ok(iStop >= 0 && iStart >= 0 && iStop < iStart, 'must stop leftovers before starting')
+  assert.ok(events.some(([, ev]) => ev === 'keepalive.reap'), 'a leftover it killed deserves one warn line')
+})
+
+test('a renamed onboard node is not a candidate', async () => {
+  // PipeWire renamed this board's capture node across reboots, and the project's two mic-name
+  // queries tie-break differently. If a rename counts as a candidate, the router "refuses" a
+  // microphone that never changed -- once per poll -- and a router that works starts looking
+  // broken in the log. Only headset-versus-board is a decision worth announcing.
+  const d = planSwitch({
+    current: { src: 'alsa_input.platform-aic3104_analog.stereo-fallback', kind: 'onboard' },
+    resolved: { src: 'alsa_input.platform-sound-aic3104.stereo-fallback', kind: 'onboard' },
+    probe: null,
+    ref: null,
+  })
+  assert.equal(d.action, 'none')
+  assert.equal(d.reason, 'same_kind')
+  assert.equal(d.reason === 'no_audio', false, 'it must not be reported as a failed measurement')
+
+  // The other direction still is a decision: the same node family, but this time a headset.
+  const toBt = planSwitch({
+    current: { src: 'alsa_input.platform-aic3104_analog.stereo-fallback', kind: 'onboard' },
+    resolved: { src: BT_NODE, kind: 'bt' },
+    probe: null,
+    ref: null,
+  })
+  assert.equal(toBt.action, 'refuse', 'a headset with no measurement is still not trusted')
 })

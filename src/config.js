@@ -120,6 +120,10 @@ export const DEFAULTS = {
   // rms and voiced share. Relative because no absolute number survives a quiet room.
   'listen.deaderRatio': { env: 'DUCK_LISTEN_DEADER_RATIO', def: 0.3, kind: 'float' },
   'listen.refuseCooldownS': { env: 'DUCK_LISTEN_REFUSE_COOLDOWN_S', def: 20, kind: 'float' },
+  // How many consecutive polls of pure digital zero on the microphone IN USE count as "that
+  // route went deaf under us". A live analogue mic always has nonzero hiss, so exact zeros are
+  // not a quiet room; they are a dead route. 3 polls x 5 s = a 15 s verdict, not a twitch.
+  'listen.deafStreak': { env: 'DUCK_LISTEN_DEAF_STREAK', def: 3, kind: 'int' },
   // Override only. Empty means "locate asr/scripts/bt_keepalive.sh in the package", which is
   // what almost everyone wants; a required-but-undocumented path is how a shipped script ends
   // up looking like a missing dependency.
