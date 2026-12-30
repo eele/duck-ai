@@ -24,6 +24,7 @@ import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
 import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource, SOURCE_COMMANDS, probeSource } from './listen/asr.js'
+import { MicRouter } from './listen/micRouter.js'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
 import { findVadScript } from './listen/vadWorker.js'
@@ -406,13 +407,68 @@ async function main(argv) {
           else if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
         },
       })
+      // The headset connects and leaves on its own, so the choice made above is only correct
+      // until it does. The router re-runs the same plan on a timer, measures a candidate
+      // before trusting it, and owns the SCO keepalive for as long as a headset mic is the
+      // one listening -- the keepalive is part of the route, not a startup ceremony.
+      let router = null
+      const currentKindRef = { v: foundSrc.kind }
       const cap = new Capture({
         board,
         src,
         log,
         latencyMs: Number(cfg.values['asr.latencyMs']),
-        onData: (b) => asr.feed(b),
+        onData: (b) => {
+          router?.tap(b)
+          asr.feed(b)
+        },
       })
+      if (cfg.values['listen.inputWatch']) {
+        router = new MicRouter({
+          board,
+          mode: want,
+          log,
+          capture: cap,
+          current: foundSrc,
+          keepalive: keep,
+          makeKeepalive: () =>
+            new Keepalive({
+              board,
+              local: String(cfg.values['asr.keepaliveScript'] || '') || undefined,
+              remote: String(cfg.values['asr.keepalivePath']),
+              log,
+            }),
+          intervalMs: Number(cfg.values['listen.inputPollS']) * 1000,
+          probeSecs: Number(cfg.values['listen.switchProbeS']),
+          deafPeak: Number(cfg.values['listen.deafPeak']),
+          deaderRatio: Number(cfg.values['listen.deaderRatio']),
+          refuseCooldownMs: Number(cfg.values['listen.refuseCooldownS']) * 1000,
+          utteranceOpen: () => loop.open,
+          onEvent: ({ kind, decision, probe, ref, keepalive }) => {
+            const nm = (k) => (k === 'bt' ? '耳机麦' : '板载麦')
+            const nums = probe && probe.samples
+              ? `（rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
+                (ref && ref.samples ? `，现在的${nm(currentKindRef.v)}：rms=${ref.rms.toFixed(0)} 有声=${ref.voicedPct.toFixed(1)}%` : '') +
+                '）'
+              : ''
+            if (kind === 'switch' && decision.kind === 'bt') {
+              process.stdout.write(`🎧 耳机麦连上了 → 已切到耳机收音 ${keepalive?.ok ? '（保活已起）' : '（保活没起，耳机麦可能只送数字零！）'}\n   ${decision.to}\n`)
+              currentKindRef.v = 'bt'
+            } else if (kind === 'switch') {
+              process.stdout.write(`🔇 耳机不在了 → 已切回${nm(decision.kind)}收音\n   ${decision.to}\n`)
+              currentKindRef.v = decision.kind
+            } else if (kind === 'refuse') {
+              const why = {
+                no_audio: '2 秒里一个样本都没收到',
+                digital_zero: '只有数字零',
+                deader_than_current: '比现在这只麦哑得多，八成没戴在耳朵上',
+              }[decision.reason] || decision.reason
+              process.stdout.write(`🎧 看到耳机麦 ${decision.to}\n   但没切过去：${why}${nums}。戴上耳机再说，或 node src/index.js start airpods\n`)
+            }
+          },
+        })
+        router.start()
+      }
       let heard = ''
       const origFinal = loop.handleFinal.bind(loop)
       loop.handleFinal = async (p) => {
@@ -421,12 +477,19 @@ async function main(argv) {
         return r
       }
       process.on('SIGINT', () => {
-        Promise.all([cap.stop().catch(() => {}), asr.stop().catch(() => {}), keep?.stop().catch(() => {}), speaker.close?.().catch(() => {})])
-          .finally(() => process.exit(130))
+        Promise.all([
+          cap.stop().catch(() => {}),
+          asr.stop().catch(() => {}),
+          (router ? router.stop() : Promise.resolve(keep?.stop()?.catch(() => {}))).catch(() => {}),
+          speaker.close?.().catch(() => {}),
+        ]).finally(() => process.exit(130))
       })
       asr.start()
       cap.start()
-      process.stdout.write(`🎙  ${foundSrc.kind}:${src} — 听着（${secs}s），${foundSrc.kind === 'bt' ? '戴上耳机' : '对着鸭子'}说话\n`)
+      process.stdout.write(
+        `🎙  ${foundSrc.kind}:${src} — 听着（${secs}s），${foundSrc.kind === 'bt' ? '戴上耳机' : '对着鸭子'}说话` +
+          (router ? `；每 ${cfg.values['listen.inputPollS']}s 重选一次麦，换麦会打印出来\n` : '\n'),
+      )
       // secs < 0: keep listening until the turn budget is spent (or Ctrl-C).
       const deadline = secs > 0 ? Date.now() + secs * 1000 : Infinity
       while (Date.now() < deadline) {
@@ -439,7 +502,7 @@ async function main(argv) {
       await cap.stop()
       await speaker.idle() // let a spoken answer finish before the worker goes away
       await asr.stop()
-      await keep?.stop()
+      await (router ? router.stop() : keep?.stop())
       log.info('listen.done', { heard_chars: heard.length, tts: speaker.daemonStatus?.(), ...asr.stats() })
       await speaker.close?.()
       if (!heard) {

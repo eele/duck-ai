@@ -109,6 +109,17 @@ export const DEFAULTS = {
   'listen.btEach': { env: 'DUCK_BT_EACH', def: 12 },
   'listen.btScript': { env: 'DUCK_BT_ENSURE_SCRIPT', def: '' },
   'listen.keepalive': { env: 'DUCK_LISTEN_KEEPALIVE', def: true, kind: 'bool' },
+  // Mid-session microphone routing. The headset is a shared device that connects and leaves
+  // on its own, so picking once at startup is wrong in both directions; see micRouter.js.
+  'listen.inputWatch': { env: 'DUCK_LISTEN_INPUT_WATCH', def: true, kind: 'bool' },
+  'listen.inputPollS': { env: 'DUCK_LISTEN_INPUT_POLL_S', def: 5, kind: 'float' },
+  'listen.switchProbeS': { env: 'DUCK_LISTEN_SWITCH_PROBE_S', def: 1.5, kind: 'float' },
+  // Below this peak a probe window is digital zero, not a quiet room.
+  'listen.deafPeak': { env: 'DUCK_LISTEN_DEAF_PEAK', def: 400, kind: 'int' },
+  // A candidate is refused when it is this much deader than the mic already in use, on both
+  // rms and voiced share. Relative because no absolute number survives a quiet room.
+  'listen.deaderRatio': { env: 'DUCK_LISTEN_DEADER_RATIO', def: 0.3, kind: 'float' },
+  'listen.refuseCooldownS': { env: 'DUCK_LISTEN_REFUSE_COOLDOWN_S', def: 20, kind: 'float' },
   // Override only. Empty means "locate asr/scripts/bt_keepalive.sh in the package", which is
   // what almost everyone wants; a required-but-undocumented path is how a shipped script ends
   // up looking like a missing dependency.

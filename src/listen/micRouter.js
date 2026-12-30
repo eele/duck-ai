@@ -1,0 +1,300 @@
+import { resolveSource, probeSource, pcmLevel } from './asr.js'
+
+/**
+ * Mid-session microphone routing.
+ *
+ * `start` used to choose the microphone once and keep it for the rest of the session, which
+ * makes every real-world event a wrong answer: the headset connects two seconds after the
+ * duck started listening and is never noticed, or the headset walks off to a phone mid-
+ * conversation and the duck goes deaf while still capturing a node that no longer exists.
+ * Both were measured, both produce the same symptom (「听不到」), and neither is visible in
+ * any log line that exists today.
+ *
+ * The shape is: notice (poll the same plan `start` used) → measure the candidate → commit
+ * only if the measurement is not obviously deaf → and treat the SCO keepalive as part of the
+ * switch, not as a startup step.
+ *
+ * Why measurement and not the connection event: a headset input node that exists but hears
+ * nothing is the normal case, not the exception -- earbuds on a desk, in-ear detection
+ * muting the microphone, SCO degraded for want of a downlink. Measured 2026-12-29 in one
+ * room in the same minute: the bluez source arrived at rms 150 / voiced 0.19% while the
+ * board mic next to it arrived at rms 1307 / voiced 24.8%. An event-driven switch would have
+ * committed to the deaf one and reported success.
+ */
+
+/** Anything under this peak over the probe window is digital zero, not a quiet room. */
+const DEAF_PEAK = 400
+/**
+ * A candidate is refused when it is dramatically deader than the microphone already in use,
+ * on both rms and voiced share. Relative, because no absolute threshold works: a worn
+ * headset in a quiet room is legitimately quiet, and the same 150 rms is fine next to a
+ * silent room and damning next to a board mic at 1307.
+ */
+const DEADER_RATIO = 0.3
+/** 2 s of s16le mono at 16k: what the reference level is measured over. */
+const REF_WINDOW_BYTES = 2 * 16000 * 2
+
+/**
+ * The decision, with no board, no capture and no clock in it, so the rules above can be
+ * argued about in a test file instead of over SSH.
+ *
+ * @param current  {{src: string, kind: string}} what is capturing right now
+ * @param resolved what the plan prefers right now (resolveSource output)
+ * @param probe    measurement of the candidate (probeSource output), or null
+ * @param ref      measurement of the current source over the probe window, or null
+ */
+export function planSwitch({ current, resolved, probe, ref, deafPeak = DEAF_PEAK, deaderRatio = DEADER_RATIO }) {
+  const from = current?.src ?? ''
+  const to = resolved?.src ?? ''
+  if (!to) return { action: 'none', reason: 'no_source_at_all', from, to: '' }
+  if (to === from) return { action: 'none', reason: 'same', from, to }
+
+  // The headset is gone and something else answered. Falling back is never gated: there is
+  // no candidate to be fooled by, and every second of probing is a second of not hearing the
+  // person who is still talking to the duck.
+  if (current?.kind === 'bt' && resolved.kind !== 'bt') {
+    return { action: 'switch', reason: 'headset_gone', from, to, kind: resolved.kind, needsKeepalive: false, probeRequired: false }
+  }
+
+  // Anything else means moving *to* a headset (or to a re-created node of one), which is
+  // exactly the case that lies. Measure first.
+  if (!probe || !probe.samples) return { action: 'refuse', reason: 'no_audio', from, to, kind: resolved.kind }
+  if (probe.peak < deafPeak) return { action: 'refuse', reason: 'digital_zero', from, to, kind: resolved.kind }
+  if (ref && ref.samples && probe.rms < ref.rms * deaderRatio && probe.voicedPct < ref.voicedPct * deaderRatio) {
+    return { action: 'refuse', reason: 'deader_than_current', from, to, kind: resolved.kind }
+  }
+  return {
+    action: 'switch',
+    reason: probe.rms >= ref?.rms * deaderRatio && ref?.samples ? 'probe_passed_or_better_than_current' : 'probe_passed_no_reference',
+    from,
+    to,
+    kind: resolved.kind,
+    needsKeepalive: resolved.kind === 'bt',
+    probeRequired: true,
+  }
+}
+
+export class MicRouter {
+  /**
+   * @param capture      the running Capture; switched in place (stop, new src, start)
+   * @param keepalive    the Keepalive instance `start` created, if any
+   * @param makeKeepalive () => Keepalive, used when switching into a headset without one
+   * @param current      {{src, kind}} what is capturing now
+   * @param utteranceOpen () => boolean: defer the switch out of a live utterance
+   * @param onEvent      ({kind, ...}) => void: the human-readable line is the caller's job
+   */
+  constructor({
+    board,
+    mode,
+    log,
+    capture,
+    current,
+    keepalive = null,
+    makeKeepalive,
+    intervalMs = 5000,
+    probeSecs = 1.5,
+    deafPeak = DEAF_PEAK,
+    deaderRatio = DEADER_RATIO,
+    refuseCooldownMs = 20000,
+    utteranceOpen = () => false,
+    onEvent,
+  }) {
+    this.board = board
+    this.mode = mode
+    this.log = log
+    this.capture = capture
+    this.current = { src: current?.src ?? '', kind: current?.kind ?? '' }
+    this.keepalive = keepalive
+    this.makeKeepalive = makeKeepalive
+    this.intervalMs = Math.max(1000, Number(intervalMs) || 5000)
+    this.probeSecs = Math.max(0.4, Number(probeSecs) || 1.5)
+    this.deafPeak = Number(deafPeak) || DEAF_PEAK
+    this.deaderRatio = Number(deaderRatio) || DEADER_RATIO
+    this.refuseCooldownMs = Math.max(0, Number(refuseCooldownMs) || 0)
+    this.utteranceOpen = utteranceOpen
+    this.onEvent = onEvent
+    this.timer = null
+    this._busy = false
+    this._ref = []
+    this._refBytes = 0
+    this._refused = new Map()
+    this._lastProbe = null
+    this.switches = 0
+    /**
+     * resolveSource logs the node it picked, which is exactly what the startup line is for.
+     * Polled every few seconds that becomes twelve identical lines a minute about a
+     * microphone that did not change, and a session log where the interesting events are
+     * buried in a heartbeat is worse than no log. The quiet logger drops only that event;
+     * a change still prints, through mic.watch below, with the numbers attached.
+     */
+    this._quietLog = {
+      info: (ev, f) => {
+        if (ev === 'mic.source') return
+        log?.info?.(ev, f)
+      },
+      warn: (ev, f) => log?.warn?.(ev, f),
+      error: (ev, f) => log?.error?.(ev, f),
+      debug: () => {},
+    }
+  }
+
+  /** Tap of the live capture, used as the reference the candidate is compared against. */
+  tap(buf) {
+    this._ref.push(buf)
+    this._refBytes += buf.length
+    while (this._refBytes > REF_WINDOW_BYTES && this._ref.length > 1) {
+      this._refBytes -= this._ref.shift().length
+    }
+  }
+
+  refLevel() {
+    return pcmLevel(Buffer.concat(this._ref))
+  }
+
+  /**
+   * One check. Public and awaited by the caller so a test (and the CLI, right after a
+   * headset connects) can force it without waiting for the timer.
+   */
+  async refresh(reason = 'poll') {
+    if (this._busy) return { action: 'none', reason: 'busy' }
+    this._busy = true
+    try {
+      const resolved = await resolveSource(this.board, this.mode, this._quietLog)
+      const refused = this._refused.get(resolved.src)
+      if (refused && Date.now() - refused.at < this.refuseCooldownMs) {
+        // One loud refusal per candidate. Re-probing a deaf headset every five seconds spams
+        // the log with the same fact and costs an extra capture stream each time.
+        return { action: 'none', reason: 'in_refusal_cooldown', to: resolved.src, refused_reason: refused.reason }
+      }
+      const decision = await this._decide(resolved)
+      this._logDecision(decision, reason)
+      if (decision.action === 'refuse') {
+        this._refused.set(decision.to, { at: Date.now(), reason: decision.reason })
+        this.onEvent?.({ kind: 'refuse', decision, probe: this._lastProbe, ref: this._lastRef })
+        return decision
+      }
+      if (decision.action !== 'switch') return decision
+      if (this.utteranceOpen()) {
+        this.log?.info?.('mic.switch.defer', { from: decision.from, to: decision.to, reason: 'utterance_in_progress' })
+        return { ...decision, action: 'none', reason: 'deferred_utterance' }
+      }
+      await this._commit(decision)
+      return decision
+    } catch (e) {
+      this.log?.warn?.('mic.watch.error', { err: String(e?.message ?? e).slice(0, 160) })
+      return { action: 'none', reason: 'error' }
+    } finally {
+      this._busy = false
+    }
+  }
+
+  async _decide(resolved) {
+    const ref = this.refLevel()
+    this._lastRef = ref
+    let probe = null
+    if (resolved.src && resolved.src !== this.current.src && resolved.kind === 'bt') {
+      // Start the keepalive before measuring. Without a downlink stream the SCO link
+      // delivers digital zero a couple of seconds after it comes up, so a headset measured
+      // without it is measured dead -- and refused -- for a reason that has nothing to do
+      // with the earbuds.
+      await this._ensureKeepalive()
+      probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
+    }
+    this._lastProbe = probe
+    return planSwitch({
+      current: this.current,
+      resolved,
+      probe,
+      ref,
+      deafPeak: this.deafPeak,
+      deaderRatio: this.deaderRatio,
+    })
+  }
+
+  _logDecision(d, reason) {
+    if (d.action === 'none' && d.reason === 'same') return
+    const fields = {
+      reason,
+      from_kind: this.current.kind,
+      to_kind: d.kind || '',
+      from: d.from,
+      to: d.to,
+      why: d.reason,
+      probe_rms: this._lastProbe ? +this._lastProbe.rms.toFixed(1) : -1,
+      probe_peak: this._lastProbe?.peak ?? -1,
+      probe_voiced_pct: this._lastProbe ? +this._lastProbe.voicedPct.toFixed(2) : -1,
+      ref_rms: this._lastRef ? +this._lastRef.rms.toFixed(1) : -1,
+      ref_voiced_pct: this._lastRef ? +this._lastRef.voicedPct.toFixed(2) : -1,
+    }
+    if (d.action === 'refuse') this.log?.warn?.('mic.switch.refuse', fields)
+    else if (d.action === 'switch') this.log?.info?.('mic.watch.candidate', fields)
+    else this.log?.info?.('mic.watch', fields)
+  }
+
+  async _ensureKeepalive() {
+    if (this.keepalive) return { ok: true, why: 'already_running' }
+    if (!this.makeKeepalive) return { ok: false, why: 'no_factory' }
+    const k = this.makeKeepalive()
+    const r = await k.start()
+    if (r.ok) this.keepalive = k
+    else await k.stop().catch(() => {})
+    return r
+  }
+
+  async _commit(d) {
+    const toKind = d.kind
+    // Order matters twice over. Leaving a headset has to stop the keepalive (an orphan keeps
+    // playing its silent stream into a link that is gone), and entering one has to have the
+    // keepalive up before the new capture is trusted -- _ensureKeepalive already ran in
+    // _decide, this only covers the ungated fallback path.
+    const keepR = toKind === 'bt' ? await this._ensureKeepalive() : null
+    const oldKeepalive = this.keepalive
+    await this.capture.stop().catch?.(() => {})
+    this.capture.src = d.to
+    this.current = { src: d.to, kind: toKind }
+    this.switches++
+    // Audio from the previous microphone would poison the next comparison.
+    this._ref = []
+    this._refBytes = 0
+    this.capture.start()
+    if (toKind !== 'bt' && oldKeepalive) {
+      this.keepalive = null
+      await oldKeepalive.stop().catch(() => {})
+    }
+    this.log?.info?.('mic.switch', {
+      from: d.from,
+      to: d.to,
+      kind: toKind,
+      why: d.reason,
+      switches: this.switches,
+      keepalive: keepR ? `${keepR.ok ? 'on' : 'failed:' + (keepR.why || '')}` : oldKeepalive ? 'off' : 'none',
+      probe_rms: this._lastProbe ? +this._lastProbe.rms.toFixed(1) : -1,
+    })
+    this.onEvent?.({ kind: 'switch', decision: d, keepalive: keepR })
+  }
+
+  start() {
+    if (this.timer) return this
+    this.timer = setInterval(() => {
+      this.refresh('poll').catch(() => {})
+    }, this.intervalMs)
+    this.timer.unref?.()
+    this.log?.info?.('mic.watch.start', {
+      mode: this.mode,
+      interval_ms: this.intervalMs,
+      probe_secs: this.probeSecs,
+      current: this.current.src,
+      kind: this.current.kind,
+    })
+    return this
+  }
+
+  async stop() {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+    const k = this.keepalive
+    this.keepalive = null
+    if (k) await k.stop().catch(() => {})
+    return { switches: this.switches }
+  }
+}

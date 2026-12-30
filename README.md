@@ -90,6 +90,25 @@ recogniser can read. Two conditions are not optional:
   refuse to start a headset capture without it instead of recording convincing
   silence.
 
+### 会话中换麦（mic router）
+
+耳机是共享设备：它会在鸭子已经开始听之后才连上，也会在半句话中间被手机抢走。
+所以 `listen`/`start` 不再只在启动时选一次麦，而是每 `listen.inputPollS` 秒重跑一遍同一条
+计划（`src/listen/micRouter.js`），**并且先量再切**：
+
+| 打印 | 含义 |
+|---|---|
+| `🎧 耳机麦连上了 → 已切到耳机收音（保活已起）` + `mic.switch kind=bt why=probe_passed… keepalive=on` | 候选被量过（peak/rms/有声% 都在日志里），通过才切 |
+| `🔇 耳机不在了 → 已切回板载麦收音` + `mic.switch kind=onboard why=headset_gone keepalive=off` | 回落不等量——没有候选可骗人，每多量一秒就是少听一秒 |
+| `🎧 看到耳机麦 … 但没切过去：比现在这只麦哑得多…（rms=118 有声=0.2%，现在的板载麦：rms=1343 有声=42%）` + `mic.switch.refuse` | 存在≠在听。同一房间实测：戴没戴的耳机 rms=150/有声 0.19%，旁边板载麦 rms=1307/有声 24.8% |
+| `mic.switch.defer reason=utterance_in_progress` | 有话正被听到，下一次 tick 再切 |
+
+判据只有两条硬的 + 一条相对的（`listen.deafPeak` 以下算数字零；`listen.deaderRatio`
+倍于当前麦的哑算“没在听”；相对是因为**安静房间在健康麦上也很低**，绝对阈值会把好麦判死）。
+参考电平来自当前采集的 2 秒滑动窗口（切完即清空：旧麦的电平不能拿来判新麦）。
+同一只耳机的第二次拒绝有 `listen.refuseCooldownS` 静默期，不每 5 秒重复刷屏。
+关掉整套：`DUCK_LISTEN_INPUT_WATCH=false`。
+
 ### Recogniser backend
 
 Two engines are available and one config key picks between them.
