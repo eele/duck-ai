@@ -121,12 +121,30 @@ function parseArray(text) {
  * they do not change which microphone the plan would pick, and PipeWire emits them constantly.
  */
 export class InputNodeWatcher {
-  constructor({ board, log, onNodes, cmd = PW_DUMP_MONITOR, coalesceMs = 120 }) {
+  constructor({ board, log, onNodes, cmd = PW_DUMP_MONITOR, coalesceMs = 120, lifeS = 300, minLifeMs = 3000, restartBackoffMs = 200, maxQuickFailures = 3, onClosed = null }) {
     this.board = board
     this.log = log
     this.onNodes = onNodes
-    this.cmd = cmd
+    this.onClosed = onClosed
+    // The stream is bounded on purpose. Killing the local ssh process does not reliably kill
+    // the remote command, and `pw-dump -m` writes only when something CHANGES -- so an orphan
+    // it leaves behind can sit on the board for hours without ever noticing its stdout is gone.
+    // That is the same family of bug as the keepalive loop that ran 72 minutes into a headset
+    // that had disconnected: a stream nobody owns. A bounded lifetime means the board reaps it
+    // even if this process is SIGKILLed; the restart below is what keeps a healthy session
+    // covered, and each restart re-seeds the baseline, which recovers any delta that was lost.
+    this.lifeS = Math.max(30, Number(lifeS) || 300)
+    this.cmd = cmd === PW_DUMP_MONITOR
+      ? cmd.replace('exec pw-dump -m', `exec timeout --kill-after=5 ${this.lifeS} pw-dump -m`)
+      : cmd
+    this.minLifeMs = Math.max(0, Number(minLifeMs) ?? 3000)
+    this.restartBackoffMs = Math.max(0, Number(restartBackoffMs) || 200)
+    this.maxQuickFailures = Math.max(1, Number(maxQuickFailures) || 3)
     this.coalesceMs = Math.max(0, Number(coalesceMs) || 0)
+    this.restarts = 0
+    this._quickFails = 0
+    this._startedAt = 0
+    this._restartTimer = null
     this.child = null
     this.inputs = new Map() // node id -> node name
     this.baseline = false
@@ -137,30 +155,68 @@ export class InputNodeWatcher {
     this.stopped = false
   }
 
-  start() {
+  async start() {
     if (this.child) return { ok: true, why: 'already_running' }
     let child
     try {
-      child = this.board.stream(this.cmd, { label: 'mic.events' })
+      // Awaited on purpose. Board.stream happens to return its child synchronously, so an
+      // unawaited `child` looked fine in production and was a Promise in every test double that
+      // models a spawn honestly -- which meant the stdout/close handlers were attaching to a
+      // Promise and dropping every event on the floor. The same class of mistake this project
+      // keeps getting caught by: the fake is stricter than the real thing, and the real thing
+      // papers over it.
+      child = await this.board.stream(this.cmd, { label: 'mic.events' })
     } catch (e) {
       this.log?.warn?.('mic.events.failed', { err: String(e?.message ?? e).slice(0, 120) })
       return { ok: false, why: 'spawn_failed' }
     }
+    if (!child) {
+      this.log?.warn?.('mic.events.failed', { why: 'board.stream 没有返回子进程' })
+      return { ok: false, why: 'no_child' }
+    }
     this.child = child
+    this._startedAt = Date.now()
     child.stdout?.on?.('data', (b) => this._feed(b))
     child.stderr?.on?.('data', () => {}) // pw-dump is chatty on stderr; the dump on stdout is the channel
-    child.on?.('close', (code) => {
-      if (this.stopped) return
-      // The only liveness signal that is not a lie: PipeWire going quiet is normal (nothing
-      // changes in an idle session), so a byte-timeout would fire every session. An exit is
-      // real, and the caller's slow poll is what covers the silent-hang case.
-      this.log?.warn?.('mic.events.closed', { code, events: this.events, hint: '事件通道没了 → 路由器退回轮询节奏' })
-      this.child = null
-      this._flush()
-      this.onClosed?.(code)
-    })
+    // The only liveness signal that is not a lie: PipeWire going quiet is normal (nothing
+    // changes in an idle session), so a byte-timeout would fire in every session. An exit is
+    // real -- and see _onClose, where a bounded lifetime turns that exit into a re-sync.
+    child.on?.('close', (code) => this._onClose(code))
     this.log?.info?.('mic.events.start', { cmd: 'pw-dump -m' })
     return { ok: true, why: 'started' }
+  }
+
+  _onClose(code) {
+    if (this.stopped) return
+    const child = this.child
+    this.child = null
+    void child
+    this._flush()
+    const life = Date.now() - this._startedAt
+    this._quickFails = life < this.minLifeMs ? this._quickFails + 1 : 0
+    if (this._quickFails < this.maxQuickFailures) {
+      // 124 is the bounded lifetime expiring: expected, and worth more than a debug line
+      // because it is also the moment the baseline gets re-seeded.
+      this.restarts++
+      this.log?.[(code === 124 ? 'debug' : 'info')]?.('mic.events.restart', {
+        code, life_ms: life, restarts: this.restarts, events: this.events,
+      })
+      this.baseline = false
+      this.inputs = new Map()
+      this._restartTimer = setTimeout(() => {
+        this._restartTimer = null
+        if (!this.stopped) this.start()
+      }, this.restartBackoffMs)
+      this._restartTimer.unref?.()
+      return
+    }
+    // A channel that dies on arrival three times is not a channel. Say so once and hand the
+    // router back to polling, which is the only trigger left.
+    this.log?.warn?.('mic.events.closed', {
+      code, events: this.events, restarts: this.restarts, quick_fails: this._quickFails,
+      hint: '事件通道起不来了 → 路由器退回轮询节奏',
+    })
+    this.onClosed?.(code)
   }
 
   _feed(chunk) {
@@ -234,6 +290,8 @@ export class InputNodeWatcher {
 
   async stop() {
     this.stopped = true
+    if (this._restartTimer) clearTimeout(this._restartTimer)
+    this._restartTimer = null
     if (this._timer) clearTimeout(this._timer)
     this._timer = null
     const c = this.child

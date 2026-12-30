@@ -452,7 +452,7 @@ async function main(argv) {
         // allowed to be the only way anything gets noticed: if the child dies, the poll goes
         // back to the fast interval.
         watcher = new InputNodeWatcher({ board, log, onNodes: (p) => router?.onNodes(p) })
-        const ev = watcher.start()
+        const ev = await watcher.start()
         watcher.onClosed = () => router?.onEventsClosed()
         router = new MicRouter({
           board,
@@ -525,14 +525,25 @@ async function main(argv) {
         if (r?.text) heard = r.text
         return r
       }
+      // Ctrl-C is the path a user actually takes, and everything on it has to run: the
+      // exclusive-mode mute in particular, or the board stays deaf after the session that set
+      // it is gone. Which means the handler itself must not be able to die halfway -- and it
+      // used to: several of these stop() methods are synchronous, and `.catch` on undefined
+      // threw a TypeError that killed cleanup on the very first line (observed live
+      // 2026-12-29: SIGINT printed the crash instead of shutting down). Every step is now a
+      // thunk settled through the same defensive wrapper, so one throwing method cannot strand
+      // the ones behind it.
       process.on('SIGINT', () => {
+        const settle = (f) => {
+          try { return Promise.resolve(f()).catch(() => {}) } catch { return Promise.resolve() }
+        }
         Promise.all([
-          cap.stop().catch(() => {}),
-          asr.stop().catch(() => {}),
-          (watcher ? watcher.stop() : Promise.resolve()).catch(() => {}),
-          (router ? router.stop() : Promise.resolve(keep?.stop()?.catch(() => {}))).catch(() => {}),
-          releaseGate(),
-          speaker.close?.().catch(() => {}),
+          settle(() => cap.stop()),
+          settle(() => asr.stop()),
+          settle(() => watcher?.stop()),
+          settle(() => (router ? router.stop() : keep?.stop())),
+          settle(() => releaseGate()),
+          settle(() => speaker.close?.()),
         ]).finally(() => process.exit(130))
       })
       asr.start()

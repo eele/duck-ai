@@ -77,7 +77,7 @@ test('the first array is a baseline, not a storm of "microphones appeared"', asy
   const { log, events } = collector()
   const board = fakeBoard()
   const w = new InputNodeWatcher({ board, log, coalesceMs: 0, onNodes: (p) => seen.push(p) })
-  w.start()
+  await w.start()
   const child = board.state.child
   child.emitText(JSON.stringify([nodeObject(60, ALC), nodeObject(61, 'alsa_output.platform-sound-aic3104.stereo-fallback')]))
   assert.deepEqual(seen, [], 'seeding the map must not report the mics that were already there')
@@ -91,7 +91,7 @@ test('a headset appearing and leaving is reported by NAME, and volume moves are 
   const { log } = collector()
   const board = fakeBoard()
   const w = new InputNodeWatcher({ board, log, coalesceMs: 0, onNodes: (p) => seen.push(p) })
-  w.start()
+  await w.start()
   const child = board.state.child
   child.emitText(JSON.stringify([nodeObject(60, ALC)])) // baseline: onboard only
 
@@ -116,12 +116,13 @@ test('a headset appearing and leaving is reported by NAME, and volume moves are 
   await w.stop()
 })
 
-test('a burst is coalesced, a dead stream reports itself, and the MAC never reaches a log', async () => {
+test('a burst is coalesced, one death restarts the channel, and the MAC never reaches a log', async () => {
   const seen = []
   const { log, events } = collector()
   const board = fakeBoard()
-  const w = new InputNodeWatcher({ board, log, coalesceMs: 40, onNodes: (p) => seen.push(p) })
-  w.start()
+  let closed = 0
+  const w = new InputNodeWatcher({ board, log, coalesceMs: 40, onNodes: (p) => seen.push(p), onClosed: () => { closed++ } })
+  await w.start()
   const child = board.state.child
   child.emitText(JSON.stringify([nodeObject(60, ALC)]))
   // PipeWire re-creates a headset node on a profile switch: two adds inside one blink.
@@ -135,7 +136,12 @@ test('a burst is coalesced, a dead stream reports itself, and the MAC never reac
   // Death is the only liveness signal that is honest: an idle PipeWire sends nothing too, so a
   // byte-timeout would cry wolf every session. The caller drops back to the fast poll.
   child.emit('close', 0)
-  assert.ok(events.some(([, ev]) => ev === 'mic.events.closed'))
+  await new Promise((r) => setTimeout(r, 30))
+  // One death is not a verdict: the remote command has a bounded lifetime, so a restart is
+  // routine traffic. Only repeated failures count as a dead channel (next test).
+  assert.equal(closed, 0, 'a single restart must not be reported as a dead channel')
+  assert.ok(!events.some(([, ev]) => ev === 'mic.events.closed'), 'and it must not be logged as one')
+  assert.ok(!JSON.stringify(events).includes('A0_9D_12_34_62_0D_DD'), 'even the restart chatter carries no MAC')
 
   // The headset MAC is an installation fact. Logs get the kind of node, not the address.
   const masked = shortName(BT)
@@ -155,7 +161,7 @@ test('the watcher survives the way SSH actually delivers bytes: mid-object chunk
   const { log, events } = collector()
   const board = fakeBoard()
   const w = new InputNodeWatcher({ board, log, coalesceMs: 0, onNodes: (p) => seen.push(p) })
-  w.start()
+  await w.start()
   const child = board.state.child
   const dump = JSON.stringify([nodeObject(60, ALC), nodeObject(70, 'alsa_output.platform-sound-aic3104.stereo-fallback')], null, 2)
   // One byte at a time: the worst case a streaming parser can meet over SSH.
@@ -169,4 +175,46 @@ test('the watcher survives the way SSH actually delivers bytes: mid-object chunk
   assert.deepEqual(seen.pop(), { added: [BT], removed: [] })
   assert.ok(!events.some(([, ev]) => ev === 'mic.events.unparsable'), 'no array should have been dropped')
   await w.stop()
+})
+
+test('the remote stream is bounded, restarts on its own, and only gives up after real failures', async () => {
+  // Killing the local ssh process does not reliably kill the remote command, and pw-dump -m
+  // writes only on change -- an orphan can sit on the board for hours never noticing its
+  // stdout is gone. Same family as the keepalive loop that ran 72 minutes into a disconnected
+  // headset. So the lifetime is bounded on the board itself, and a healthy session restarts it.
+  const { log, events } = collector()
+  const board = fakeBoard([new FakeChild(), new FakeChild()])
+  const w = new InputNodeWatcher({ board, log, coalesceMs: 0, lifeS: 300, minLifeMs: 0, restartBackoffMs: 10, onNodes: () => {} })
+  const tick = () => new Promise((r) => setImmediate(r))
+  await w.start()
+  await tick() // board.stream is async: the child is wired one microtask later
+  assert.ok(board.state.cmds[0].includes('timeout'), 'the remote command must expire on the board, not on us')
+  assert.ok(board.state.cmds[0].includes('pw-dump -m'))
+  board.state.child.emitText(JSON.stringify([nodeObject(60, ALC)]))
+  board.state.child.emit('close', 124) // the bounded lifetime doing its job
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(board.state.cmds.length, 2, 'the channel came back by itself')
+  assert.equal(board.state.child, board.state.child)
+  assert.ok(!events.some(([, ev]) => ev === 'mic.events.closed'), 'an expected restart is not a failure')
+  assert.deepEqual([...w.inputs.values()], [], 'the new dump re-seeds the baseline')
+  await w.stop()
+
+  // A stream that dies on arrival three times is not a stream: give up loudly, once.
+  const { log: log2, events: events2 } = collector()
+  const board2 = fakeBoard([new FakeChild(), new FakeChild(), new FakeChild(), new FakeChild()])
+  let handedOff = 0
+  const w2 = new InputNodeWatcher({
+    board: board2, log: log2, coalesceMs: 0, minLifeMs: 60000, restartBackoffMs: 5, maxQuickFailures: 3,
+    onNodes: () => {}, onClosed: () => { handedOff++ },
+  })
+  w2.start()
+  for (let i = 0; i < 3; i++) {
+    await tick()
+    board2.state.child.emit('close', 1)
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  assert.equal(handedOff, 1, 'the router gets told exactly once that it is back to polling')
+  assert.equal(board2.state.cmds.length, 3, 'and it stops spawning after the third failure')
+  assert.ok(events2.some(([, ev]) => ev === 'mic.events.closed'))
+  await w2.stop()
 })
