@@ -168,7 +168,7 @@ export function langDirective(lang) {
  * there and that it came from its own eyes, or it will treat it as somebody else's photo
  * and answer about "your photo".
  */
-export function visionDirective(state, { reused = false } = {}) {
+export function visionDirective(state, { reused = false, canLook = false } = {}) {
   if (state === 'seen') {
     const where = reused
       // 「那右边呢？」 with the same frame is not answerable with a new view, and a model that
@@ -188,7 +188,16 @@ export function visionDirective(state, { reused = false } = {}) {
   // The state where a question about the scene arrived without a frame. Left silent, this
   // produced a gap the model filled with the persona's blindness confession -- which is the
   // bug this branch exists to kill. The eyes are fine; nobody asked them to look.
-  return 'No frame is attached to this message because this message did not ask you to look, not because your eyes are broken. If the question is about the surroundings, say you have not taken a look this time and that saying 「看看」 gets you one. Do not claim your eyes are broken, and do not describe the room from memory.'
+  if (!canLook) {
+    // No camera wired, or the tool is switched off: promising a look would be a lie the
+    // model believes, so this is the old sentence and it stays reachable on purpose.
+    return 'No frame is attached to this message because this message did not ask you to look, not because your eyes are broken. If the question is about the surroundings, say you have not taken a look this time and that saying 「看看」 gets you one. Do not claim your eyes are broken, and do not describe the room from memory.'
+  }
+  // The answer 「我看不到」 is not an answer about the room, it is a refusal to use an
+  // instrument that is working. The keyword gate prefetches when the sentence says 看;
+  // everything else -- 「我穿的什么颜色」「桌上有几个杯子」 -- has to be decided by the model,
+  // so this says who decides and what to do instead of confessing to blindness.
+  return 'No frame is attached to this message yet. Your eyes work: if the answer depends on what is in front of you, call duck_look to take one, then answer from what arrives. Do that even when the question never says the word 看 — 「我穿的什么颜色」「桌上有几个杯子」「这人手里是什么」 all need it. Never answer 「我看不到」 about something you could look at, never describe the room from memory, and never claim your eyes are broken.'
 }
 
 /**

@@ -130,9 +130,61 @@ export function trimContext(messages, opts = {}) {
  * conversation and must not be sent.
  * @param {Array<{role?: string}>} messages
  */
-export function toLlmMessages(messages) {
+export function toLlmMessages(messages, { image = null } = {}) {
   const KEEP = ['system', 'user', 'assistant', 'toolResult']
-  return (Array.isArray(messages) ? messages : []).filter((m) => KEEP.includes(m?.role))
+  let out = (Array.isArray(messages) ? messages : []).filter((m) => KEEP.includes(m?.role))
+  if (!image?.data) return out
+  // A frame the model asked for with duck_look has to arrive as a `user` message: an OpenAI
+  // shape `tool` result is text-only, and vLLM reads an image in there as nothing at all --
+  // the turn then answers "I see nothing" with a frame in the payload. So the tool result
+  // stays text (it must, the tool_call_id needs answering) and the picture rides along on
+  // the user turn that asked the question.
+  //
+  // The touched message is COPIED. Rewriting `content` in place would edit agent state, and
+  // state is the history: the frame would then be re-sent for the rest of the session.
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i]?.role !== 'user') continue
+    const m = out[i]
+    const parts = typeof m.content === 'string'
+      ? [{ type: 'text', text: m.content }]
+      : (Array.isArray(m.content) ? [...m.content] : [])
+    if (!parts.some((q) => q?.type === 'image')) {
+      out = [...out]
+      out[i] = { ...m, content: [...parts, { type: 'image', data: image.data, mimeType: image.mimeType ?? 'image/jpeg' }] }
+    }
+    break
+  }
+  return out
+}
+
+/**
+ * The duck's own eyes, as a tool the model can pull.
+ *
+ * The keyword gate in wantsLook is a prefetch, not an understanding: it grabs when the
+ * sentence contains a look word, a pointer-plus-question, or a follow-up within the topic
+ * window. 「我穿的什么颜色」 matches none of those, and no keyword list closes the gap without
+ * grabbing the camera for half of every conversation -- each grab restarts the vendor camera
+ * service for about a second. This is the tier that decides by meaning instead of by wording.
+ *
+ * Cost, stated plainly: a turn that uses it pays one extra provider round trip plus ~2.2 s
+ * of grab, so its time-to-first-audio lands around 4-5 s instead of 1.6 s. That is the price
+ * of an answer that is not 「我看不到」.
+ */
+export function makeLookTool(brain, { cacheMs = 10000 } = {}) {
+  return {
+    name: 'duck_look',
+    label: '看一眼',
+    description:
+      "Take one fresh frame with the duck's own camera and show it to you. Use it whenever the "
+      + 'answer depends on what is in front of the duck and no frame is attached to this message -- '
+      + 'including questions that never say the word 看, e.g. 「我穿的什么颜色」「桌上有几个杯子」「这人手里拿的是什么」. '
+      + 'Say 「我看一下」 in the same reply if it fits, then call this. One frame per call; the head cannot turn.',
+    parameters: { type: 'object', properties: {}, required: [] },
+    // vLLM sends `{}`; some models send a stray field, and a schema failure here is a turn
+    // that answers nothing.
+    prepareArguments: () => ({}),
+    execute: (toolCallId) => brain._runLookTool(toolCallId, { cacheMs }),
+  }
 }
 
 /** Cap a piece of text for the console, saying how much was left off. */
@@ -259,6 +311,16 @@ export class DuckBrain {
     this.lastLookAt = 0
     /** @type {{grab: (req?: object) => Promise<any>}|null} the duck's eyes, when wired up */
     this.camera = camera ?? null
+    /** A frame pulled by duck_look, waiting one request to be attached to the user turn. */
+    this._pendingLook = null
+    /** The last frame the model pulled, with its age. Lives longer than the one-shot above. */
+    this._lastFrame = null
+    /** Turns where the model pulled its own frame, and the failures among them. */
+    this.toolLooks = 0
+    this.toolLookFailures = 0
+    /** Whether this turn may promise a look at all; the persona says different things either way. */
+    this.canLook = Boolean(camera) && values['vision.enabled'] !== false && values['vision.tool'] !== false
+    this.tools = this.canLook ? [makeLookTool(this)] : []
 
     const built = models && model ? { models, model } : buildModels({ values })
     this.models = built.models
@@ -271,7 +333,7 @@ export class DuckBrain {
           systemPrompt: PERSONA,
           model: this.model,
           thinkingLevel: 'off',
-          tools: [],
+          tools: this.tools,
         },
         sessionId: `duck-${Date.now()}`,
         // Keep the spoken window small (F11 config: ctx.window / ctx.chars). A method on
@@ -280,7 +342,10 @@ export class DuckBrain {
         // hint was never even called, and "the directive reaches the model" was a claim
         // about code no test had run.
         transformContext: (messages) => this.transformContext(messages),
-        convertToLlm: toLlmMessages,
+        // One-shot on purpose: the frame the model pulled belongs to the request that asked
+        // for it. Left in place it would ride along on every later turn -- a five-turn-old
+        // picture attached to a question that never asked to look.
+        convertToLlm: (msgs) => toLlmMessages(msgs, { image: this._takePendingImage() }),
         streamFn: (model, context, options) =>
           this.models.streamSimple(model, context, {
             ...options,
@@ -319,7 +384,7 @@ export class DuckBrain {
     // model describes the room from the conversation; told the eyes are broken, it confesses
     // to a broken camera it does not have. Both are wrong answers, and they need different
     // corrections.
-    const vh = visionDirective(this.visionState, { reused: !!this.visionReused })
+    const vh = visionDirective(this.visionState, { reused: !!this.visionReused, canLook: this.canLook })
     if (vh) hints.push({ role: 'system', content: vh })
     const sent = hints.length ? [...hints, ...kept] : kept
     // Logged here because this is the last point where the messages are still text, and it
@@ -334,6 +399,77 @@ export class DuckBrain {
       this.log?.req?.('llm.in', { msgs: sent.length, chars: t.chars, img: t.images, answer_lang: this.answerLang }, { raw: t.text })
     }
     return sent
+  }
+
+  /**
+   * Hand the frame the model pulled to the request that asked for it, once.
+   *
+   * A method rather than three lines inside the Agent options, because those options are
+   * built once at construction and the fake agent in the tests never calls them -- a
+   * one-shot that can only be exercised through a live provider is a one-shot nobody has
+   * watched fire, and its failure mode (the frame never attaches, or attaches forever)
+   * reads as "the model is bad at vision".
+   */
+  _takePendingImage() {
+    const img = this._pendingLook?.image ?? null
+    if (img) this._pendingLook = null
+    return img
+  }
+
+  /**
+   * Body of duck_look. Kept on the brain (not inside the tool object) so the grab, the
+   * cache window and the failure state are reachable from tests without an Agent.
+   */
+  async _runLookTool(toolCallId, { cacheMs = 10000 } = {}) {
+    const t = Date.now()
+    if (!this.camera) {
+      this.visionState = 'failed'
+      this.toolLookFailures++
+      return { content: [{ type: 'text', text: '这只鸭子没有接摄像头，抓不到任何画面。' }], details: { reason: 'no_camera' }, isError: true }
+    }
+    // A model that calls the tool twice in one turn must not pay a second mediad restart and
+    // a second 2.2 s -- and it must not be handed a sentence saying "the picture is attached"
+    // for a picture that is not attached. Measured live: the model called duck_look twice, the
+    // one-shot frame had already gone out with the first follow-up, so the cached branch
+    // promised a frame the request did not carry, and the duck answered 「我眼睛不通」 about a
+    // working camera while a frame sat in the process. A request the model asked for a frame
+    // for gets the frame.
+    if (this._lastFrame && Date.now() - this._lastFrame.at < cacheMs) {
+      this._pendingLook = this._lastFrame
+      this.log?.info?.('brain.look.tool', { ms: Date.now() - t, cached: true, bytes: this._lastFrame.image.bytes })
+      return { content: [{ type: 'text', text: '你一秒钟前刚看过这一帧，它又附回给你了；头不能转，再问也是同一帧。' }], details: { cached: true } }
+    }
+    const got = await this.camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+    if (!got?.ok || !got.image) {
+      this.visionState = 'failed'
+      this.toolLookFailures++
+      this.log?.warn?.('brain.look.tool.fail', { ms: Date.now() - t, reason: got?.reason ?? 'no frame', backend: got?.backend })
+      return {
+        content: [{ type: 'text', text: `抓帧失败：${got?.reason ?? 'no frame'}。这帧没有，不要编。` }],
+        details: { reason: got?.reason ?? 'no frame' }, isError: true,
+      }
+    }
+    const bytes = Number(got.image.bytes ?? 0)
+    if (bytes > Number(this.values['vision.maxBytes'] ?? 400000)) {
+      this.visionState = 'failed'
+      this.toolLookFailures++
+      this.log?.warn?.('brain.look.tool.too_big', { bytes, max: Number(this.values['vision.maxBytes'] ?? 400000) })
+      return { content: [{ type: 'text', text: `抓到的帧太大（${bytes} 字节），被拒了。这帧没有，不要编。` }], details: { bytes }, isError: true }
+    }
+    this._lastFrame = { image: got.image, at: Date.now() }
+    this._pendingLook = this._lastFrame
+    this.visionState = 'seen'
+    this.visionReused = false
+    this.lastLookAt = Date.now()
+    this.toolLooks++
+    this.log?.info?.('brain.look.tool', {
+      ms: Date.now() - t, bytes, backend: got.backend, rotated: got.image.rotated ?? 0, cached: false,
+      tool_call_id: String(toolCallId ?? '').slice(0, 24),
+    })
+    return {
+      content: [{ type: 'text', text: '看一眼完成了，画面附在下面这条用户消息里，只有一帧，头不能转。' }],
+      details: { ms: Date.now() - t, bytes, backend: got.backend ?? '' },
+    }
   }
 
   _onEvent(event) {
@@ -396,6 +532,8 @@ export class DuckBrain {
     this.stopReason = ''
     this.turnSeq++
     this.turns++
+    // A frame pulled by last turn's duck_look belongs to last turn's question.
+    this._pendingLook = null
     // F5: which language the person used decides which language we answer in, and the
     // speaker's voice follows the same answer (a Chinese-only voice reading English text
     // voice -- a Chinese voice reading English is not an accent, it is unreadable).
@@ -489,6 +627,9 @@ export class DuckBrain {
         // the sentence matched no look word -- was in no line at all.
         this.log?.info?.('brain.look.skip', {
           reason: this.values['vision.auto'] === false ? 'vision.auto=off' : 'no_look_word',
+          // Without this the line reads as a dead end. It is not: the model can still pull a
+          // frame itself, and which of the two paths was available decided the answer.
+          tool: this.canLook,
           sceneish: sceneish(userText),
           text: String(userText ?? '').slice(0, 40),
         })

@@ -278,6 +278,11 @@ export const DEFAULTS = {
   // describe its memory of the room instead -- so this is a keyword gate, not a hint.
   'vision.enabled': { env: 'DUCK_VISION', def: true, kind: 'bool' },
   'vision.auto': { env: 'DUCK_VISION_AUTO', def: true, kind: 'bool' },
+  // Let the model pull a frame itself. The keyword gate in wantsLook is a zero-latency
+  // prefetch, not an understanding of the question: 「我穿的什么颜色」 has no look word and no
+  // pointer, and no keyword list closes that gap without grabbing the camera for half of
+  // every conversation. This switch adds `duck_look` to the request so the model decides.
+  'vision.tool': { env: 'DUCK_VISION_TOOL', def: true, kind: 'bool' },
   'vision.maxBytes': { env: 'DUCK_VISION_MAX_BYTES', def: 400000, kind: 'int' },
   // How long a scene stays "the topic" after a frame. Follow-ups (「那右边呢？」) carry no look
   // word and are still about what the duck is looking at, but they must not justify restarting

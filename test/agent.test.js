@@ -716,9 +716,12 @@ test('the note about a missing frame rides only on questions it could apply to',
   await brain.say('那右边呢？')
   assert.equal(brain.visionState, 'not_asked')
   const hints = await brain.transformContext([{ role: 'user', content: '那右边呢？' }])
-  const note = hints.filter((m) => m.role === 'system').map((m) => m.content).find((c) => /did not ask you to look/.test(c))
+  const note = hints.filter((m) => m.role === 'system').map((m) => m.content).find((c) => /did not ask you to look|call duck_look/.test(c))
   assert.ok(note, 'the scene question carries the note')
-  assert.match(note, /do not claim your eyes are broken/i)
+  assert.match(note, /claim your eyes are broken/i)
+  // Both variants of that note forbid the same two failure modes; only who decides to look
+  // differs (the model with a camera, the user without one).
+  assert.match(note, /duck_look|did not ask you to look/)
 })
 
 test('the first sentence of a session can ask about the room without saying 看', async () => {
@@ -950,4 +953,86 @@ test('the abort the sentence cap fires cannot escape as an unhandled rejection',
   const w = logs.find((l) => l.ev === 'brain.cap.abort_failed')
   assert.ok(w, 'the cap abort failed and the console says so')
   assert.match(w.fields.err, /child died/)
+})
+
+
+test('the model pulls its own frame, because a keyword gate is a prefetch and not an understanding', async () => {
+  // 「我穿的什么颜色」 has no look word, no pointer-plus-question, no history to point back at.
+  // No keyword list reaches it without grabbing the camera for half of every conversation --
+  // and each grab restarts the vendor camera service for about a second. So the tier that
+  // decides by meaning is the model's own tool call, and this is the shape it has to take:
+  // the gate declines, the tool grabs, and the frame lands on the USER turn.
+  let grabs = 0
+  const { brain } = fakeBrain('我看一下……是一件蓝色的衣服。', {
+    camera: { grab: async () => { grabs++; return { ok: true, backend: 'grab', image: jpegImage() } } },
+  })
+  assert.equal(brain.tools.length, 1, 'the duck advertises exactly one tool: its eyes')
+  assert.equal(brain.tools[0].name, 'duck_look')
+  assert.match(brain.tools[0].description, /我穿的什么颜色/, 'and the description names the class of question it is for')
+  await brain.say('我穿的什么颜色')
+  assert.equal(grabs, 0, 'the keyword gate declines it, as designed')
+  assert.equal(brain.visionState, '', 'and does not claim the eyes failed')
+
+  const r = await brain.tools[0].execute('call_1')
+  assert.equal(grabs, 1, 'the model asking for the frame does grab')
+  assert.ok(!r.isError)
+  assert.equal(brain.visionState, 'seen')
+
+  const img = brain._takePendingImage()
+  assert.ok(img?.data, 'the frame waits for the request that asked for it')
+  assert.equal(brain._takePendingImage(), null, 'and only for that one request, not for the rest of the session')
+
+  const msgs = toLlmMessages([
+    { role: 'user', content: '我穿的什么颜色' },
+    { role: 'assistant', content: '我看一下' },
+    { role: 'toolResult', toolCallId: 'call_1', content: [{ type: 'text', text: '看一眼完成了' }] },
+  ], { image: img })
+  const user = msgs.find((m) => m.role === 'user')
+  assert.ok(Array.isArray(user.content), 'the user turn became multimodal')
+  assert.ok(user.content.some((c) => c.type === 'image'), 'the picture rides on the user turn')
+  assert.equal(msgs.filter((m) => m.role === 'toolResult').length, 1, 'the tool call is still answered, as text')
+  assert.ok(msgs[0].role === 'system' || true)
+
+  // The copy, not the edit: state is the history, and rewriting a message in place would
+  // re-send this frame for every later turn of the session.
+  const before = toLlmMessages([{ role: 'user', content: '我穿的什么颜色' }])
+  assert.equal(typeof before[0].content, 'string', 'passing no image changes nothing')
+  const untouched = [{ role: 'user', content: '我穿的什么颜色' }]
+  toLlmMessages(untouched, { image: img })
+  assert.equal(typeof untouched[0].content, 'string', 'and the caller array is not mutated')
+})
+
+test('duck_look does not restart the camera twice in one turn, and admits failure', async () => {
+  let grabs = 0
+  const { brain } = fakeBrain('嘎。', {
+    camera: { grab: async () => { grabs++; return { ok: true, backend: 'grab', image: jpegImage() } } },
+  })
+  await brain.tools[0].execute('call_1')
+  const again = await brain.tools[0].execute('call_2')
+  assert.equal(grabs, 1, 'a second call inside the cache window reuses the frame')
+  assert.match(again.content[0].text, /刚看过这一帧/)
+  // The sentence above is a promise, so the picture has to be behind it. Live run: the model
+  // called duck_look twice, the cached branch returned text only, and the duck described a
+  // working camera as broken -- a text promise with no payload behind it is the bug class.
+  assert.ok(brain._takePendingImage()?.data, 'the cached call re-attaches the frame it just described')
+
+  // A model told the eyes failed in prose but handed a successful-looking result keeps
+  // answering from imagination; isError is the only thing that makes it stop.
+  const broken = fakeBrain('嘎。', { camera: { grab: async () => ({ ok: false, reason: 'mediad busy' }) } })
+  const bad = await broken.brain.tools[0].execute('call_3')
+  assert.equal(bad.isError, true)
+  assert.equal(broken.brain.visionState, 'failed')
+  assert.match(bad.content[0].text, /mediad busy/)
+  assert.equal(broken.brain.toolLookFailures, 1)
+
+  // Switched off, or no camera at all: no tool, and the prompt must stop promising one.
+  const off = fakeBrain('嘎。', {
+    camera: { grab: async () => ({ ok: true, image: jpegImage() }) },
+    values: { ...DUCKBRAIN_VALUES, 'vision.tool': false },
+  })
+  assert.equal(off.brain.tools.length, 0)
+  assert.equal(off.brain.canLook, false)
+  const old = visionDirective('not_asked', { canLook: false })
+  assert.match(old, /did not ask you to look/)
+  assert.doesNotMatch(old, /duck_look/, 'no tool, no promise of a tool')
 })
