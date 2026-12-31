@@ -3,6 +3,12 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { planSwitch, MicRouter } from '../src/listen/micRouter.js'
 import { SOURCE_COMMANDS, pcmLevel, Keepalive, BT_SOURCE_QUERY, pickBluezSource, resolveSource } from '../src/listen/asr.js'
+// WATCH_DEBUG=1 prints every router log line, for when a decision silently comes back 'none'.
+if (process.env.WATCH_DEBUG) {
+  const orig = globalThis.console
+  process.env.WATCH_DEBUG = ''
+  globalThis.__wd = (e, f) => orig.log('  WD', e, JSON.stringify(f ?? {}).slice(0, 160))
+}
 import { gateOnboardMic, ensureOnboardUnmuted } from '../src/audio/mic.js'
 
 const BT_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0'
@@ -116,6 +122,8 @@ function fakeKeepalive() {
 
 function collector() {
   const events = []
+  const sink = (lv, e, f) => { if (process.env.WATCH_DEBUG !== '' && globalThis.__wd) globalThis.__wd(e + ' @' + lv, f) }
+  events.__sink = sink
   return {
     events,
     log: {
@@ -566,11 +574,15 @@ test('exclusive mode does not rescue a deaf headset by switching to the board mi
     intervalMs: 600000, probeSecs: 0.4, utteranceOpen: () => false, onEvent: (e) => events.push(['event', e.kind]),
   })
   const dead = Buffer.alloc(tone(6000).length)
-  r.tap(dead)
-  await r._lastRefresh
-  await new Promise((r) => setTimeout(r, 220))
-  r.tap(dead)
-  await r._lastRefresh
+  // Deaf in exclusive mode is worked off as a ladder -- arm the SCO keepalive, then reopen the
+  // stream -- and only then does it become an accusation. So this drives enough windows to get
+  // there; what the test is about is that NONE of those steps is a switch to the board mic.
+  for (let i = 0; i < 4; i++) {
+    r.tap(dead)
+    await r._lastRefresh
+    await new Promise((res) => setTimeout(res, 220))
+    await r.refresh('deaf-check')
+  }
   assert.equal(cap.src, BT_NODE, 'no rescue switch')
   assert.ok(events.some((e) => e[1] === 'deaf'))
   assert.ok(events.some((e) => e[0] === 'warn' && e[1] === 'mic.deaf'))
@@ -716,7 +728,7 @@ test('"the node is gone" is not reported as "the microphone is deaf"', async () 
     rearmSettleMs: 0, onEvent: (e) => seen2.push(e),
   })
   router2.onNodes({ added: [], removed: [], known: [BT_NODE] })
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 6; i++) {
     router2.tap(ZEROS)
     await router2._lastRefresh
     await router2.refresh('deaf-check')
@@ -750,4 +762,67 @@ test('which bluez node to listen through is a decision, not a grep flag', async 
   assert.equal(r.src, B)
   assert.equal(r.kind, 'bt')
   assert.deepEqual(r.all, [B, A], 'every candidate comes back, so the router can ask the others')
+})
+
+test('a stream left attached to a destroyed node is reopened, because a same-name node is no switch', async () => {
+  // The reported bug, and the one my first round of fixes did NOT fix: the arrival event fired,
+  // the refusal was cleared, the keepalive was re-armed -- and it still never heard anything,
+  // because pw-record was linked to the node object that had been destroyed. The re-created node
+  // has the SAME name, so planSwitch sees nothing to switch to and the session reads exact zeros
+  // for the rest of its life. A fresh pw-record on that node measured a live idle floor
+  // (rms 3 / peak 23) while the session's stream measured zero: the stream, not the headset.
+  const board = fakeBoard({ bt: false, onboardAmplitude: 1900 })
+  const { log, events } = collector()
+  const cap = fakeCapture(BT_NODE, 'bt')
+  const keep = fakeKeepalive()
+  const seen = []
+  const router = new MicRouter({
+    board, capture: cap, current: { src: BT_NODE, kind: 'bt' }, mode: 'bt', log,
+    makeKeepalive: () => keep, intervalMs: 60000, probeSecs: 0.2, exclusive: true, rearmSettleMs: 0,
+    onEvent: (e) => seen.push(e),
+  })
+  router.onNodes({ added: [], removed: [BT_NODE], known: [ONBOARD_NODE] })
+  router.tap(ZEROS)
+  await router.refresh('deaf-check')
+  const startsWhileGone = cap.starts
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(cap.starts, startsWhileGone, 'while the node is gone, nothing is reopened')
+
+  // Back on: the node name is identical, so the only repair is a new stream.
+  board.state.bt = true
+  router.onNodes({ added: [BT_NODE], removed: [], known: [ONBOARD_NODE, BT_NODE] })
+  await router._lastRefresh
+  assert.ok(events.some(([, ev]) => ev === 'mic.recapture'), 'the capture stream was reopened')
+  assert.equal(seen.filter((e) => e.kind === 'recaptured').length, 1)
+  assert.ok(cap.stops >= 1 && cap.starts >= startsWhileGone + 1, 'stop then start, on the same node')
+  assert.equal(cap.src, BT_NODE, 'same node -- which is exactly why no switch was ever coming')
+  const reaped = board.state.execs.filter((c) => c.includes('pkill') && c.includes('w-record'))
+  assert.ok(reaped.length >= 1, 'the stale board-side stream is killed, not just detached locally')
+  assert.ok(reaped[0].includes('[p]w-record'), 'bracketed so pkill cannot match its own shell')
+  assert.ok(!reaped[0].includes('pw-record -'), 'and it never carries a bare pw-record pattern that would kill another session')
+  await router.stop()
+})
+
+test('one deaf episode is one line, and the cheap repair is tried before the accusation', async () => {
+  const board = fakeBoard({ bt: true, btBuf: ZEROS, onboardAmplitude: 1900 })
+  const { log, events } = collector()
+  const keep = fakeKeepalive()
+  const router = new MicRouter({
+    board, capture: fakeCapture(BT_NODE, 'bt'), current: { src: BT_NODE, kind: 'bt' }, mode: 'bt', log,
+    makeKeepalive: () => keep, intervalMs: 60000, probeSecs: 0.2, deafStreak: 2, exclusive: true,
+    rearmSettleMs: 0, recaptureGapMs: 60000, onEvent: () => {},
+  })
+  router.onNodes({ added: [], removed: [], known: [BT_NODE] })
+  const reasons = []
+  for (let i = 0; i < 6; i++) {
+    router.tap(ZEROS)
+    await router._lastRefresh
+    reasons.push((await router.refresh('deaf-check')).reason)
+  }
+  assert.ok(reasons.includes('keepalive_armed'), 'cheap repair 1: the SCO link was never armed')
+  assert.ok(reasons.includes('recaptured'), 'cheap repair 2: reopen the stream')
+  const warns = events.filter(([, ev]) => ev === 'mic.deaf')
+  assert.equal(warns.length, 1, `one accusation per episode, got ${warns.length} (it was 52 in 4 minutes live)`)
+  assert.equal(events.filter(([, ev]) => ev === 'mic.recapture').length, 1, 'and it does not reopen the stream every window')
+  await router.stop()
 })

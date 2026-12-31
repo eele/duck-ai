@@ -1,4 +1,16 @@
 import { resolveSource, probeSource, pcmLevel } from './asr.js'
+import { reapStaleCapture } from '../audio/mic.js'
+
+/**
+ * Call something that may be synchronous, may return a promise, or may throw on the spot, and
+ * always come back with a settled promise. Teardown paths need this on every step: the injected
+ * capture/keepalive objects are sync in some implementations and async in others, and taking
+ * `.catch` off undefined throws on the FIRST line of a cleanup, so nothing behind it runs
+ * (ops-log 06 #87 -- and it came back in new code the same day, which is why it is a rule).
+ */
+const settled = (f) => {
+  try { return Promise.resolve(f()).catch(() => {}) } catch { return Promise.resolve() }
+}
 
 /**
  * Mid-session microphone routing.
@@ -124,6 +136,7 @@ export class MicRouter {
     exclusive = false,
     deafCheckMs = 400,
     rearmSettleMs = 700,
+    recaptureGapMs = 30000,
     utteranceOpen = () => false,
     onEvent,
   }) {
@@ -164,6 +177,15 @@ export class MicRouter {
     // A re-appearing headset gets one SCO re-arm (see _ensureKeepalive/restart), counted here so
     // a burst of events for the same arrival cannot spend the budget twice.
     this.rearmSettleMs = Math.max(0, Number(rearmSettleMs) || 700)
+    // Reopening the capture stream is the repair for a link that died under a live stream. It is
+    // cheap (~0.5 s) but not free: it costs the audio of that half-second. Budget: once per
+    // arrival (always right), plus self-heal attempts at most every recaptureGapMs.
+    this.recaptureGapMs = Math.max(5000, Number(recaptureGapMs) || 30000)
+    this.recaptures = 0
+    this._lastRecapture = 0
+    this._deafLadder = 0
+    this._recaptured = 0
+    this._deafAnnounced = false
     this._arrival = 0
     this._armed = 0
     this._liveInputs = null
@@ -282,7 +304,7 @@ export class MicRouter {
       // current source by itself.
       const live = this.refLevel()
       if (live.samples >= 16000 && live.peak === 0) this._deafStreak++
-      else this._deafStreak = 0
+      else { this._deafStreak = 0; this._deafAnnounced = false; this._deafLadder = 0 }
       // Zeros from a node that no longer EXISTS are not evidence about a microphone. Without
       // this split, a headset that walked off to a phone in exclusive mode (route deliberately
       // kept) read as 「耳机麦在送数字零」 forever -- an accusation against hardware that had
@@ -304,7 +326,33 @@ export class MicRouter {
         }
       }
       let mode = this.mode
+      let reopenForArrival = ''
+      // A deaf verdict in exclusive mode is tried against the two cheap repairs, in order of
+      // cost, before it is turned into an accusation about someone's earbuds:
+      //   1. no SCO keepalive running  -> the link itself degrades to silence in 2-3 s, so arm it
+      //   2. keepalive running         -> then it is very often a dead STREAM, not a dead mic:
+      //      measured on this duck, a fresh pw-record on the node showed a live idle floor
+      //      (rms 3 / peak 23) while the session's stream -- linked to the node object that the
+      //      disconnect destroyed -- read exact zero. Same node name, so no switch is coming.
+      //   3. both tried                -> say it, once.
       if (!nodeGone && this._deafStreak >= this.deafStreakMax) {
+        const present = !known || !known.length ? true : known.includes(this.current.src)
+        if (this.exclusive && present && this.current.src) {
+          this._deafLadder++
+          if (this._deafLadder === 1 && !this.keepalive) {
+            const k = await this._ensureKeepalive()
+            this.log?.warn?.('mic.keepalive.arm', {
+              src: this.current.src, ok: k.ok, why: k.why || '',
+              note: '耳机麦全零但保活根本没起：先喂 SCO 链路，再谈这只麦聋不聋',
+            })
+            this._deafStreak = 0
+            return { action: 'none', reason: 'keepalive_armed' }
+          }
+          if (this._deafLadder === 2 && Date.now() - this._lastRecapture > this.recaptureGapMs) {
+            await this._recapture('deaf_with_live_node')
+            return { action: 'none', reason: 'recaptured' }
+          }
+        }
         this._deafStreak = 0
         this.log?.warn?.('mic.deaf', {
           src: this.current.src,
@@ -337,7 +385,7 @@ export class MicRouter {
       // same fact: the old keepalive loop is happily playing its silent stream into a transport
       // that died with the previous connection, and _ensureKeepalive answers `already_running`.
       // One re-arm per arrival, then a beat for the new link to carry audio at all.
-      if (this._arrival && this._arrival !== this._armed && (resolved.kind === 'bt' || (this.exclusive && this.current.kind === 'bt'))) {
+      if (this._arrival > 0 && this._arrival !== this._armed && (resolved.kind === 'bt' || (this.exclusive && this.current.kind === 'bt'))) {
         this._armed = this._arrival
         const k = await this._ensureKeepalive({ restart: true })
         this.log?.info?.('mic.keepalive.rearm', {
@@ -345,6 +393,14 @@ export class MicRouter {
           note: '耳机重新出现，旧保活可能对着已死的 SCO → 重开一条再量',
         })
         if (this.rearmSettleMs) await new Promise((r) => setTimeout(r, this.rearmSettleMs))
+        // And reopen the stream. This is the part that actually fixes the reported symptom: the
+        // capture was linked to the node that got destroyed, the node came back UNDER THE SAME
+        // NAME, so there was no switch to make and no switch ever happened -- exact zeros until
+        // the process was restarted.
+        if (this._recaptured !== this._arrival && this.current.src) {
+          this._recaptured = this._arrival
+          reopenForArrival = this.current.src
+        }
       }
       if (this.exclusive && !resolved.src && this.current.kind === 'bt') {
         // The case that actually happens in exclusive mode: the headset node disappears, the
@@ -389,6 +445,13 @@ export class MicRouter {
       }
       const decision = await this._decide(resolved)
       this._logDecision(decision, reason)
+      // The headset came back and the decision is to stay on it: then the capture STREAM is the
+      // thing to fix, not the route. Done after the decision on purpose -- a switch starts a new
+      // stream by itself, and doing both would start the capture twice.
+      if (reopenForArrival && decision.action !== 'switch') {
+        await this._recapture('headset_reappeared')
+        if (decision.action === 'none') return { ...decision, recaptured: true }
+      }
       if (decision.action === 'refuse') {
         this._refused.set(decision.to, { at: Date.now(), reason: decision.reason })
         this.onEvent?.({ kind: 'refuse', decision, probe: this._lastProbe, ref: this._lastRef })
@@ -551,18 +614,42 @@ export class MicRouter {
     else this.log?.info?.('mic.watch', fields)
   }
 
+  /** Stop the board-side stream and start a fresh one on the SAME node. */
+  async _recapture(reason) {
+    const src = this.current.src
+    const kind = this.current.kind
+    const reap = await reapStaleCapture(this.board, src, { log: this.log, reason }).catch(() => ({ killed: 0 }))
+    await settled(() => this.capture.stop())
+    this.capture.src = src
+    this.current = { src, kind }
+    this._ref = []
+    this._refBytes = 0
+    this._deafStreak = 0
+    this._deafAnnounced = false
+    this._deafLadder = 0
+    this.recaptures++
+    this._lastRecapture = Date.now()
+    settled(() => this.capture.start())
+    this.log?.warn?.('mic.recapture', {
+      src, kind, reason, reaped: reap.killed,
+      note: '采集流挂在已销毁的节点上只会送数字零（同名重建不会触发切换）→ 重新开一条流',
+    })
+    this.onEvent?.({ kind: 'recaptured', current: { src, kind }, reason, reaped: reap.killed })
+    return { action: 'none', reason: 'recaptured' }
+  }
+
   async _ensureKeepalive({ restart = false } = {}) {
     if (this.keepalive && restart) {
       const old = this.keepalive
       this.keepalive = null
-      await old.stop().catch(() => {})
+      await settled(() => old.stop())
     }
     if (this.keepalive) return { ok: true, started: false, why: 'already_running' }
     if (!this.makeKeepalive) return { ok: false, started: false, why: 'no_factory' }
     const k = this.makeKeepalive()
     const r = await k.start()
     if (r.ok) this.keepalive = k
-    else await k.stop().catch(() => {})
+    else await settled(() => k.stop())
     return { ...r, started: !!r.ok }
   }
 
@@ -574,17 +661,17 @@ export class MicRouter {
     // _decide, this only covers the ungated fallback path.
     const keepR = toKind === 'bt' ? await this._ensureKeepalive() : null
     const oldKeepalive = this.keepalive
-    await this.capture.stop().catch?.(() => {})
+    await settled(() => this.capture.stop())
     this.capture.src = d.to
     this.current = { src: d.to, kind: toKind }
     this.switches++
     // Audio from the previous microphone would poison the next comparison.
     this._ref = []
     this._refBytes = 0
-    this.capture.start()
+    settled(() => this.capture.start())
     if (toKind !== 'bt' && oldKeepalive) {
       this.keepalive = null
-      await oldKeepalive.stop().catch(() => {})
+      await settled(() => oldKeepalive.stop())
     }
     this.log?.info?.('mic.switch', {
       from: d.from,

@@ -87,8 +87,13 @@ export const BT_SOURCE_QUERY =
 export const SOURCE_QUERY = 'pw-dump | grep -o \'alsa_input[^"]*aic3104[^"]*\' | head -1'
 
 /** The capture command. Node name is resolved fresh every time; ids change on reboot. */
-export function recordCommand(src, { latencyMs = 160 } = {}) {
-  return `pw-record --target '${src}' --rate 16000 --channels 1 --format s16 --latency ${latencyMs}ms -q 8 -`
+export function recordCommand(src, { latencyMs = 160, lifeS = 0 } = {}) {
+  const rec = `pw-record --target '${src}' --rate 16000 --channels 1 --format s16 --latency ${latencyMs}ms -q 8 -`
+  // A probe is a short-lived stream, and killing the LOCAL ssh does not kill the remote one:
+  // measured on this board, two pw-records from a session's 2-second probes were still running
+  // six minutes later, attached to a node whose transport had long since changed. The board
+  // reaps them on its own clock, so a probe cannot age into a leak.
+  return lifeS > 0 ? `timeout --kill-after=2 ${Math.ceil(lifeS)} ${rec}` : rec
 }
 
 
@@ -411,7 +416,7 @@ export function pcmLevel(buf) {
  * room, which is what --selftest supplies by having the duck say something.
  */
 export async function probeSource(board, src, { secs = 2, log } = {}) {
-  const child = board.stream(recordCommand(src), { label: 'mic-probe' })
+  const child = board.stream(recordCommand(src, { lifeS: secs + 3 }), { label: 'mic-probe' })
   const chunks = []
   child.stdout?.on?.('data', (b) => chunks.push(b))
   child.stderr?.on?.('data', () => {})

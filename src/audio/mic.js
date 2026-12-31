@@ -153,3 +153,31 @@ export async function gateOnboardMic(board, { log } = {}) {
     },
   }
 }
+
+/**
+ * Kill the board-side capture streams pointed at one named node, and say how many went.
+ *
+ * Why this exists: when the node a stream was linked to is destroyed (headset disconnected),
+ * the stream does not die with it -- it keeps delivering EXACT zeros, and because the
+ * re-created node comes back under the SAME name, the router has nothing to switch to. The
+ * session then stands on a dead stream, reads zeros, and accuses the headset of being deaf.
+ * The only repair is a new stream, and a new stream is only honest if the old one is really
+ * gone: pw-record on this board ignores SIGTERM (ops-log 06 #91), so `capture.stop()` alone
+ * can leave it attached.
+ *
+ * The pattern is bracketed (`[p]w-record`) so the shell running pkill cannot match itself, and
+ * the node name is validated first: it goes into a regex, and a node name is not input to trust.
+ */
+export async function reapStaleCapture(board, src, { log, reason = '' } = {}) {
+  const node = String(src ?? '').trim()
+  if (!/^[A-Za-z0-9._-]+$/.test(node)) {
+    log?.warn?.('mic.reap.rejected', { src: node.slice(0, 80), reason, note: '节点名不合格式，不拿去当 pkill 模式' })
+    return { ok: false, killed: 0, why: 'bad_node_name' }
+  }
+  const pat = `[p]w-record --target ${node}`
+  const before = Number.parseInt(String((await board.exec(`pgrep -fc ${JSON.stringify(pat)}`, { label: 'mic.reap.count' })).text ?? '').trim(), 10)
+  const r = await board.exec(`pkill -9 -f ${JSON.stringify(pat)}`, { label: 'mic.reap' })
+  const killed = Number.isFinite(before) ? before : 0
+  log?.[(killed ? 'warn' : 'info')]?.('mic.reap', { src: node, reason, matched: killed, exit: r.code })
+  return { ok: r.code === 0 || r.code === 1, killed }
+}
