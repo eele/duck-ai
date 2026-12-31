@@ -826,3 +826,50 @@ test('one deaf episode is one line, and the cheap repair is tried before the acc
   assert.equal(events.filter(([, ev]) => ev === 'mic.recapture').length, 1, 'and it does not reopen the stream every window')
   await router.stop()
 })
+
+test('a stalling link that blips is one episode, not a warning every few seconds', async () => {
+  // Live 2026-12-29 22:03: the headset went exact-zero again, the stream reopen did NOT fix it
+  // (a real SCO stall, not a dead stream), and the console printed 16 identical mic.deaf lines,
+  // five of them inside twelve seconds. The reason was a flag that cleared on 「峰值不是 0」:
+  // a stalling link is exactly where exact-zero windows and 12-count windows alternate. So the
+  // episode has to clear on proof of HEARING (peak like a working analogue mic), not on the
+  // absence of zeros -- and a quiet-but-alive microphone must not re-accuse either.
+  const blip = Buffer.alloc(2 * 16000)
+  blip.writeInt16LE(12, 0) // nonzero, and far below deafPeak: alive-looking, deaf-sounding
+  const board = fakeBoard({ bt: true, btBuf: ZEROS, onboardAmplitude: 1900 })
+  const { log, events } = collector()
+  const router = new MicRouter({
+    board, capture: fakeCapture(BT_NODE, 'bt'), current: { src: BT_NODE, kind: 'bt' }, mode: 'bt', log,
+    makeKeepalive: fakeKeepalive, intervalMs: 60000, probeSecs: 0.2, deafStreak: 2, exclusive: true,
+    rearmSettleMs: 0, onEvent: () => {},
+  })
+  router.onNodes({ added: [], removed: [], known: [BT_NODE] })
+  // Runs of exact zeros with a blip in between -- what the log actually showed -- so the verdict
+  // really does fire several times over the episode.
+  const stall = []
+  for (let i = 0; i < 4; i++) stall.push(ZEROS, ZEROS, ZEROS, blip)
+  for (const buf of stall) {
+    router.tap(buf)
+    await router._lastRefresh
+    await router.refresh('deaf-check')
+  }
+  assert.equal(events.filter(([, ev]) => ev === 'mic.deaf').length, 1,
+    'twelve windows of a stalling link, one sentence about it')
+  assert.equal(events.filter(([, ev]) => ev === 'mic.recapture').length, 1,
+    'and it does not keep reopening streams on a problem a reopen cannot fix')
+
+  // And the episode really does end when the microphone proves it can hear.
+  events.length = 0
+  router.tap(tone(4000))
+  await router._lastRefresh
+  await router.refresh('deaf-check')
+  router.onNodes({ added: [], removed: [], known: [BT_NODE] })
+  for (let i = 0; i < 4; i++) {
+    router.tap(ZEROS)
+    await router._lastRefresh
+    await router.refresh('deaf-check')
+  }
+  assert.equal(events.filter(([, ev]) => ev === 'mic.deaf').length, 1,
+    'after it heard a word, the next stall is allowed to speak up again')
+  await router.stop()
+})

@@ -137,6 +137,7 @@ export class MicRouter {
     deafCheckMs = 400,
     rearmSettleMs = 700,
     recaptureGapMs = 30000,
+    deafHoldMs = 60000,
     utteranceOpen = () => false,
     onEvent,
   }) {
@@ -181,11 +182,16 @@ export class MicRouter {
     // cheap (~0.5 s) but not free: it costs the audio of that half-second. Budget: once per
     // arrival (always right), plus self-heal attempts at most every recaptureGapMs.
     this.recaptureGapMs = Math.max(5000, Number(recaptureGapMs) || 30000)
+    // How long one deaf episode owns the console. A stalling SCO link does not go silent
+    // cleanly -- it sends mostly exact zeros with a blip in between -- and a flag that clears
+    // on any nonzero sample turns one bad minute into 16 identical warnings (live 22:03).
+    this.deafHoldMs = Math.max(5000, Number(deafHoldMs) || 60000)
     this.recaptures = 0
     this._lastRecapture = 0
     this._deafLadder = 0
     this._recaptured = 0
     this._deafAnnounced = false
+    this._deafEpisodeAt = 0
     this._arrival = 0
     this._armed = 0
     this._liveInputs = null
@@ -304,7 +310,18 @@ export class MicRouter {
       // current source by itself.
       const live = this.refLevel()
       if (live.samples >= 16000 && live.peak === 0) this._deafStreak++
-      else { this._deafStreak = 0; this._deafAnnounced = false; this._deafLadder = 0 }
+      else {
+        this._deafStreak = 0
+        // The episode clears on PROOF OF HEARING (a window that peaks like a working analogue
+        // microphone), or once the hold has run out -- not on the absence of exact zeros.
+        // Clearing on 「峰值不是 0，所以不算聋」 is what made the warning come back every few
+        // seconds through one stalled link: a stalling link is precisely the case where exact
+        // zero windows and 12-count windows alternate forever.
+        if (live.peak >= this.deafPeak || Date.now() - this._deafEpisodeAt > this.deafHoldMs) {
+          this._deafAnnounced = false
+          this._deafLadder = 0
+        }
+      }
       // Zeros from a node that no longer EXISTS are not evidence about a microphone. Without
       // this split, a headset that walked off to a phone in exclusive mode (route deliberately
       // kept) read as 「耳机麦在送数字零」 forever -- an accusation against hardware that had
@@ -353,7 +370,17 @@ export class MicRouter {
             return { action: 'none', reason: 'recaptured' }
           }
         }
+        // Exclusive mode has nowhere to switch to, so saying it twice adds nothing but noise --
+        // and this is the line that makes the flag above mean something. It was set for a whole
+        // commit without ever being read, which is how the 52-lines-in-4-minutes storm came back
+        // as 16 lines in 5 minutes with a "one per episode" fix in place and green tests.
+        if (this.exclusive && this._deafAnnounced) {
+          this._deafStreak = 0
+          return { action: 'none', reason: 'deaf_exclusive_announced', to: this.current.src }
+        }
         this._deafStreak = 0
+        this._deafAnnounced = true
+        this._deafEpisodeAt = Date.now()
         this.log?.warn?.('mic.deaf', {
           src: this.current.src,
           kind: this.current.kind,
