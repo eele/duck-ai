@@ -74,7 +74,10 @@ export class Camera {
       return { ok: true, image: this.cache.image, backend: this.backend, ms: Date.now() - t0, cached: true }
     }
     if (this.backend === 'off') {
-      return { ok: false, backend: 'off', ms: Date.now() - t0, reason: 'no capture backend enabled (DUCK_CAMERA_BACKEND=off)' }
+      // Reachable only when someone asked for it: the default is grab now, so `off` means
+      // "an operator took the eyes away on purpose", which is a different sentence than a
+      // forgotten environment variable.
+      return { ok: false, backend: 'off', ms: Date.now() - t0, reason: 'capture backend switched off explicitly (DUCK_CAMERA_BACKEND=off)' }
     }
     if (this.backend === 'webrtc') {
       const r = await this._grabByWebRtc(req)

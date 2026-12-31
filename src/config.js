@@ -264,7 +264,14 @@ export const DEFAULTS = {
   // defaults to swallowing two thirds of every answer.
   'speak.maxSentences': { env: 'DUCK_SPEAK_MAX_SENTENCES', def: 0, kind: 'int' },
 
-  'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'off' },
+  // Eyes on by default. `off` was the cautious default while the camera path was being
+  // debugged, but it failed the wrong way: a session started without the variable is blind,
+  // every look answers 「我看不到」, and the only trace is one line in the log -- so the
+  // dangerous configuration was the quiet one. An unset variable now means a working duck;
+  // DUCK_CAMERA_BACKEND=off is still the explicit way to take the eyes away, and an invalid
+  // value still falls back to `off` (with a reported problem) because that is operator error,
+  // not an absent default.
+  'camera.backend': { env: 'DUCK_CAMERA_BACKEND', def: 'grab' },
   'camera.device': { env: 'DUCK_CAMERA_DEVICE', def: '/dev/video0' },
   'camera.jpegQuality': { env: 'DUCK_CAMERA_JPEG_Q', def: 80, kind: 'int' },
   // The sensor sits a quarter turn off and mediad does not correct it -- the vendor page

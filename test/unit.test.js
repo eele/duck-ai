@@ -133,7 +133,21 @@ test('camera backend off says so instead of inventing a frame', async () => {
   const cam = new Camera(stubCfg('off'), null)
   const r = await cam.grab({})
   assert.equal(r.ok, false)
-  assert.match(r.reason, /backend=off|no capture backend/)
+  assert.match(r.reason, /switched off explicitly/i, 'off is a deliberate act now, and the sentence says so')
+  assert.match(r.reason, /DUCK_CAMERA_BACKEND=off/, 'and names the switch that did it')
+})
+
+test('the eyes are on unless someone takes them away', () => {
+  // The old default failed the wrong way: a session started without the variable was blind,
+  // every look answered 「我看不到」, and the evidence was one log line -- so the dangerous
+  // configuration was the quiet one. An absent variable now means a duck that can see.
+  assert.equal(loadConfig({ env: {}, ...quiet }).values['camera.backend'], 'grab')
+  assert.equal(new Camera(stubCfg(String(loadConfig({ env: {}, ...quiet }).values['camera.backend'])), null).backend,
+    'grab', 'and the camera agrees with what the config says an unset variable means')
+  // Two ways to still get `off`, both legitimate: an operator asking for it, and an invalid
+  // value, which falls back with a reported problem because that is a typo, not a default.
+  assert.equal(loadConfig({ env: { DUCK_CAMERA_BACKEND: 'off' }, ...quiet }).values['camera.backend'], 'off')
+  assert.equal(new Camera(stubCfg('off'), null).backend, 'off')
 })
 
 test('camera backend webrtc reports what the media plane reported', async () => {

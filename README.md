@@ -45,7 +45,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `say` | speak text; each sentence goes through the play queue, same as a real turn | works |
 | `chat` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s with `DUCK_TTS_MODE=board` |
 | `listen [秒] [输入] [轮数]` | one listening window: hear -> think -> answer out loud | works; `--wav 文件` replays a recording instead of using the mic |
-| `look [问题]` | take a frame and describe what is in it | works with `DUCK_CAMERA_BACKEND=grab` |
+| `look [问题]` | take a frame and describe what is in it | eyes are on by default (`camera.backend=grab`) |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
 | `asr backend` | which recogniser answers a turn: `http` (Qwen3-ASR service) or `local` (on-board dual engine) | works, `http` is the default since 2026-12-29 |
@@ -251,7 +251,7 @@ Manual run, from a shell in the repo:
 ```bash
 cd /c/Users/ele/Tea/home/duck/duck-ai
 export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck       # where asr/ and speak/ live
-export DUCK_CAMERA_BACKEND=grab                      # eyes on; `off` is the default
+# no need to set DUCK_CAMERA_BACKEND: eyes are on by default; set it to `off` to blind the duck
 
 node src/index.js doctor                             # check SSH, LLM, camera
 node src/index.js look                               # take one frame, describe it
@@ -355,7 +355,7 @@ The knobs that matter most:
 
 - `DUCKVOL` (default `0.60`) - `0.40` is too quiet across the room, `0.70` makes
   the duck hear its own speaker and answer itself.
-- `DUCK_CAMERA_BACKEND` (`off` by default) - `off` refuses honestly, `grab`
+- `DUCK_CAMERA_BACKEND` (`grab` by default) - `off` refuses honestly, `grab`
   restarts the vendor `mediad` per frame, `webrtc` is the non-invasive target.
 - `DUCK_SERVO_ENABLED` (`0`) - stays off until the operator confirms the battery
   swap; head movement is not enabled by any code path by default.
@@ -384,7 +384,7 @@ The knobs that matter most:
   it has to stay stable over many turns first.
 - `DUCK_LISTEN_INPUT` (`auto`) - `auto` tries the headset then the built-in mic;
   `onboard` / `airpods` force one.
-- `DUCK_CAMERA_BACKEND` (`off`) - `grab` restarts the vendor `mediad` per frame,
+- `DUCK_CAMERA_BACKEND` (`grab`) - `grab` restarts the vendor `mediad` per frame,
   `webrtc` is the non-invasive target (see Eyes). `off` means the duck is told it cannot
   see, which is not the same as it having no opinion about what it sees.
 - `DUCK_CAMERA_ROTATE` (`90`) - degrees, applied before the shrink to
