@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { planSwitch, MicRouter } from '../src/listen/micRouter.js'
-import { SOURCE_COMMANDS, pcmLevel, Keepalive } from '../src/listen/asr.js'
+import { SOURCE_COMMANDS, pcmLevel, Keepalive, BT_SOURCE_QUERY, pickBluezSource, resolveSource } from '../src/listen/asr.js'
 import { gateOnboardMic, ensureOnboardUnmuted } from '../src/audio/mic.js'
 
 const BT_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0'
@@ -47,17 +47,29 @@ function fakeChild(buf) {
  * answering whatever amplitude the test asked for. The point of the whole file is that the
  * router must read the numbers, so the numbers are the thing under test.
  */
-function fakeBoard({ bt: btPresent = true, btAmplitude = 6000, btBuf = null, btBufs = null, onboardAmplitude = 6000 } = {}) {
+function fakeBoard({
+  bt: btPresent = true, btAmplitude = 6000, btBuf = null, btBufs = null, onboardAmplitude = 6000,
+  btLines = null, btBufMap = null,
+} = {}) {
   const state = { bt: btPresent, streams: [], execs: [] }
   let btProbe = 0
   return {
     state,
     async exec(cmd) {
       state.execs.push(cmd)
-      if (cmd === SOURCE_COMMANDS.bt) return state.bt ? { code: 0, text: BT_NODE + '\n' } : { code: 1, text: '' }
+      if (cmd === SOURCE_COMMANDS.bt) {
+        if (!state.bt) return { code: 1, text: '' }
+        return { code: 0, text: (btLines ?? [BT_NODE]).join('\n') + '\n' }
+      }
       return { code: 0, text: ONBOARD_NODE + '\n' }
     },
     stream(cmd) {
+      const named = btBufMap ? Object.keys(btBufMap).find((n) => cmd.includes(n)) : null
+      if (named) {
+        const child = fakeChild(btBufMap[named])
+        state.streams.push({ cmd, child })
+        return child
+      }
       const probeBt = cmd.includes(BT_NODE)
       // `btBufs` answers successive headset probes with different audio, which is the whole
       // point of the cold/warm pair: cold (SCO unmaintained) and warm (SCO kept alive) are
@@ -589,4 +601,153 @@ test('exclusive sessions mute the onboard source and put it back', async () => {
   await ensureOnboardUnmuted(board, { log })
   assert.equal(muted, false)
   assert.ok(events.some(([, ev]) => ev === 'mic.onboard.ungated'))
+})
+
+// The reconnect case, which is the one that actually bit: the earbuds went off, came back, the
+// event stream reported the arrival, and the duck kept saying 「耳机麦在送数字零」 for the rest of
+// the session. Three separate causes, three rules below: the node we listen through was picked
+// by `grep -m1` (oldest index wins = the leftover of the dead transport), the refusal we owed
+// that old node was still being honoured, and the keepalive was "already running" against a
+// SCO link that had died with the previous connection.
+const STALE_NODE = 'bluez_input.A0_9D_22_62_0D_DD.headset-head-unit-msbc' // older, profile-named
+const FRESH_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0' // re-created by the reconnect, bare name
+const ZEROS = Buffer.alloc(2 * 16000 * 2)
+
+test('when the picked bluez node is digital zero, the OTHER bluez nodes get asked before the headset is accused', async () => {
+  const board = fakeBoard({
+    // Both names present, and the picker's preference (profile-named beats bare) picks the
+    // stale leftover: it is the one that scores, and it is the one that hears nothing.
+    btLines: [`5\t${STALE_NODE}`, `9\t${FRESH_NODE}`],
+    btBufMap: { [STALE_NODE]: ZEROS, [FRESH_NODE]: tone(6000) },
+    onboardAmplitude: 1900,
+  })
+  const { log, events } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const keep = fakeKeepalive()
+  const seen = []
+  const router = new MicRouter({
+    board, capture: cap, current: { src: ONBOARD_NODE, kind: 'onboard' }, mode: 'auto', log,
+    makeKeepalive: () => keep, intervalMs: 60000, probeSecs: 0.2, rearmSettleMs: 0, onEvent: (e) => seen.push(e),
+  })
+  router.tap(tone(1900))
+  const d = await router.refresh('test')
+  assert.equal(d.action, 'switch', 'the live node was found instead of refusing the headset')
+  assert.equal(d.to, FRESH_NODE, 'and the decision names the node that was actually measured')
+  assert.equal(cap.src, FRESH_NODE)
+  const sib = events.find(([, ev]) => ev === 'mic.candidate.sibling')
+  assert.ok(sib, 'the fallback is visible in the log, not silent luck')
+  assert.equal(sib[2].from, STALE_NODE)
+  assert.equal(sib[2].to, FRESH_NODE)
+  await router.stop()
+})
+
+test('a headset that reappears is a new measurement, not the 20 s of silence we owed the old one', async () => {
+  const board = fakeBoard({ btBuf: sparse(), onboardAmplitude: 1900 })
+  const { log, events } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const keep = fakeKeepalive()
+  const router = new MicRouter({
+    board, capture: cap, current: { src: ONBOARD_NODE, kind: 'onboard' }, mode: 'auto', log,
+    makeKeepalive: () => keep, intervalMs: 60000, probeSecs: 0.2, refuseCooldownMs: 20000, rearmSettleMs: 0,
+    onEvent: () => {},
+  })
+  router.tap(tone(1900))
+  const first = await router.refresh('test')
+  assert.equal(first.action, 'refuse', 'a deaf headset is refused, as designed')
+  const silent = await router.refresh('test')
+  assert.equal(silent.reason, 'in_refusal_cooldown')
+
+  // The earbuds go back on: the node is re-created, so the audio is new audio, measured against
+  // a link that did not exist when we refused. Honouring the old refusal here is what made the
+  // duck stand on the dead node and complain.
+  board.state.btBufMap = null
+  board.state.bt = true
+  const live = fakeBoard({ btBuf: tone(6000), onboardAmplitude: 1900 })
+  board.exec = async (cmd) => (cmd === SOURCE_COMMANDS.bt ? { code: 0, text: BT_NODE + '\n' } : { code: 0, text: ONBOARD_NODE + '\n' })
+  board.stream = (cmd) => {
+    const child = fakeChild(cmd.includes(BT_NODE) ? tone(6000) : tone(1900))
+    board.state.streams.push({ cmd, child })
+    return child
+  }
+  void live
+  router.onNodes({ added: [BT_NODE], removed: [], known: [ONBOARD_NODE, BT_NODE] })
+  await router._lastRefresh
+  assert.ok(events.some(([, ev]) => ev === 'mic.refusals.cleared'), 'the owed silence is spent by new evidence')
+  assert.equal(cap.src, BT_NODE, 'so the switch happens now, not 20 s from now')
+  assert.ok(events.some(([, ev]) => ev === 'mic.keepalive.rearm'), 'and the SCO keepalive was re-armed, not reused')
+  assert.ok(keep.starts >= 2, 'one to find out, one for the re-armed link')
+  assert.equal(keep.stops, 1, 'the only stop is the rollback of the refusal, not the re-arm')
+  await router.stop()
+})
+
+test('"the node is gone" is not reported as "the microphone is deaf"', async () => {
+  const board = fakeBoard({ bt: false, onboardAmplitude: 1900 })
+  const { log, events } = collector()
+  const cap = fakeCapture(BT_NODE, 'bt')
+  const keep = fakeKeepalive()
+  const seen = []
+  const router = new MicRouter({
+    board, capture: cap, current: { src: BT_NODE, kind: 'bt' }, mode: 'bt', log,
+    makeKeepalive: () => keep, intervalMs: 60000, probeSecs: 0.2, deafStreak: 2, rearmSettleMs: 0,
+    exclusive: true, onEvent: (e) => seen.push(e),
+  })
+  // Exclusive mode keeps a route through a headset that walked away, so the tap is zeros and
+  // stays zeros: that is the node being gone, and it must never be phrased as the microphone
+  // sending digital zero (which sends the user to check the fit of earbuds that left the room).
+  router.onNodes({ added: [], removed: [BT_NODE], known: [ONBOARD_NODE] })
+  for (let i = 0; i < 4; i++) {
+    router.tap(ZEROS)
+    await router._lastRefresh // a run of zeros schedules its own check; let it finish, do not race it
+    await router.refresh('deaf-check')
+  }
+  assert.equal(seen.filter((e) => e.kind === 'gone').length, 1, 'said once, not once per window')
+  assert.ok(events.some(([, ev]) => ev === 'mic.gone'))
+  assert.ok(!events.some(([, ev]) => ev === 'mic.deaf'), 'a removed node is not evidence about a microphone')
+  assert.equal(router._deafStreak, 0)
+
+  // Same zeros, but the node IS in PipeWire: now it is a real accusation, with the fields that
+  // make it checkable (node present, keepalive state) instead of a mood.
+  const board2 = fakeBoard({ bt: true, btBuf: ZEROS, onboardAmplitude: 1900 })
+  const { log: log2, events: events2 } = collector()
+  const seen2 = []
+  const router2 = new MicRouter({
+    board: board2, capture: fakeCapture(BT_NODE, 'bt'), current: { src: BT_NODE, kind: 'bt' }, mode: 'bt',
+    log: log2, makeKeepalive: fakeKeepalive, intervalMs: 60000, probeSecs: 0.2, deafStreak: 2, exclusive: true,
+    rearmSettleMs: 0, onEvent: (e) => seen2.push(e),
+  })
+  router2.onNodes({ added: [], removed: [], known: [BT_NODE] })
+  for (let i = 0; i < 3; i++) {
+    router2.tap(ZEROS)
+    await router2._lastRefresh
+    await router2.refresh('deaf-check')
+  }
+  const deaf = events2.find(([, ev]) => ev === 'mic.deaf')
+  assert.ok(deaf, 'a node that exists and hears nothing is still called what it is')
+  assert.equal(deaf[2].node_present, true)
+  assert.ok(['on', 'off'].includes(deaf[2].keepalive))
+  assert.equal(seen2.filter((e) => e.kind === 'gone').length, 0)
+  await router.stop(); await router2.stop()
+})
+
+test('which bluez node to listen through is a decision, not a grep flag', async () => {
+  // The old query was `grep -m1 '^bluez_input'`: first line = LOWEST pactl index = the OLDEST
+  // node. After a reconnect the oldest is the leftover of the dead transport, and every session
+  // that started on it heard digital zero until it was restarted.
+  assert.ok(!BT_SOURCE_QUERY.includes('-m1'), 'no head/grep -m1 on the headset source query')
+  assert.ok(/print \$1/.test(BT_SOURCE_QUERY), 'the pactl index must reach the JS side')
+
+  const A = 'bluez_input.A0_9D_22_62_0D_DD.0'
+  const B = 'bluez_input.A0_9D_22_62_0D_DD.headset-head-unit-msbc'
+  assert.equal(pickBluezSource([`9\t${A}`, `5\t${B}`]).src, B, 'a name that says headset-mic-unit beats a bare one')
+  assert.equal(pickBluezSource([`5\t${A}`, `9\t${A}`]).index, 9, 'a tie goes to the newest node')
+  assert.equal(pickBluezSource(['9\tbluez_input.x.monitor']).src, '', 'a monitor is not a microphone')
+  // A bare name with no index column still resolves: the onboard-style query and older fakes
+  // hand over plain names, and the picker must not be the reason a session finds no microphone.
+  assert.equal(pickBluezSource([A]).src, A)
+
+  const board = { async exec() { return { code: 0, text: `5\t${A}\n9\t${B}\n` } } }
+  const r = await resolveSource(board, 'auto', null)
+  assert.equal(r.src, B)
+  assert.equal(r.kind, 'bt')
+  assert.deepEqual(r.all, [B, A], 'every candidate comes back, so the router can ask the others')
 })

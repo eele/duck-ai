@@ -283,7 +283,10 @@ export class InputNodeWatcher {
     const { added, removed } = this._pending
     this._pending = { added: new Set(), removed: new Set() }
     if (!added.size && !removed.size) return
-    const payload = { added: [...added], removed: [...removed] }
+    // `known` rides along because "this node stopped hearing" and "this node no longer exists"
+    // need different answers, and the router cannot tell them apart from an added/removed pair
+    // alone when the removal arrives in a later burst than the silence.
+    const payload = { added: [...added], removed: [...removed], known: [...this.inputs.values()] }
     this.log?.info?.('mic.events', { added: payload.added.map(shortName), removed: payload.removed.map(shortName) })
     this.onNodes?.(payload)
   }

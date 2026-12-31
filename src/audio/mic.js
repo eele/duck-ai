@@ -1,3 +1,5 @@
+import { pickBluezSource } from '../listen/asr.js'
+
 /**
  * Microphone selection (probe P3 in the plan).
  *
@@ -21,7 +23,12 @@ const RTD = 'export XDG_RUNTIME_DIR=/run/user/1000; '
 // The onboard codec on this board is aic3104 (Default Sink says
 // alsa_output.platform-sound-aic3104); the older es8326 name from the vendor
 // image is kept in the alternation because images differ between units.
-const BLUEZ_GREP = RTD + 'pactl list short sources | grep -i bluez_input | grep -v monitor | head -1 | cut -f2'
+// Same query as listen/asr.js BT_SOURCE_QUERY, and the same picker. Two greps that each pick
+// "a" bluez node in their own way is how `doctor` can report a healthy headset while the
+// session captures a different (dead) node, so both sides now ask the same question and let
+// pickBluezSource answer it.
+const BLUEZ_GREP =
+  RTD + "pactl list sources short | awk '$2 ~ /^bluez_input/ && $2 !~ /monitor/ {print $1 \"\\t\" $2}'"
 const ONBOARD_GREP =
   RTD + "pactl list short sources | grep -viE 'monitor' | grep -iE 'aic3104|es8326|built-in|analog|alsa_input' | head -1 | cut -f2"
 
@@ -32,9 +39,16 @@ const ONBOARD_GREP =
  * @returns {Promise<{mic: MicChoice, bluez: string, onboard: string, note: string}>}
  */
 export async function detectMic(board) {
-  const bluez = (await board.exec(BLUEZ_GREP, { label: 'mic.bluez' })).text
+  const raw = (await board.exec(BLUEZ_GREP, { label: 'mic.bluez' })).text
+  const picked = pickBluezSource(String(raw || '').split('\n').map((x) => x.trim()).filter(Boolean))
+  const bluez = picked.src
   const onboard = (await board.exec(ONBOARD_GREP, { label: 'mic.onboard' })).text
-  if (bluez) return { mic: 'airpods', bluez, onboard, note: 'headset mic present' }
+  if (bluez) {
+    return {
+      mic: 'airpods', bluez, onboard, bluez_all: picked.all, bluez_by: picked.by,
+      note: picked.all.length > 1 ? `headset mic present (${picked.all.length} nodes, took ${picked.by})` : 'headset mic present',
+    }
+  }
   if (onboard) return { mic: 'onboard', bluez, onboard, note: 'no headset link; onboard MEMS mic' }
   return { mic: 'none', bluez, onboard, note: 'no input source at all' }
 }
@@ -46,7 +60,10 @@ export async function detectMic(board) {
  */
 export async function useMic(board, want) {
   const grep = want === 'airpods' ? BLUEZ_GREP : ONBOARD_GREP
-  const name = (await board.exec(grep, { label: `mic.use.${want}` })).text
+  const raw = (await board.exec(grep, { label: `mic.use.${want}` })).text
+  const name = want === 'airpods'
+    ? pickBluezSource(String(raw || '').split('\n').map((x) => x.trim()).filter(Boolean)).src
+    : String(raw || '').trim().split('\n').filter(Boolean).pop() ?? ''
   if (!name) return { ok: false, node: '', note: `${want} source not found` }
   // wpctl needs the numeric id, so take the id column of the matching node name.
   // pactl names are unique but wpctl needs the numeric node id, so read it from

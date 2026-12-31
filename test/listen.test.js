@@ -122,3 +122,4 @@ assert.equal(isStopWord('闭'), false)
 }
 
 console.log('listen ok')
+

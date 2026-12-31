@@ -69,9 +69,19 @@ export function findKeepaliveScript(pkgDir) {
   return findAsrHelper('bt_keepalive.sh', pkgDir)
 }
 
-/** Headset microphone: pactl needs XDG_RUNTIME_DIR or it claims there is no server. */
+/**
+ * Headset microphone: pactl needs XDG_RUNTIME_DIR or it claims there is no server.
+ *
+ * ALL bluez input sources, with their pactl index, and NO `grep -m1`. The `-m1` version took
+ * the first line, which is the LOWEST node index, which after a reconnect is the OLDEST node:
+ * a reconnection re-creates the headset mic (and this board has been seen to name the same
+ * headset's mic both `bluez_input.<mac>.0` and `bluez_input.<mac>.headset-head-unit-msbc`), so
+ * a leftover node from the dead transport won every time and the session captured it forever.
+ * Digital zero, forever, with a clean-looking log. The choice belongs in JS, where it can be
+ * argued about and tested (`pickBluezSource`), not in a grep flag.
+ */
 export const BT_SOURCE_QUERY =
-  "export XDG_RUNTIME_DIR=/run/user/1000; pactl list sources short | awk '{print $2}' | grep -m1 '^bluez_input'"
+  "export XDG_RUNTIME_DIR=/run/user/1000; pactl list sources short | awk '$2 ~ /^bluez_input/ && $2 !~ /monitor/ {print $1 \"\\t\" $2}'"
 
 /** The built-in mic node lookup, run on the board. By name, never by index (reboot changes it). */
 export const SOURCE_QUERY = 'pw-dump | grep -o \'alsa_input[^"]*aic3104[^"]*\' | head -1'
@@ -429,19 +439,64 @@ export async function resolveSource(board, input, log) {
   const tried = []
   for (const kind of sourcePlan(input)) {
     const r = await board.exec(SOURCE_COMMANDS[kind], { timeout: 15, label: 'mic-source:' + kind })
-    const src = String(r.text || '')
-      .trim()
+    const lines = String(r.text || '')
       .split('\n')
       .map((x) => x.trim())
       .filter(Boolean)
-      .pop() ?? ''
+    if (kind === 'bt') {
+      const picked = pickBluezSource(lines)
+      if (picked.src) {
+        log?.info?.('mic.source', {
+          kind, src: picked.src, candidates: picked.all.length, by: picked.by,
+          others: picked.all.filter((x) => x !== picked.src).length,
+        })
+        return { src: picked.src, kind, all: picked.all, by: picked.by, tried }
+      }
+      tried.push({ kind, why: lines.length ? 'no_usable_bluez_node' : 'exit=' + r.code })
+      continue
+    }
+    // The onboard query has always been "the last line wins"; unchanged, and `all` is carried
+    // for symmetry so the router can log what else was on the board.
+    const src = lines.pop() ?? ''
     if (src) {
-      log?.info?.('mic.source', { kind, src })
-      return { src, kind, tried }
+      log?.info?.('mic.source', { kind, src, candidates: lines.length + 1, by: 'last_line' })
+      return { src, kind, all: [src, ...lines], by: 'last_line', tried }
     }
     tried.push({ kind, why: 'exit=' + r.code + ' out=' + String(r.text || '').slice(0, 60) })
   }
-  return { src: '', kind: '', tried }
+  return { src: '', kind: '', all: [], by: '', tried }
+}
+
+/**
+ * Which bluez input node should the duck listen through, given everything pactl listed.
+ *
+ * Input lines are `<pactl index>\t<node name>` (the index matters: it is the only signal for
+ * which node is newer). Two rules, both earned the hard way:
+ *
+ * 1. A name that says *headset microphone unit* beats a bare one. `head-unit`/`headset` and a
+ *    codec suffix (msbc/cvsd/hsp/hfp/lc3) are PipeWire saying what this node is; a trailing
+ *    `.0` says nothing about the profile it is actually carrying.
+ * 2. Ties go to the HIGHEST index. Nodes are recreated on every reconnect and on every
+ *    profile switch, so the newest one is the one attached to the live transport; the oldest
+ *    is exactly the leftover that delivers digital zero.
+ */
+export function pickBluezSource(lines) {
+  const cands = []
+  for (const line of lines ?? []) {
+    const [idxRaw, ...rest] = String(line).split(/\t/)
+    const name = (rest.join('\t') || idxRaw).trim()
+    if (!name.startsWith('bluez_input') || name.includes('monitor')) continue
+    const idx = Number.parseInt(idxRaw, 10)
+    const low = name.toLowerCase()
+    let score = 0
+    const by = []
+    if (/head-unit|headset/.test(low)) { score += 4; by.push('head_unit') }
+    if (/msbc|cvsd|lhdc|lc3|hsp|hfp|swb/.test(low)) { score += 2; by.push('codec_named') }
+    cands.push({ name, idx: Number.isFinite(idx) ? idx : -1, score, by: by.join('+') || 'bare_name' })
+  }
+  cands.sort((a, b) => (b.score - a.score) || (b.idx - a.idx))
+  const top = cands[0]
+  return { src: top?.name ?? '', all: cands.map((c) => c.name), by: top?.by ?? '', index: top?.idx ?? -1 }
 }
 
 /**

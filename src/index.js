@@ -505,11 +505,19 @@ async function main(argv) {
             } else if (kind === 'deaf') {
               const t = current?.kind === 'bt' ? '耳机麦' : '板载麦'
               if (exclusive) {
-                process.stdout.write(`🔇 耳机麦在送数字零 —— 独占模式不换麦。查两件事：耳机是否戴好，以及是否被手机抢走了链路\n`)
+                process.stdout.write(`🔇 耳机麦在送数字零 —— 独占模式不换麦。查两件事：耳机是否戴好，以及是否被手机抢走了链路\n` +
+                  `   （节点还在不在：${current?.node_present ?? '未知'}；SCO 保活：${current?.keepalive ?? '未知'}）\n`)
               } else {
                 process.stdout.write(`🔇 ${t}在送数字零 —— 连着，但什么都没听见。正在换计划里的另一只麦。\n` +
                   `   如果这只就是你要用的，查它的收音通道：node tools/mic_level.mjs\n`)
               }
+            } else if (kind === 'gone') {
+              // Distinct from 数字零 on purpose: one accuses the microphone, the other says it is
+              // not in the room. Telling the user to check whether the earbuds are worn, when the
+              // node was removed from PipeWire 40 seconds ago, sends them looking at the wrong thing.
+              process.stdout.write(`🔇 ${current?.kind === 'bt' ? '耳机麦' : '板载麦'}的节点已经从 PipeWire 上消失了（不是聋，是不在了）\n` +
+                `   还在线上的是 ${current?.src ?? ''}；` +
+                `${exclusive ? '你要求只走耳机，所以保持这条路由，耳机回来会自动接上' : '正在按计划书换另一只麦'}\n`)
             } else if (kind === 'exclusive_conflict') {
               process.stdout.write(`🔇 耳机麦不在了 —— 你要求只走耳机，所以没切回板载麦（现在是听不到的状态）。\n` +
                 `   耳机回来会自动接着用；要用板载麦请 node src/index.js start onboard\n`)

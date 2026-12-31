@@ -123,6 +123,7 @@ export class MicRouter {
     eventsLive = false,
     exclusive = false,
     deafCheckMs = 400,
+    rearmSettleMs = 700,
     utteranceOpen = () => false,
     onEvent,
   }) {
@@ -160,6 +161,13 @@ export class MicRouter {
     this._lastDeafCheck = 0
     this.utteranceOpen = utteranceOpen
     this.onEvent = onEvent
+    // A re-appearing headset gets one SCO re-arm (see _ensureKeepalive/restart), counted here so
+    // a burst of events for the same arrival cannot spend the budget twice.
+    this.rearmSettleMs = Math.max(0, Number(rearmSettleMs) || 700)
+    this._arrival = 0
+    this._armed = 0
+    this._liveInputs = null
+    this._announcedGone = ''
     this.timer = null
     this._busy = false
     this._ref = []
@@ -213,7 +221,8 @@ export class MicRouter {
    * logic. Anything that cannot change the plan (a sink appeared, someone moved a volume) is
    * dropped without costing an SSH round trip.
    */
-  onNodes({ added = [], removed = [] } = {}) {
+  onNodes({ added = [], removed = [], known = null } = {}) {
+    if (Array.isArray(known)) this._liveInputs = known
     const headsetIn = added.some((n) => String(n).startsWith('bluez_input'))
     const headsetOut = removed.some((n) => String(n).startsWith('bluez_input'))
     const currentGone = removed.includes(this.current.src)
@@ -223,6 +232,17 @@ export class MicRouter {
     if (!matters) {
       this.log?.debug?.('mic.events.ignored', { added: added.length, removed: removed.length })
       return { action: 'none', reason: 'event_not_relevant' }
+    }
+    if (headsetIn) {
+      this._arrival++
+      // A reconnect is new evidence about a node we measured under the OLD transport, so the
+      // 20 s silence we owe it is spent. Refusing to re-measure a headset that just woke up is
+      // how the router sat on a dead node while printing 「数字零」 every few seconds.
+      let cleared = 0
+      for (const [key, v] of this._refused) {
+        if (String(key).startsWith('bluez_input') && Date.now() - v.at < this.refuseCooldownMs) { cleared++; this._refused.delete(key) }
+      }
+      if (cleared) this.log?.info?.('mic.refusals.cleared', { cleared, why: 'headset_reappeared' })
     }
     const reason = headsetIn ? 'event:headset_appeared' : currentGone ? 'event:current_node_gone' : 'event:headset_gone'
     // Kept so a caller (and the test file) can await the reaction instead of sleeping on it.
@@ -263,25 +283,69 @@ export class MicRouter {
       const live = this.refLevel()
       if (live.samples >= 16000 && live.peak === 0) this._deafStreak++
       else this._deafStreak = 0
+      // Zeros from a node that no longer EXISTS are not evidence about a microphone. Without
+      // this split, a headset that walked off to a phone in exclusive mode (route deliberately
+      // kept) read as 「耳机麦在送数字零」 forever -- an accusation against hardware that had
+      // already left the room, and the real fact (the node is gone, waiting for it to come
+      // back) never appeared in the log.
+      const known = this._liveInputs
+      const nodeGone = !!(known && known.length && this.current.src && !known.includes(this.current.src))
+      if (nodeGone) {
+        this._deafStreak = 0
+        if (this._announcedGone !== this.current.src) {
+          this._announcedGone = this.current.src
+          this.log?.warn?.('mic.gone', {
+            src: this.current.src, kind: this.current.kind, live_inputs: known.length,
+            exclusive: this.exclusive,
+            note: '正在收音的节点已经不在 PipeWire 里了（不是"聋"，是"不在了"）' +
+              (this.exclusive ? '；独占模式保持这条路由，耳机回来会自动接上' : '；下一轮按计划书换麦'),
+          })
+          this.onEvent?.({ kind: 'gone', current: { ...this.current }, exclusive: this.exclusive, live_inputs: known.length })
+        }
+      }
       let mode = this.mode
-      if (this._deafStreak >= this.deafStreakMax) {
+      if (!nodeGone && this._deafStreak >= this.deafStreakMax) {
         this._deafStreak = 0
         this.log?.warn?.('mic.deaf', {
           src: this.current.src,
           kind: this.current.kind,
           windows: this.deafStreakMax,
           exclusive: this.exclusive,
+          node_present: known && known.length ? known.includes(this.current.src) : 'unknown',
+          keepalive: this.keepalive ? 'on' : 'off',
+          live_inputs: known?.length ?? -1,
           note: this.exclusive
             ? '独占模式：不换麦。这只麦连着但全是数字零，问题在链路/佩戴，不在选择'
             : '连续几轮全是数字零：这只麦连着但什么都没听到，去问计划里的另一只',
         })
-        this.onEvent?.({ kind: 'deaf', current: { ...this.current }, exclusive: this.exclusive })
+        this.onEvent?.({
+          kind: 'deaf',
+          current: {
+            ...this.current,
+            node_present: known && known.length ? known.includes(this.current.src) : 'unknown',
+            keepalive: this.keepalive ? 'on' : 'off',
+          },
+          exclusive: this.exclusive,
+        })
         if (this.exclusive) return { action: 'none', reason: 'deaf_exclusive', to: this.current.src }
         // Ask for the other microphone explicitly. Passing the configured mode back would
         // resolve to the same deaf node and the loop would spin on it forever.
         mode = this.current.kind === 'bt' ? 'onboard' : 'bt'
       }
       const resolved = await resolveSource(this.board, mode, this._quietLog)
+      // "The headset is back" and "the SCO link from before it left is still good" are not the
+      // same fact: the old keepalive loop is happily playing its silent stream into a transport
+      // that died with the previous connection, and _ensureKeepalive answers `already_running`.
+      // One re-arm per arrival, then a beat for the new link to carry audio at all.
+      if (this._arrival && this._arrival !== this._armed && (resolved.kind === 'bt' || (this.exclusive && this.current.kind === 'bt'))) {
+        this._armed = this._arrival
+        const k = await this._ensureKeepalive({ restart: true })
+        this.log?.info?.('mic.keepalive.rearm', {
+          ok: k.ok, why: k.why || '', src: resolved.src || this.current.src,
+          note: '耳机重新出现，旧保活可能对着已死的 SCO → 重开一条再量',
+        })
+        if (this.rearmSettleMs) await new Promise((r) => setTimeout(r, this.rearmSettleMs))
+      }
       if (this.exclusive && !resolved.src && this.current.kind === 'bt') {
         // The case that actually happens in exclusive mode: the headset node disappears, the
         // plan (headset only) answers with nothing, and `no_source_at_all` is otherwise silent.
@@ -360,7 +424,32 @@ export class MicRouter {
     }
   }
 
+  /**
+   * `resolved.all` holds every bluez input node pactl listed, newest-index first after the
+   * picker. If the one we picked is digital zero, the others get a probe of their own before we
+   * accuse the headset: on this board the same headset's mic has been seen under two names, and
+   * after a reconnect the stale leftover can win any tie a shell `head -1` is able to make.
+   * Mutates this._target so the decision (and the log) names the node that was actually measured.
+   */
+  async _trySiblingNodes(resolved, probe) {
+    this._target = resolved
+    if (!probe || probe.peak >= this.deafPeak) return probe
+    const alts = (resolved.all ?? []).filter((n) => n !== resolved.src).slice(0, 2)
+    let best = probe
+    for (const alt of alts) {
+      const p = await probeSource(this.board, alt, { secs: this.probeSecs, log: this.log })
+      this.log?.info?.('mic.candidate.sibling', {
+        from: resolved.src, to: alt, peak: p.peak, rms: +p.rms.toFixed(1),
+        note: p.peak >= this.deafPeak ? '这只听得见，改用它' : '也是数字零',
+      })
+      if (p.peak > best.peak) { best = p; this._target = { ...resolved, src: alt } }
+      if (p.peak >= this.deafPeak) break
+    }
+    return best
+  }
+
   async _decide(resolved) {
+    this._target = resolved
     const ref = this.refLevel()
     this._lastRef = ref
     let probe = null
@@ -377,9 +466,10 @@ export class MicRouter {
         this.keepaliveStartedByUs = !!k.started
         probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
         probeKind = 'exclusive_warm'
+        probe = await this._trySiblingNodes(resolved, probe)
         this._lastProbe = probe
         this._lastProbeKind = probeKind
-        return planSwitch({ current: this.current, resolved, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
+        return planSwitch({ current: this.current, resolved: this._target, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
       }
       // Measure cold first, without touching the SCO keepalive.
       //
@@ -395,7 +485,8 @@ export class MicRouter {
       // to use.
       probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
       probeKind = 'cold'
-      const cold = planSwitch({ current: this.current, resolved, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
+      probe = await this._trySiblingNodes(resolved, probe)
+      const cold = planSwitch({ current: this.current, resolved: this._target, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
       if (cold.action === 'refuse') {
         this.log?.info?.('mic.probe.cold', {
           to: resolved.src,
@@ -412,11 +503,16 @@ export class MicRouter {
         probeKind = 'warm'
       }
     }
+    // The last-line-wins resolution above may have picked the leftover node; if it measured as
+    // digital zero, ask the other bluez nodes before accusing the headset of being deaf. On a
+    // reconnect this is the difference between "found the live one in 4 s" and "refused, 20 s of
+    // silence, repeat".
+    probe = await this._trySiblingNodes(this._target, probe)
     this._lastProbe = probe
     this._lastProbeKind = probeKind
     const d = planSwitch({
       current: this.current,
-      resolved,
+      resolved: this._target,
       probe,
       ref,
       deafPeak: this.deafPeak,
@@ -455,7 +551,12 @@ export class MicRouter {
     else this.log?.info?.('mic.watch', fields)
   }
 
-  async _ensureKeepalive() {
+  async _ensureKeepalive({ restart = false } = {}) {
+    if (this.keepalive && restart) {
+      const old = this.keepalive
+      this.keepalive = null
+      await old.stop().catch(() => {})
+    }
     if (this.keepalive) return { ok: true, started: false, why: 'already_running' }
     if (!this.makeKeepalive) return { ok: false, started: false, why: 'no_factory' }
     const k = this.makeKeepalive()

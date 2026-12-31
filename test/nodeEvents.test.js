@@ -97,7 +97,11 @@ test('a headset appearing and leaving is reported by NAME, and volume moves are 
 
   // The headset node shows up.
   child.emitText(JSON.stringify([nodeObject(93, BT)]))
-  assert.deepEqual(seen.pop(), { added: [BT], removed: [] })
+  {
+    const p = seen.pop()
+    assert.deepEqual({ added: p.added, removed: p.removed }, { added: [BT], removed: [] })
+    assert.ok(p.known.includes(BT), 'the live input-node set rides along, so the router can tell "gone" from "deaf"')
+  }
 
   // A property change on a node we already know (this one is real and constant: state,
   // volumes, link changes). Reacting to these means refreshing the router dozens of times a
@@ -108,7 +112,11 @@ test('a headset appearing and leaving is reported by NAME, and volume moves are 
   // Removals carry the id ONLY -- no name -- so the watcher's own map is what makes
   // "id 93 disappeared" mean "the headset left".
   child.emitText(JSON.stringify([{ id: 93, info: null }]))
-  assert.deepEqual(seen.pop(), { added: [], removed: [BT] })
+  {
+    const p = seen.pop()
+    assert.deepEqual({ added: p.added, removed: p.removed }, { added: [], removed: [BT] })
+    assert.ok(!p.known.includes(BT), 'and the set forgets it, which is the whole point of the field')
+  }
 
   // Something irrelevant: a sink and an un-named object.
   child.emitText(JSON.stringify([nodeObject(120, 'alsa_output.platform-sound-aic3104.stereo-fallback'), { id: 5, info: { name: 'MemBrain' } }]))
@@ -131,7 +139,7 @@ test('a burst is coalesced, one death restarts the channel, and the MAC never re
   child.emitText(JSON.stringify([nodeObject(94, BT)]))
   await new Promise((r) => setTimeout(r, 90))
   assert.equal(seen.length, 1, 'one refresh for the burst, not three')
-  assert.deepEqual(seen[0], { added: [BT], removed: [BT] })
+  assert.deepEqual({ added: seen[0].added, removed: seen[0].removed }, { added: [BT], removed: [BT] })
 
   // Death is the only liveness signal that is honest: an idle PipeWire sends nothing too, so a
   // byte-timeout would cry wolf every session. The caller drops back to the fast poll.
@@ -172,7 +180,10 @@ test('the watcher survives the way SSH actually delivers bytes: mid-object chunk
   // And the headset path works on the same byte-dribbled wire.
   const add = JSON.stringify([nodeObject(93, BT)])
   for (let i = 0; i < add.length; i += 5) child.emitText(add.slice(i, i + 5))
-  assert.deepEqual(seen.pop(), { added: [BT], removed: [] })
+  {
+    const p = seen.pop()
+    assert.deepEqual({ added: p.added, removed: p.removed }, { added: [BT], removed: [] })
+  }
   assert.ok(!events.some(([, ev]) => ev === 'mic.events.unparsable'), 'no array should have been dropped')
   await w.stop()
 })
