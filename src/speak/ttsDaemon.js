@@ -27,10 +27,11 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pkgRoots } from '../transport/pkgroots.js'
 
 /** Next to run_donald.sh, found the same way the other package scripts are. */
 export function findDaemonScript(pkgDir) {
-  const roots = [pkgDir, process.env.DUCK_PKG_DIR, path.resolve(process.cwd(), '..')].filter(Boolean)
+  const roots = pkgRoots(pkgDir)
   for (const r of roots) {
     const p = path.join(r, 'speak', 'scripts', 'tts_daemon.py')
     if (fs.existsSync(p)) return { script: p, dir: path.dirname(p) }

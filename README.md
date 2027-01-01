@@ -70,11 +70,11 @@ cannot find a file it now names the **file and the paths it searched**, never a 
 ### Listening
 
 ```bash
-export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck          # where asr/ lives
+export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck/archive          # where asr/ lives
 export DUCK_KEEPALIVE_SCRIPT=$DUCK_PKG_DIR/asr/scripts/bt_keepalive.sh
 node src/index.js listen 30            # 30 s window, headset first
 node src/index.js start 20             # keep talking until 20 turns are done
-node src/index.js listen 0 --wav ../../asr/samples/human_take_1455.wav
+node src/index.js listen 0 --wav ../archive/asr/samples/human_take_1455.wav
 ```
 
 `auto` input order is headset, then the board's own microphone, and it is a
@@ -178,7 +178,7 @@ everything after that decision:
   Dictating numbers: `DUCK_ASR_MERGE=2600`.
 
 ```bash
-export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck     # where asr/ and vad_worker.py live
+export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck/archive     # where asr/ and vad_worker.py live
 node src/index.js listen --wav /tmp/take.wav        # recording -> ASR -> LLM -> duck voice
 node src/index.js start                             # the live loop, same backend
 DUCK_ASR_BACKEND=local node src/index.js start      # fall back to the local engine
@@ -250,7 +250,7 @@ Manual run, from a shell in the repo:
 
 ```bash
 cd /c/Users/ele/Tea/home/duck/duck-ai
-export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck       # where asr/ and speak/ live
+export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck/archive       # where asr/ and speak/ live
 # no need to set DUCK_CAMERA_BACKEND: eyes are on by default; set it to `off` to blind the duck
 
 node src/index.js doctor                             # check SSH, LLM, camera

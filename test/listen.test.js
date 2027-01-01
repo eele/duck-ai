@@ -69,7 +69,7 @@ assert.match(cmd, /--latency 120ms/)
 assert.match(cmd, /-q 8 -$/)
 
 // the ASR script is found relative to the package root
-const found = findAsrScript('/c/Users/ele/Tea/home/duck')
+const found = findAsrScript('/c/Users/ele/Tea/home/duck/archive')
 assert.match(found.script, /asr[\\/]scripts[\\/]asr_live\.py$/)
 
 // stop word: exact only. A near-miss must not shut the duck up mid-conversation --

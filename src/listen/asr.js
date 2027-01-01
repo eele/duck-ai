@@ -22,6 +22,7 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { pkgRoots } from '../transport/pkgroots.js'
 
 /**
  * Locate asr_live.py. DUCK_PKG_DIR names the package root; the fallback is the
@@ -43,15 +44,7 @@ export function findAsrScript(pkgDir) {
  * @param {string} [pkgDir] package root (the folder containing asr/)
  */
 export function findAsrHelper(name, pkgDir) {
-  const roots = [
-    pkgDir,
-    process.env.DUCK_PKG_DIR,
-    process.cwd(),
-    path.resolve(process.cwd(), '..'),
-    process.env.HOME ? path.join(process.env.HOME, '.duck') : '',
-  ]
-    .filter(Boolean)
-    .map((r) => path.resolve(String(r)))
+  const roots = pkgRoots(pkgDir)
   const tried = []
   for (const r of [...new Set(roots)]) {
     // The repo itself lives inside the package, so a root may already be duck-ai.

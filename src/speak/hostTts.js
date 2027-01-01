@@ -15,11 +15,17 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { pkgRoots } from '../transport/pkgroots.js'
 
 export function findScript(explicitDir) {
-  const dir = explicitDir || process.env.DUCK_PKG_DIR || path.resolve(process.cwd(), '..')
-  const script = path.join(dir, 'speak', 'scripts', 'run_donald.sh')
-  return fs.existsSync(script) ? { dir, script } : { dir, script: '' }
+  // Every root, not just the first: the package moved under archive/ and an operator's shell
+  // may still export the pre-move DUCK_PKG_DIR.
+  const roots = pkgRoots(explicitDir)
+  for (const dir of roots) {
+    const script = path.join(dir, 'speak', 'scripts', 'run_donald.sh')
+    if (fs.existsSync(script)) return { dir, script }
+  }
+  return { dir: roots[0] ?? '', script: '' }
 }
 
 /**

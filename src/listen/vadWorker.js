@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pkgRoots } from '../transport/pkgroots.js'
 
 /**
  * Where vad_worker.py is. Same search order as findAsrScript -- including the
@@ -26,7 +27,7 @@ import path from 'node:path'
 export function findVadScript(pkgDir) {
   const dirs = []
   if (process.env.ASR_SCRIPTS) dirs.push(process.env.ASR_SCRIPTS)
-  if (pkgDir) dirs.push(path.join(pkgDir, 'asr', 'scripts'))
+  for (const r of pkgRoots(pkgDir)) dirs.push(path.join(r, 'asr', 'scripts'))
   dirs.push(path.join(os.homedir(), 'asr', 'scripts'))
   for (const d of dirs) {
     try {

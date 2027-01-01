@@ -45,7 +45,7 @@ const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
 
 // ---- script discovery ------------------------------------------------------------------
 {
-  const found = findBtEnsureScript(process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck')
+  const found = findBtEnsureScript(process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck/archive')
   assert.ok(found.script.endsWith('bt_ensure.sh'), 'the package script must be locatable: ' + found.script)
   assert.ok(findBtEnsureScript('/nonexistent-package-root').script.endsWith('bt_ensure.sh'), 'a wrong pkgDir must still resolve via the other roots')
   const miss = findBtEnsureScript('/nonexistent', '/nonexistent/bt_ensure.sh')
@@ -118,7 +118,7 @@ function fakeBoard({ onBoard = false, startExit = 0, startText = 'keepalive star
 
 {
   const board = fakeBoard()
-  const ka = new Keepalive({ board, pkgDir: process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck' })
+  const ka = new Keepalive({ board, pkgDir: process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck/archive' })
   const r = await ka.start()
   const put = board.calls.find((c) => c.put)
   assert.ok(put, 'an empty asr.keepaliveScript must not block the push: ' + JSON.stringify(r))
@@ -138,7 +138,7 @@ function fakeBoard({ onBoard = false, startExit = 0, startText = 'keepalive star
 }
 
 {
-  assert.match(findAsrHelper('bt_ensure.sh', process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck').script, /bt_ensure\.sh$/)
+  assert.match(findAsrHelper('bt_ensure.sh', process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck/archive').script, /bt_ensure\.sh$/)
   assert.equal(findAsrHelper('definitely_not_shipped.sh', '/nonexistent').script, '')
 }
 

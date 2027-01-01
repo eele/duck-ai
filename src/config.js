@@ -436,7 +436,14 @@ export function loadConfig(opts = {}) {
   // fills in is `env/duck.env` one directory above the repo, which is not under git. A search
   // path rather than a required export is deliberate -- the alternative is that every tool,
   // test and doctor run in this tree silently loses the board it was working against.
-  const dotenvFiles = [path.join(HERE, '..', '.env'), path.join(HERE, '..', '..', 'env', 'duck.env')]
+  // The secrets file is outside git and it moved: duck/env/duck.env became
+  // duck/archive/env/duck.env on 2026-12-30. Probe both, newest first, because an unread
+  // secrets file does not fail loudly -- it fails as "board.host is empty" three layers away.
+  const dotenvFiles = [
+    path.join(HERE, '..', '.env'),
+    path.join(HERE, '..', '..', 'archive', 'env', 'duck.env'),
+    path.join(HERE, '..', '..', 'env', 'duck.env'),
+  ]
   const dotenv = {}
   const dotenvSource = {}
   for (const f of dotenvFiles) {
@@ -492,7 +499,7 @@ export function validate(cfg) {
     // becomes a loud problem, not a silent address someone else's LAN happens to answer.
     problems.push(v['tts.url']
       ? `tts.url ${JSON.stringify(v['tts.url'])} is not an http(s)://host[:port] URL; the duck will be mute`
-      : `tts.url is empty: set DUCK_TTS_URL (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env, not in this repo). The duck will be mute.`)
+      : `tts.url is empty: set DUCK_TTS_URL (see ../archive/ENVIRONMENT.md; the value belongs in ../archive/env/duck.env, not in this repo). The duck will be mute.`)
     v['tts.url'] = ''
   }
   if (v['tts.rate'] <= 0) {
@@ -583,21 +590,21 @@ export function validate(cfg) {
   if (!/^https?:\/\//.test(String(v['llm.base']))) {
     problems.push(String(v['llm.base'])
       ? `llm.base ${v['llm.base']} is not a URL`
-      : 'llm.base is empty: set DUCK_LLM_BASE (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env). The duck cannot think.')
+      : 'llm.base is empty: set DUCK_LLM_BASE (see ../archive/ENVIRONMENT.md; the value belongs in ../archive/env/duck.env). The duck cannot think.')
   }
   // The board address used to be a code default, which made "it works on my network" a property
   // of the source. Now it is an installation fact and an unconfigured tree says so here rather
   // than ssh failing later with `Could not resolve hostname ""`.
   if (!String(v['board.host']).trim()) {
-    problems.push('board.host is empty: set DUCK_HOST (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env). Commands that touch the board will fail.')
+    problems.push('board.host is empty: set DUCK_HOST (see ../archive/ENVIRONMENT.md; the value belongs in ../archive/env/duck.env). Commands that touch the board will fail.')
   }
   // The HTTP recogniser is the default engine, so an empty address is not "ASR off", it is
   // "duck cannot hear" -- same class of failure as the voice, reported the same way.
   if (String(v['asr.backend']) === 'http' && !String(v['asr.api.url']).trim()) {
-    problems.push('asr.api.url is empty while asr.backend=http: set DUCK_ASR_API_URL (../ENVIRONMENT.md), or use asr.backend=local. The duck cannot hear.')
+    problems.push('asr.api.url is empty while asr.backend=http: set DUCK_ASR_API_URL (../archive/ENVIRONMENT.md), or use asr.backend=local. The duck cannot hear.')
   }
   if (!String(v['board.user']).trim()) {
-    problems.push('board.user is empty: set DUCK_USER (see ../ENVIRONMENT.md; the value belongs in ../env/duck.env). Commands that touch the board will fail.')
+    problems.push('board.user is empty: set DUCK_USER (see ../archive/ENVIRONMENT.md; the value belongs in ../archive/env/duck.env). Commands that touch the board will fail.')
   }
   return problems
 }
