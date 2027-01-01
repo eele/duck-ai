@@ -22,8 +22,13 @@
 _duck_self_dir() { cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd; }
 
 # --- what must come from outside this file ---------------------------------------------
+# Every expansion here is ${VAR:-} on purpose. This file is sourced by callers that run under
+# `set -u` (scripts/bt_ensure.sh does), and under that option an unset variable is a hard error:
+# the check meant to tell the operator "you forgot DUCK_HOST" died with `DUCK_HOST: unbound
+# variable` from the shell instead -- same symptom, no advice, and only visible to whoever
+# happened to have the option on.
 _missing=""
-[ -n "${DUCK_HOST:-}" ] || _missing="$DUCK_HOST DUCK_HOST"
+[ -n "${DUCK_HOST:-}" ] || _missing="$_missing DUCK_HOST"
 [ -n "${DUCK_USER:-}" ] || _missing="$_missing DUCK_USER"
 if [ -n "$_missing" ]; then
   echo "duckssh.sh: unset:${_missing# } -- the board address and login are installation" >&2

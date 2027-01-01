@@ -61,6 +61,47 @@ test('the library refuses to run without a board address, and says what is missi
   assert.match(err, /DUCK_USER/)
 })
 
+test('the missing-address message survives a caller that runs under set -u', () => {
+  // Real bug, found the way these are always found: scripts/bt_ensure.sh has `set -u`, and
+  // duckssh.sh's check expanded a bare $DUCK_HOST inside its own "is it empty?" test. Under
+  // nounset that is a fatal shell error, so the file that exists to tell the operator what is
+  // missing died printing `DUCK_HOST: unbound variable` -- same symptom, no advice, and it only
+  // happened for callers with the option on, which is exactly the set of callers nobody tests.
+  const env = { ...process.env }
+  for (const k of ['DUCK_HOST', 'DUCK_USER']) delete env[k]
+  let err = ''
+  let code = 0
+  try {
+    execFileSync('bash', ['-c', `set -u; source '${LIB}'`], { stdio: 'pipe', env })
+  } catch (e) {
+    err = String(e.stderr || '') + String(e.stdout || '')
+    code = e.status ?? 1
+  }
+  assert.doesNotMatch(err, /unbound variable/, 'the shell must not beat the advice to the punch: ' + err.slice(0, 200))
+  assert.match(err, /duckssh\.sh: unset:.*DUCK_HOST/)
+  assert.notEqual(code, 0)
+})
+
+test('a script reports its own missing input, not the transport library\'s', () => {
+  // Both bt_ensure.sh and duckssh.sh can complain about a missing environment variable, and the
+  // useful complaint is the one naming the thing this script needs. Ordering is the whole test:
+  // the MAC check has to run before the transport library is sourced.
+  const env = { ...process.env }
+  delete env.DUCK_BT_MAC
+  delete env.MAC
+  let out = ''
+  try {
+    out = execFileSync('bash', [path.join(TRANSPORT, '..', '..', 'scripts', 'bt_ensure.sh')], {
+      stdio: 'pipe',
+      env,
+    }).toString()
+  } catch (e) {
+    out = String(e.stdout || '') + String(e.stderr || '')
+  }
+  assert.match(out, /bt_ensure\.sh: no headset MAC address/, out.slice(0, 200))
+  assert.match(out, /DUCK_BT_MAC/)
+})
+
 test('the askpass helper carries no password', () => {
   // The archived copy of this file WAS the password. That is the whole reason the helper is
   // written from the environment now, and it is worth a test because the regression is

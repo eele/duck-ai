@@ -25,6 +25,9 @@
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+MAC=${DUCK_BT_MAC:-${MAC:-}}
+[ -n "$MAC" ] || { echo "bt_ensure.sh: no headset MAC address. Set DUCK_BT_MAC (an installation fact: it belongs in .env, not in this script)."; exit 1; }
+
 # The transport library is part of this repository (src/transport/), so there is one place to
 # look and no package root to guess.
 DUCKSSH_LIB=${DUCKSSH_LIB:-"$HERE/../src/transport/duckssh.sh"}
@@ -32,8 +35,6 @@ DUCKSSH_LIB=${DUCKSSH_LIB:-"$HERE/../src/transport/duckssh.sh"}
 # shellcheck source=/dev/null
 . "$DUCKSSH_LIB"
 
-MAC=${DUCK_BT_MAC:-${MAC:-}}
-[ -n "$MAC" ] || { echo "bt_ensure.sh: no headset MAC address. Set DUCK_BT_MAC (an installation fact: it belongs in .env, not in this script)."; exit 1; }
 CARD=bluez_card.$(printf '%s' "$MAC" | tr ':' '_')
 ROUNDS=${1:-3}; EACH=${2:-12}
 
