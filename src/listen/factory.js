@@ -8,7 +8,7 @@
  */
 import { AsrWorker, findAsrScript } from './asr.js'
 import { HttpAsr } from './asrHttp.js'
-import { VadWorker, findVadScript } from './vadWorker.js'
+import { VadWorker, findVadWorker } from './vadWorker.js'
 
 /**
  * @param {{cfg: object, log?: object, onFinal?: Function, pkgDir?: string, vad?: object,
@@ -36,11 +36,12 @@ export function makeAsr({ cfg, log, onFinal, pkgDir, vad, fetchFn } = {}) {
       onFinal,
     })
   }
-  const vadScript = vad?.script ?? findVadScript(dir).script
-  if (!vadScript) throw new Error(`asr.backend=http but vad_worker.py was not found (set DUCK_PKG_DIR); the HTTP service cannot be told where a sentence ends`)
+  const vadWorkerPath = vad?.worker ?? findVadWorker(dir).worker
+  if (!vadWorkerPath) throw new Error(`asr.backend=http but vad.worker.mjs was not found next to src/listen/; the HTTP service cannot be told where a sentence ends`)
   const vadWorker = vad?.feed ? vad : new VadWorker({
-    script: vadScript,
-    python: v['asr.python'],
+    worker: vadWorkerPath,
+    node: String(v['asr.node'] || process.execPath),
+    modelDir: v['asr.modelDir'],
     log,
     threshold: v['vad.threshold'],
     minSilence: v['asr.minSilence'],

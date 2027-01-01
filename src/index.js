@@ -28,7 +28,7 @@ import { MicRouter } from './listen/micRouter.js'
 import { InputNodeWatcher } from './listen/nodeEvents.js'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
-import { findVadScript } from './listen/vadWorker.js'
+import { findVadWorker } from './listen/vadWorker.js'
 import { replayWav } from './listen/replay.js'
 import { parseListenTokens } from './listen/args.js'
 
@@ -239,11 +239,15 @@ async function main(argv) {
       // dual engine, `http` needs only the 2 MB VAD (the endpoint detector lives on this
       // side because the service is never told where a sentence ends).
       const http = String(cfg.values['asr.backend']) === 'http'
+      // Two different searches, and the thing that must exist is a field of the result:
+      // the VAD worker now ships inside this repo, the local recogniser still lives in the
+      // package. Reading `.script` off both was safe when both were scripts.
       const found = http
-        ? findVadScript(cfg.values['transport.pkgDir'])
+        ? findVadWorker(cfg.values['transport.pkgDir'])
         : findAsrScript(cfg.values['transport.pkgDir'])
-      if (!found.script) {
-        log.error('asr.missing', { backend: cfg.values['asr.backend'], need: http ? 'vad_worker.py' : 'asr_live.py', tried: found.dir, hint: 'set DUCK_PKG_DIR to the duck package root (the folder containing asr/)' })
+      const needed = http ? found.worker : found.script
+      if (!needed) {
+        log.error('asr.missing', { backend: cfg.values['asr.backend'], need: http ? 'vad.worker.mjs' : 'asr_live.py', tried: found.dir, hint: http ? 'vad.worker.mjs belongs in src/listen/ (DUCK_VAD_WORKER points at another copy)' : 'set DUCK_PKG_DIR to the duck package root (the folder containing asr/)' })
         return 4
       }
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)

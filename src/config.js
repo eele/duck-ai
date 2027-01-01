@@ -99,6 +99,13 @@ export const DEFAULTS = {
   'asr.frameMs': { env: 'DUCK_ASR_FRAME_MS', def: 60, kind: 'int' },
   'asr.latencyMs': { env: 'DUCK_ASR_LATENCY', def: 160, kind: 'int' },
   'asr.python': { env: 'DUCK_ASR_PYTHON', def: 'python3' },
+  // Interpreter for the one worker that is still python (the local dual-engine recogniser).
+  // Empty means "this process's own node", which is what the VAD worker is.
+  'asr.node': { env: 'DUCK_ASR_NODE', def: '' },
+  // Where asr/models lives. Empty means "ask pkgRoots()", which is also what the python
+  // side did with DUCK_ASR_DIR unset; the env name is the python one on purpose, so one
+  // export serves both.
+  'asr.modelDir': { env: 'DUCK_ASR_DIR', def: '' },
   'asr.extraArgs': { env: 'DUCK_ASR_ARGS', def: [], kind: 'list' },
   'listen.seconds': { env: 'DUCK_LISTEN_SECONDS', def: 8, kind: 'float' },
   // auto = headset first, built-in mic as fallback (sourcePlan carries the numbers)

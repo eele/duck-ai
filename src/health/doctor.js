@@ -11,7 +11,7 @@ import path from 'node:path'
 import { detectMic } from '../audio/mic.js'
 import { findBtEnsureScript } from '../audio/headset.js'
 import { findAsrHelper, findAsrScript } from '../listen/asr.js'
-import { findVadScript } from '../listen/vadWorker.js'
+import { findVadWorker } from '../listen/vadWorker.js'
 import { rubberbandVersion } from '../speak/dsp.js'
 import { findWorker } from '../speak/ttsDaemon.js'
 import { ARROW } from '../log.js'
@@ -160,7 +160,7 @@ export async function runDoctor(board, camera, cfg, log) {
   // a network service, so the failure an operator actually hits is "the duck stopped
   // answering" with nothing in the board's log. One GET on /health says which side died.
   const vadName = (() => {
-    try { return findVadScript(pkgDir).script ? path.basename(findVadScript(pkgDir).script) : 'missing' } catch { return 'missing' }
+    try { return findVadWorker(pkgDir).worker ? path.basename(findVadWorker(pkgDir).worker) : 'missing' } catch { return 'missing' }
   })()
   if (v['asr.backend'] === 'http') {
     let note = 'unreachable'
