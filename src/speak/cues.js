@@ -77,14 +77,14 @@ export async function readCueManifest(dir = defaultCueDir()) {
 }
 
 /**
- * The recipe the manifest says produced the files on disk: `{ request, service_url }`, or null
+ * The recipe the manifest says produced the files on disk: `{ request }`, or null
  * when there is no manifest. Compared against `dspRequestFor(values)` by the doctor - not to
  * enforce equality, which is impossible for a baked asset and a live config, but to say out
  * loud that the prompts are still wearing the old voice.
  */
 export async function cueManifestBaked(dir = defaultCueDir()) {
   const m = await readCueManifest(dir)
-  return m ? { request: m.request || null, service_url: m.service_url || '' } : null
+  return m ? { request: m.request || null } : null
 }
 
 /** Every cue id the table knows. Used by the doctor and by the payload test. */
@@ -165,12 +165,37 @@ export function makeBtCues(deps) {
   const inflight = new Set()
   const stats = { played: 0, dropped: 0, suppressed: 0, deferred: 0, missing: 0 }
 
-  /** Whether the room is free to make sound. `speaker.idle` may be a function or a value. */
-  const idle = async () => {
+  /**
+   * Whether the room is free to make sound.
+   *
+   * `speaker.busy()` is the one definition of "the duck is making sound" - playing, queued, or
+   * inside the tail guard - and it has to be CALLED: the comment above it in speaker.js tells how
+   * `speaker.busy` read as a property returned the method itself, was therefore always truthy, and
+   * the microphone never opened.
+   *
+   * This function is where I made the mirror-image mistake: it used to call `speaker.idle()`,
+   * which is a *wait until free* helper that resolves to undefined. `Boolean(await idle())` is
+   * false forever, so every cue on the board was dropped with `reason="speaker busy"` after the
+   * deadline - measured at 19:02:20 with the last sound played at 19:01:20, i.e. the duck was
+   * standing in a silent room and still refused to speak. A helper that waits and a predicate
+   * that answers are different objects, and the unit tests could not see it because the fake
+   * speaker was a shape I invented (`{ idle: () => true }`) rather than the one that ships.
+   */
+  let warnedNoBusy = false
+  const roomFree = () => {
     const s = deps.speaker
     if (!s) return true
-    const r = typeof s.idle === 'function' ? s.idle() : s.idle
-    return !!(await r)
+    if (typeof s.busy === 'function') return !s.busy()
+    if (!warnedNoBusy) {
+      warnedNoBusy = true
+      // Signpost, not silence: an object handed in as "the speaker" that cannot answer "are you
+      // busy?" is a wiring bug, and guessing "free" (so cues play) must be visible when it happens.
+      log?.warn?.('cue.no_busy_predicate', {
+        has: Object.keys(s).join(','),
+        note: '传进来的 speaker 没有 busy()（那是唯一的"在不在响"定义）；提示音当作空闲处理，去查接线',
+      })
+    }
+    return true
   }
 
   const fileFor = (id) => path.join(dir, `${id}.wav`)
@@ -203,7 +228,7 @@ export function makeBtCues(deps) {
       const deadline = now() + waitMs
       let deferredMs = 0
       for (;;) {
-        if (await idle()) break
+        if (roomFree()) break
         const left = deadline - now()
         if (left <= 0) {
           stats.dropped += 1

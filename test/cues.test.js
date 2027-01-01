@@ -110,7 +110,7 @@ test('a headset cue is pushed, verified, played, and logged', async () => {
   const board = fakeBoard()
   const { log, has } = collector()
   const clock = fakeClock()
-  const cues = makeBtCues({ board, log, values: values(), speaker: { idle: () => true }, ...clock })
+  const cues = makeBtCues({ board, log, values: values(), speaker: { busy: () => false }, ...clock })
   const why = await cues.fire('bt_arrived', 'test')
   assert.equal(why, '', 'a healthy cue reports no failure')
   assert.equal(board.calls[0].kind, 'put')
@@ -136,7 +136,7 @@ test('a flapping link does not make the duck a broken record', async () => {
   const board = fakeBoard()
   const { log, has } = collector()
   const clock = fakeClock()
-  const cues = makeBtCues({ board, log, values: values(), speaker: { idle: () => true }, ...clock })
+  const cues = makeBtCues({ board, log, values: values(), speaker: { busy: () => false }, ...clock })
   await cues.fire('bt_gone', 'one')
   clock.advance(1000)
   await cues.fire('bt_gone', 'two')
@@ -154,7 +154,7 @@ test('the duck does not talk over itself, and says so when it gives up', async (
   const clock = fakeClock()
   const cues = makeBtCues({
     board, log, values: values(), ...clock,
-    speaker: { idle: () => false }, // mid-sentence, and staying that way
+    speaker: { busy: () => true }, // mid-sentence, and staying that way
   })
   const why = await cues.fire('bt_arrived', 'test')
   assert.equal(why, 'busy')
@@ -167,7 +167,7 @@ test('a missing clip names the command that makes it', async () => {
   const board = fakeBoard()
   const { log, has } = collector()
   const clock = fakeClock()
-  const cues = makeBtCues({ board, log, values: values(), dir: path.join(ROOT, 'test', 'no-such-cue-dir'), speaker: { idle: () => true }, ...clock })
+  const cues = makeBtCues({ board, log, values: values(), dir: path.join(ROOT, 'test', 'no-such-cue-dir'), speaker: { busy: () => false }, ...clock })
   assert.equal(await cues.fire('bt_gone', 'test'), 'clip_missing')
   assert.equal(has('cue.missing')[0][2].hint, 'node tools/bake_cues.mjs')
 })
@@ -175,7 +175,7 @@ test('a missing clip names the command that makes it', async () => {
 test('an md5 mismatch stops before any sound', async () => {
   const board = fakeBoard({ execResult: { code: 4, text: 'MD5_MISMATCH deadbeef', ms: 40, timedOut: false } })
   const { log, has } = collector()
-  const cues = makeBtCues({ board, log, values: values(), speaker: { idle: () => true }, ...fakeClock() })
+  const cues = makeBtCues({ board, log, values: values(), speaker: { busy: () => false }, ...fakeClock() })
   assert.equal(await cues.fire('bt_gone', 'test'), 'play_failed')
   assert.equal(cues.stats.played, 0)
   assert.equal(has('cue.play_failed').length, 1)
@@ -184,7 +184,7 @@ test('an md5 mismatch stops before any sound', async () => {
 test('off means off: nothing reaches the board', async () => {
   const board = fakeBoard()
   const { log } = collector()
-  const cues = makeBtCues({ board, log, values: values({ 'speak.btCues': false }), speaker: { idle: () => true }, ...fakeClock() })
+  const cues = makeBtCues({ board, log, values: values({ 'speak.btCues': false }), speaker: { busy: () => false }, ...fakeClock() })
   assert.equal(await cues.fire('bt_gone', 'test'), 'off')
   assert.equal(board.calls.length, 0)
   assert.equal(cues.enabled, false, 'and the switch reports itself, so "why is it quiet" has an answer')
@@ -198,7 +198,7 @@ test('cues fire on commit edges only', async () => {
   const board = fakeBoard()
   const { log, has } = collector()
   // Debounce 0 so this test is about WHICH cue fires, not about how often it may fire.
-  const cues = makeBtCues({ board, log, values: values({ 'speak.cueDebounceS': 0 }), speaker: { idle: () => true }, ...fakeClock() })
+  const cues = makeBtCues({ board, log, values: values({ 'speak.cueDebounceS': 0 }), speaker: { busy: () => false }, ...fakeClock() })
   await cues.onRouterEvent({ kind: 'switch', decision: { kind: 'bt', from: 'alsa_input.platform-sound-aic3104', to: 'bluez_input.x' } })
   await cues.onRouterEvent({ kind: 'switch', decision: { kind: 'onboard', from: 'bluez_input.x', to: 'alsa_input.aic3104' } })
   await cues.onRouterEvent({ kind: 'gone', current: { kind: 'bt' } })
@@ -215,7 +215,7 @@ test('cues fire on commit edges only', async () => {
 test('a switch between two non-headset sources stays quiet', async () => {
   const board = fakeBoard()
   const { log } = collector()
-  const cues = makeBtCues({ board, log, values: values({ 'speak.cueDebounceS': 0 }), speaker: { idle: () => true }, ...fakeClock() })
+  const cues = makeBtCues({ board, log, values: values({ 'speak.cueDebounceS': 0 }), speaker: { busy: () => false }, ...fakeClock() })
   await cues.onRouterEvent({ kind: 'switch', decision: { kind: 'onboard', from: 'alsa_input.usb-one', to: 'alsa_input.aic3104' } })
   assert.equal(board.calls.length, 0, 'the operator asked about ears, not about which built-in jack is live')
 })
@@ -229,7 +229,7 @@ test('a cue waits for the duck to finish its sentence, then speaks', async () =>
     board, log, values: values(), ...clock,
     // The duck is mid-sentence. Polling (not one check raced against the whole window) is
     // what lets the cue land as soon as the sentence ends, instead of at the deadline.
-    speaker: { idle: () => (polls += 1) > 3 },
+    speaker: { busy: () => (polls += 1) <= 3 },
   })
   assert.equal(await cues.fire('bt_arrived', 'test'), '', 'it spoke')
   assert.equal(cues.stats.deferred >= 3, true, `it deferred ${cues.stats.deferred} polls while the duck was talking`)
@@ -245,11 +245,11 @@ test('a board that answers in a field we do not read is a failure, not a success
   // field that happens to exist on some other transport) reports success on silence, which is
   // worse, so both directions are asserted here.
   const board = fakeBoard({ execResult: { code: 0, out: 'PLAY_DONE', ms: 10 } })
-  const cues = makeBtCues({ board, log: null, values: values(), speaker: { idle: () => true }, ...fakeClock() })
+  const cues = makeBtCues({ board, log: null, values: values(), speaker: { busy: () => false }, ...fakeClock() })
   assert.equal(await cues.fire('bt_gone', 'test'), 'play_failed', 'an answer we cannot read must not count as played')
 
   const heard = fakeBoard({ execResult: { code: 0, text: 'SINK_NODE 36\nPLAY_DONE', ms: 10 } })
-  const okCues = makeBtCues({ board: heard, log: null, values: values(), speaker: { idle: () => true }, ...fakeClock() })
+  const okCues = makeBtCues({ board: heard, log: null, values: values(), speaker: { busy: () => false }, ...fakeClock() })
   assert.equal(await okCues.fire('bt_arrived', 'test'), '', 'the same bytes in the field the transport really uses do')
 })
 
@@ -282,4 +282,48 @@ test('the cue voice is the configured voice, with no private copy of the knobs',
     if (k === 'url') continue // which service answered is not part of the voice
     assert.equal(manifest.request[k], v, `manifest carries ${k}=${v} baked with, so doctor can report lag`)
   }
+})
+
+test('the busy check asks the REAL speaker, not a shape invented in this file', async () => {
+  // What the board proved (2027-01-01 19:02:20): the earbud node disappeared, and the cue was
+  // dropped with reason="speaker busy" - while the last sound had been played at 19:01:20, i.e.
+  // the duck stood in a silent room and still refused to speak. The code asked
+  // `await speaker.idle()`, which is speaker.js's *wait until free* helper resolving to
+  // undefined; `Boolean(await idle())` is false forever, so every cue burned its deadline and
+  // died. The suite could not see it because the fake in this file was `{ idle: () => true }` -
+  // an object the product never passes. So this test builds the shipped Speaker and stubs only
+  // the player: whatever `busy()` means tomorrow, the cue follows the same definition the
+  // microphone gate uses.
+    const { Speaker } = await import('../src/speak/speaker.js')
+    const quiet = new Speaker({ player: { async play() { return { ok: true, ms: 5 } } }, log: null, guardS: 0 })
+    assert.equal(quiet.busy(), false, 'a fresh real Speaker answers "not busy"')
+
+    const board = fakeBoard()
+    const cues = makeBtCues({
+      board, log: null, values: values({ 'speak.cueDebounceS': 0 }), speaker: quiet, ...fakeClock(),
+    })
+    assert.equal(await cues.fire('bt_gone', 'real_speaker_quiet'), '', 'a silent room with the real Speaker must play, not drop')
+    assert.equal(cues.stats.dropped, 0, 'and never via the busy path')
+
+    // The other direction with the same object: it really is playing, so the cue waits and gives
+    // up at the deadline - the behaviour that was already correct, pinned against the real class
+    // so a future "simplification" cannot quietly turn it into talking over its own sentence.
+    const talking = new Speaker({ player: { play: () => new Promise(() => {}) }, log: null, guardS: 0 })
+    talking.playing = true
+    assert.equal(talking.busy(), true, 'the real Speaker says it is playing')
+    const cues2 = makeBtCues({
+      board: fakeBoard(), log: null, values: values({ 'speak.cueDebounceS': 0 }), speaker: talking, ...fakeClock(),
+    })
+    assert.equal(await cues2.fire('bt_arrived', 'real_speaker_playing'), 'busy')
+    assert.equal(cues2.stats.played, 0, 'no cue over its own sentence')
+})
+
+test('a speaker that cannot answer "are you busy" is reported, not guessed past in silence', async () => {
+  const board = fakeBoard()
+  const { log, has } = collector()
+  const cues = makeBtCues({
+    board, log, values: values({ 'speak.cueDebounceS': 0 }), speaker: { somethingElse: 1 }, ...fakeClock(),
+  })
+  assert.equal(await cues.fire('bt_gone', 'wiring'), '', 'the cue still plays - guessing "free" is the recoverable direction')
+  assert.equal(has('cue.no_busy_predicate').length, 1, 'but the wiring bug is named once, not swallowed')
 })
