@@ -110,7 +110,6 @@ export class Camera {
         port: Number(this.cfg['camera.signalPort'] || 8443),
         log: this.log,
         ffmpeg: String(this.cfg['camera.ffmpeg'] || '') || undefined,
-        python: String(this.cfg['camera.python'] || 'python3'),
         maxEdge: Number(this.cfg['camera.maxEdge'] || 640),
         quality: Math.max(2, Math.min(31, Math.round(33 - Number(this.cfg['camera.jpegQuality'] || 80) / 4))),
         timeoutMs: Number(this.cfg['camera.waitMs'] || 9000),
@@ -237,7 +236,7 @@ export class Camera {
     const deg = Number(this.cfg['camera.rotate'] ?? 90)
     const image = { data: jpeg.toString('base64'), mimeType: 'image/jpeg', bytes: jpeg.length }
     if (!deg) return { ...image, rotated: 0 }
-    this._ff ??= findFfmpeg({ ffmpegPath: String(this.cfg['camera.ffmpeg'] || '') || undefined, python: String(this.cfg['camera.python'] || 'python3'), log: this.log })
+    this._ff ??= findFfmpeg({ ffmpegPath: String(this.cfg['camera.ffmpeg'] || '') || undefined, log: this.log })
     if (!this._ff) {
       this.log?.warn?.('camera.rotate.skipped', { deg, why: 'no ffmpeg found; frame stays in the sensor orientation' })
       return { ...image, rotated: 0 }

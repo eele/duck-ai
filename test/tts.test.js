@@ -2,7 +2,7 @@
  * Speech synthesis over HTTP: protocol framing, the config that shapes the voice, and the
  * promise that a worker problem cannot silence the duck.
  *
- * The real worker is a python process; these tests use a scripted fake so the timing
+ * The real worker is a second node process; these tests use a scripted fake so the timing
  * and failure cases are reachable (a timeout, a worker that dies mid-request, a worker
  * that will not start at all). The byte-level question -- "is the voice still the same
  * voice" -- is answered elsewhere, by feeding one dry wav through donald.py + gain.py
@@ -18,6 +18,10 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 import { parseDaemonLine, TtsDaemon } from '../src/speak/ttsDaemon.js'
+import { synth } from '../src/speak/ttsClient.js'
+import { dspOptions, donald, DSP_DEFAULTS } from '../src/speak/dsp.js'
+import { applyGain } from '../src/speak/gain.js'
+import { encodeWav, floatToInt16, readWav, writeWav, peakOf } from '../src/audio/wav.js'
 import { makeBoardPlayer } from '../src/speak/boardPlayer.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -75,8 +79,8 @@ const tmpWav = (name) => {
 
 test('synth: answers by id, and reports the file it produced', async () => {
   const out = tmpWav('a.wav')
-  const spawnFn = fakeSpawn({ respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true, python: 'fake' }] : [{ id: r.id, ok: true, out, seconds: 1.5, md5: 'abc' }]) })
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const spawnFn = fakeSpawn({ respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true, node: 'fake' }] : [{ id: r.id, ok: true, out, seconds: 1.5, md5: 'abc' }]) })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false })
   const r = await d.synth('你好，鸭子')
   assert.equal(r.ok, true)
   assert.equal(r.wav, out)
@@ -101,7 +105,7 @@ test('a chatty dependency cannot break the protocol', async () => {
       child.stdout.emit('data', Buffer.from(`{"id":${req.id},"ok":true,"out":"${out}","seconds":1}\n`))
     },
   })
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false })
   const r = await d.synth('测试')
   assert.equal(r.ok, true, 'a human-readable line must be ignored, not fatal')
   assert.equal(d.noise, 1)
@@ -110,7 +114,7 @@ test('a chatty dependency cannot break the protocol', async () => {
 
 test('a worker that stops answering is treated as dead, not waited on forever', async () => {
   const spawnFn = fakeSpawn({ respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true }] : []) })
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false, timeoutMs: 60 })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false, timeoutMs: 60 })
   const t0 = Date.now()
   const r = await d.synth('永远不回')
   assert.equal(r.ok, false)
@@ -134,7 +138,7 @@ test('a worker that dies mid-request: the caller is told, and the next request r
       return [{ id: r.id, ok: true, out, seconds: 2 }]
     },
   })
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false })
   const first = await d.synth('第一句')
   assert.equal(first.ok, false, 'an exit code is not a synthesis result')
   assert.match(first.reason, /exited 137/)
@@ -146,7 +150,7 @@ test('a worker that dies mid-request: the caller is told, and the next request r
 test('a worker that will not start gives up instead of spawning in front of every sentence', async () => {
   const spawnFn = fakeSpawn({ respond: () => [] })
   const seen = []
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false, timeoutMs: 40, maxStarts: 3, log: { warn: (e, x) => seen.push([e, x]) } })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false, timeoutMs: 40, maxStarts: 3, log: { warn: (e, x) => seen.push([e, x]) } })
   for (let i = 0; i < 6; i += 1) {
     const r = await d.synth(`第 ${i} 句`)
     assert.equal(r.ok, false)
@@ -163,7 +167,7 @@ test('warm-up happens at start, not in front of the first sentence', async () =>
     onWrite: (r) => writes.push(r.cmd ? 'ping' : r.text),
     respond: (r) => (r.cmd === 'ping' ? [{ id: r.id, ok: true }] : [{ id: r.id, ok: true, out, seconds: 0.3 }]),
   })
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: true })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: true })
   await d.start()
   assert.deepEqual(writes, ['ping', '嗯'], 'the model load is paid while the program is still starting up')
 })
@@ -183,7 +187,7 @@ test('requests are matched by id, not by arrival order', async () => {
       )
     },
   })
-  const d = new TtsDaemon({ script: 'x.py', spawnFn, warm: false })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false })
   await d.start()
   const [slow, fast] = await Promise.all([d.synth('慢'), d.synth('快')])
   assert.equal(slow.ok, true)
@@ -359,15 +363,120 @@ test('clarity knobs outside the measured range are clamped with a message', () =
   assert.equal(cfg.values['tts.rate'], 1)
 })
 
-test('rate means slower-when-larger all the way into the python client', () => {
+test('rate means slower-when-larger all the way into the wire request', async () => {
   // The service's `speed` is the reciprocal of our `rate`. Get it backwards and nothing
   // errors: the duck just talks at the wrong tempo forever, and the report is "it sounds
-  // hurried". The direction is therefore asserted numerically on both sides of the seam.
-  const py = spawnSync('python3', ['-c', `
-import sys; sys.path.insert(0, ${JSON.stringify(path.join(HERE, '..', '..', 'speak', 'scripts'))})
-import http_tts
-print(http_tts.rate_to_speed(2.0), http_tts.rate_to_speed(0.5))
-`], { encoding: 'utf8' })
-  if (py.status !== 0) return // no python3 on this box: the JS-side clamps above still hold
-  assert.equal(py.stdout.trim(), '0.5 2.0', `rate_to_speed inverted: ${py.stdout}${py.stderr}`)
+  // hurried". Asserted on the *bytes we post*, not on a helper, because "the helper is
+  // right" and "the caller passed the right thing to it" are two separate bugs and only one
+  // of them has actually happened here.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duck-wire-'))
+  const wav = encodeWav(floatToInt16(Float64Array.from({ length: 2000 }, (v, i) => Math.sin(i / 9))), 22050)
+  const real = globalThis.fetch
+  const posted = []
+  globalThis.fetch = async (url, init) => {
+    posted.push({ url, body: new URLSearchParams(init.body) })
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'audio/wav' }),
+      arrayBuffer: async () => wav.buffer.slice(wav.byteOffset, wav.byteOffset + wav.byteLength),
+    }
+  }
+  try {
+    await synth('你好', path.join(dir, 'a.wav'), { url: 'http://tts.test:8080', rate: 2 })
+    assert.equal(posted[0].body.get('speed'), '0.500')
+    await synth('你好', path.join(dir, 'b.wav'), { url: 'http://tts.test:8080', rate: 0.5 })
+    assert.equal(posted[1].body.get('speed'), '2.000')
+    // The rest of the contract we depend on: *we* segment, not the service, and the audio
+    // comes back unscaled so the gain stage stays the only volume knob in the chain.
+    assert.equal(posted[0].body.get('split'), '0')
+    assert.equal(posted[0].body.get('normalize'), '0')
+    assert.equal(posted[0].body.get('format'), 'wav')
+    assert.match(posted[0].url, /^http:\/\/tts\.test:8080\/tts$/)
+  } finally {
+    globalThis.fetch = real
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a text longer than the service limit is refused, never truncated', async () => {
+  // Truncating would speak a different sentence than the model wrote, and the listener
+  // cannot tell that a sentence was cut short. Refusing is the only honest option, and the
+  // caller can split.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duck-wire-'))
+  try {
+    await assert.rejects(
+      () => synth('字'.repeat(50), path.join(dir, 'a.wav'), { url: 'http://tts.test:8080', maxChars: 20 }),
+      /超过服务上限 20/,
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an HTML error page from a gateway is an error, not four seconds of silence', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duck-wire-'))
+  const real = globalThis.fetch
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'text/html' }),
+    arrayBuffer: async () => new Uint8Array(Buffer.from('<html>502 from the proxy</html>')).buffer,
+  })
+  try {
+    await assert.rejects(() => synth('你好', path.join(dir, 'a.wav'), { url: 'http://tts.test:8080' }), /不是 WAV/)
+  } finally {
+    globalThis.fetch = real
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the DSP knobs reject names they do not have', () => {
+  // This is what turns `no_rubberbands: true` from "the voice sounds odd and someone will
+  // spend an afternoon on the config" into a stack trace naming the key. Unknown knobs used
+  // to fall through silently -- the port's first A/B run diverged 98% from the baseline
+  // because a caller wrote `noRubberband` where the reader wanted `no_rubberband`, and the
+  // file simply had the pitch shift in it that had been asked to be left out.
+  assert.throws(() => dspOptions({ no_rubberbands: true }), /未知的 DSP 参数 "no_rubberbands"/)
+  assert.throws(() => dspOptions({ semitone: 7 }), /未知的 DSP 参数 "semitone"/)
+  assert.throws(() => dspOptions({ peak_db: 0.9 }), /未知的 DSP 参数 "peak_db"/)
+  // Both spellings of a real knob work, and giving both with disagreeing values is an error
+  // rather than last-one-wins.
+  assert.equal(dspOptions({ boostF: 3000 }).boost_f, 3000)
+  assert.equal(dspOptions({ boost_f: 3000 }).boost_f, 3000)
+  assert.equal(dspOptions({ noRubberband: true }).no_rubberband, true)
+  assert.throws(() => dspOptions({ boost_f: 1, boostF: 2 }), /重复指定/)
+  assert.equal(dspOptions({}).rasp, DSP_DEFAULTS.rasp)
+})
+
+test('the render path is bit-reproducible, which is what the A/B evidence rests on', () => {
+  // rubberband's phase vocoder is chaotic to a one-LSB change in its input, so our renders
+  // will never match the historical Python baselines sample-for-sample (measured: 0.28% of
+  // samples differ on the vocoder-free path at <=28 LSB, correlation 0.999999998; the
+  // vocoder path diverges further at correlation 0.9999977). What we *can* require, and what
+  // makes a regression detectable at all, is that the same input renders to identical bytes.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duck-render-'))
+  try {
+    const sr = 22050
+    const tone = Float64Array.from({ length: sr }, (v, i) => 0.4 * Math.sin(2 * Math.PI * 180 * i / sr))
+    const input = path.join(dir, 'in.wav')
+    writeWav(input, floatToInt16(tone), sr)
+    const a = path.join(dir, 'a.wav')
+    const b = path.join(dir, 'b.wav')
+    donald(input, a, { no_rubberband: true, rasp: 0 })
+    donald(input, b, { no_rubberband: true, rasp: 0 })
+    assert.deepEqual(fs.readFileSync(a), fs.readFileSync(b))
+    const g1 = path.join(dir, 'g1.wav')
+    const g2 = path.join(dir, 'g2.wav')
+    applyGain(a, g1, { peak: 0.95 })
+    applyGain(a, g2, { peak: 0.95 })
+    assert.deepEqual(fs.readFileSync(g1), fs.readFileSync(g2))
+    // And the self-check actually did its job: the gained file reads back at the asked-for
+    // peak rather than "roughly right".
+    const w = readWav(g1)
+    assert.ok(Math.abs(peakOf(w.samples) - 0.95) < 0.002, `peak ${peakOf(w.samples)}`)
+    assert.equal(w.pcm.length, readWav(input).pcm.length)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

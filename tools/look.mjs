@@ -36,7 +36,6 @@ const eyes = new Eyes({
   port: Number(v['camera.signalPort']),
   log,
   ffmpeg: String(v['camera.ffmpeg']) || undefined,
-  python: String(v['camera.python']) || false,
   maxEdge: Number(v['camera.maxEdge']),
   quality: Number(v['camera.quality']),
   timeoutMs: Number(v['camera.waitMs']),

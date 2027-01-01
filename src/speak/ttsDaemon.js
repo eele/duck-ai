@@ -29,22 +29,23 @@ import os from 'node:os'
 import path from 'node:path'
 import { pkgRoots } from '../transport/pkgroots.js'
 
-/** Next to run_donald.sh, found the same way the other package scripts are. */
-export function findDaemonScript(pkgDir) {
-  const roots = pkgRoots(pkgDir)
-  for (const r of roots) {
-    const p = path.join(r, 'speak', 'scripts', 'tts_daemon.py')
-    if (fs.existsSync(p)) return { script: p, dir: path.dirname(p) }
-  }
-  return { script: '', dir: roots[0] ?? '' }
+/**
+ * Locate the resident worker. Defaults to the one shipped next to this module, which is the
+ * normal case; `explicit` exists for a test or an A/B run pointing at a copy elsewhere.
+ */
+export function findWorker(explicit = '') {
+  const p = String(explicit || '')
+  if (p) return fs.existsSync(p) ? { worker: p, dir: path.dirname(p) } : { worker: '', dir: path.dirname(p) }
+  const here = path.dirname(new URL(import.meta.url).pathname)
+  const w = path.join(here, 'tts.worker.mjs')
+  return fs.existsSync(w) ? { worker: w, dir: here } : { worker: '', dir: here }
 }
 
 /**
  * One line of the protocol, or null. A line that is not JSON is not an error to throw
- * on: the worker is a python process that imports scripts written to be run by a
- * human, and those scripts print. The daemon routes them to stderr, but a future
- * dependency will slip one through, and the answer to a stray line is to ignore it,
- * not to kill the sentence the user is waiting for.
+ * on: a worker process also prints -- the node worker writes its backend-probe note to
+ * stderr, and any dependency can slip something onto stdout. The answer to a stray line
+ * is to ignore it, not to kill the sentence the user is waiting for.
  */
 export function parseDaemonLine(line) {
   const t = String(line ?? '').trim()
@@ -59,8 +60,9 @@ export function parseDaemonLine(line) {
 
 export class TtsDaemon {
   constructor({
-    script,
-    python = 'python3',
+    worker,
+    node = process.execPath,
+    url = '',
     log,
     workDir,
     timeoutMs = 25000,
@@ -69,14 +71,17 @@ export class TtsDaemon {
     request = {},
     spawnFn = spawn,
   } = {}) {
-    if (!script) throw new Error('TtsDaemon needs tts_daemon.py (set DUCK_PKG_DIR)')
-    this.script = script
-    this.python = python
+    const found = worker ? { worker } : findWorker()
+    if (!found.worker) throw new Error('TtsDaemon needs tts.worker.mjs next to ttsDaemon.js')
+    this.worker = found.worker
+    this.node = node
+    /** Lets the worker's own start-up health probe reach the service before any request. */
+    this.url = url
     this.log = log
     this.timeoutMs = timeoutMs
     this.maxStarts = maxStarts
     this.warm = warm
-    /** Passed through to every request: semitones, timing, peak, lang, voices. */
+    /** Passed through to every request: semitones, timing, peak, rasp. */
     this.request = request
     this.spawnFn = spawnFn
     this.workDir = workDir || path.join(os.tmpdir(), 'duck_tts')
@@ -112,11 +117,12 @@ export class TtsDaemon {
     fs.mkdirSync(this.workDir, { recursive: true })
     const t0 = Date.now()
     this._starts += 1
-    // Same lesson as the recogniser worker: python block-buffers stdout on a pipe, and
-    // a line-buffered protocol over a block-buffered pipe looks like a hang.
-    this.child = this.spawnFn(this.python, [this.script], {
+    // A pipe is block-buffered on either side; the node worker writes replies with
+    // process.stdout.write, which is already line-flushed to a pipe, but the protocol
+    // stays read-line-wise because a JSON object split across two reads is normal.
+    this.child = this.spawnFn(this.node, [this.worker], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      env: { ...process.env, ...(this.url ? { DUCK_TTS_URL: this.url } : {}) },
     })
     let errTail = ''
     this.child.stderr?.on('data', (c) => {
@@ -138,7 +144,7 @@ export class TtsDaemon {
     if (!ready.ok) return { ok: false, ms: Date.now() - t0, reason: ready.reason || 'no ready line from the worker' }
     this.ready = true
     this._failedStarts = 0
-    this.log?.debug?.('tts.daemon_ready', { python: ready.python ?? '', ms: Date.now() - t0 })
+    this.log?.debug?.('tts.daemon_ready', { node: ready.node ?? '', model: ready.model ?? '', ms: Date.now() - t0 })
     // Pay the model load here, off the critical path. The first sentence of a
     // conversation is exactly the one a person is waiting for; a warm-up cost that
     // happens while the program is still printing its banner is free.
@@ -328,15 +334,15 @@ export function makeTtsDaemon(cfg, { board } = {}) {
     log?.debug?.('tts.daemon_off', { why: 'tts.resident=false' })
     return null
   }
-  const explicit = String(values['tts.daemonScript'] || '')
-  const found = explicit && fs.existsSync(explicit) ? { script: explicit } : findDaemonScript(values['transport.pkgDir'])
-  if (!found.script) {
-    log?.warn?.('tts.daemon_missing', { looked: found.dir, hint: 'set DUCK_PKG_DIR or DUCK_TTS_DAEMON' })
+  const found = findWorker(String(values['tts.worker'] || ''))
+  if (!found.worker) {
+    log?.warn?.('tts.daemon_missing', { looked: found.dir, hint: 'tts.worker.mjs is missing from src/speak' })
     return null
   }
   return new TtsDaemon({
-    script: found.script,
-    python: String(values['tts.python'] || 'python3'),
+    worker: found.worker,
+    node: String(values['tts.node'] || process.execPath),
+    url: String(values['tts.url'] ?? ''),
     log,
     timeoutMs: Math.round(Number(values['tts.daemonTimeout'] ?? 25) * 1000),
     request: {
@@ -352,8 +358,12 @@ export function makeTtsDaemon(cfg, { board } = {}) {
       rasp: Number(values['tts.rasp'] ?? 0.012),
       boost_db: Number(values['tts.boostDb'] ?? 5),
       peak: Number(values['audio.peak'] ?? 0.95),
+      // Which pitch-shifter binary the worker shells out to. A knob rather than a
+      // constant because the sandbox, the laptop and the board do not necessarily agree on where
+      // it lives, and the failure is a silent mute rather than a message.
+      ...(String(values['tts.rubberband'] || '') ? { rubberband: String(values['tts.rubberband']) } : {}),
     },
-    // The board path is the only one that times synthesis separately; the donald path
+    // The board path is the only one that times synthesis separately; the shell path
     // re-synthesises through its own script regardless of what we have warm here.
     warm: String(values['tts.mode'] || '').toLowerCase() === 'board',
     ...(board ? {} : {}),

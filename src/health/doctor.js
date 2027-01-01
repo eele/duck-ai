@@ -12,7 +12,8 @@ import { detectMic } from '../audio/mic.js'
 import { findBtEnsureScript } from '../audio/headset.js'
 import { findAsrHelper, findAsrScript } from '../listen/asr.js'
 import { findVadScript } from '../listen/vadWorker.js'
-import { findDaemonScript } from '../speak/ttsDaemon.js'
+import { rubberbandVersion } from '../speak/dsp.js'
+import { findWorker } from '../speak/ttsDaemon.js'
 import { ARROW } from '../log.js'
 
 const OK = 'ok'
@@ -128,7 +129,7 @@ export async function runDoctor(board, camera, cfg, log) {
   }
   push('llm.endpoint', llm.status, `${llm.note} model=${v['llm.model']} reasoning=${v['llm.reasoning']}`)
 
-  // 6. python workers. The two resident helpers are files in the checkout, not services
+  // 6. resident workers. The two resident helpers are files in the checkout, not services
   // to poll: what an operator can act on is whether they are there and whether the
   // config will use them. A hardcoded WARN that outlives the milestone it describes
   // trains everyone to ignore the line -- this one said "not built yet (M1/M2)" long
@@ -137,12 +138,22 @@ export async function runDoctor(board, camera, cfg, log) {
   let asrPath = null
   let ttsPath = null
   try { asrPath = findAsrScript(pkgDir).script } catch { /* missing */ }
-  try { ttsPath = findDaemonScript(pkgDir).script } catch { /* missing */ }
+  try { ttsPath = findWorker(String(v['tts.worker'] || '')).worker } catch { /* missing */ }
   push(
     'workers',
     asrPath && ttsPath ? OK : WARN,
     `asr=${asrPath ? path.basename(asrPath) : 'missing'} tts=${ttsPath ? path.basename(ttsPath) : 'missing'} `
     + `resident_tts=${v['tts.resident']} pkgDir=${pkgDir || 'unset (set DUCK_PKG_DIR)'}`,
+  )
+
+  // 6a. the pitch shifter. Since the voice moved in-process, every sentence calls the
+  // rubberband binary; there is no synthesis fallback (D12), so a missing binary means a mute
+  // duck and the first symptom would be silence mid-conversation rather than a diagnosis.
+  const rb = rubberbandVersion(String(v['tts.rubberband'] || 'rubberband'))
+  push(
+    'dsp.rubberband',
+    rb ? OK : FAIL,
+    rb ? `${rb.path} ${rb.version.slice(0, 40)}` : 'rubberband 不可执行：唐老鸭变声会整句失败（没有本地合成兜底）',
   )
 
   // 6b. which recogniser answers, and whether it is reachable. The default backend is

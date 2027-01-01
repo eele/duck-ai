@@ -25,7 +25,7 @@ const EOI = Buffer.from([0xff, 0xd9])
  * path from an uninstalled venv is exactly as useless as a missing one and fails later
  * in a much more confusing place.
  *
- * @param {{ffmpegPath?: string, python?: string, log?: object}} [opts]
+ * @param {{ffmpegPath?: string, log?: object}} [opts]
  * @returns {{path: string, how: string}|null}
  */
 export function findFfmpeg(opts = {}) {
@@ -40,32 +40,14 @@ export function findFfmpeg(opts = {}) {
   const candidates = []
   if (opts.ffmpegPath) candidates.push({ how: 'config', run: () => tryRun(opts.ffmpegPath, ['-version']) })
   candidates.push({ how: 'PATH', run: () => tryRun('ffmpeg', ['-version']) })
-  if (opts.python !== false) {
-    const py = opts.python || process.env.DUCK_PYTHON || 'python3'
-    candidates.push({
-      how: 'imageio_ffmpeg',
-      run: () => {
-        try {
-          const r = spawnSync(py, ['-c', 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())'], {
-            encoding: 'utf8',
-            timeout: 20_000,
-          })
-          const p = (r.stdout ?? '').trim().split('\n').pop()
-          if (r.status !== 0 || !p) return false
-          opts._fromPython = p
-          return tryRun(p, ['-version'])
-        } catch {
-          return false
-        }
-      },
-    })
-  }
+  // There used to be a third candidate here: ask python's imageio_ffmpeg where its bundled
+  // binary lives. It is gone because the product no longer has a python interpreter to ask,
+  // and asking was only ever a way to find a binary that PATH would have found anyway.
   for (const c of candidates) {
     if (c.run()) {
-      const path = opts._fromPython ?? (c.how === 'PATH' ? whichOrSelf('ffmpeg') : c.how === 'config' ? opts.ffmpegPath : '')
+      const path = c.how === 'PATH' ? whichOrSelf('ffmpeg') : c.how === 'config' ? opts.ffmpegPath : ''
       if (path) return { path, how: c.how }
     }
-    opts._fromPython = undefined
   }
   return null
 }

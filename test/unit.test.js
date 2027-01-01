@@ -180,7 +180,7 @@ test('camera backend webrtc turns a frame into an image payload', async () => {
 
 test('a frame is rotated when asked, and says so when it cannot be', async () => {
   const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(3000, 7), Buffer.from([0xff, 0xd9])])
-  const cam = new Camera(stubCfg('webrtc', { 'camera.rotate': 90, 'camera.ffmpeg': '/nonexistent/ffmpeg', 'camera.python': false }), null, {
+  const cam = new Camera(stubCfg('webrtc', { 'camera.rotate': 90, 'camera.ffmpeg': '/nonexistent/ffmpeg' }), null, {
     eyes: { snapshot: async () => ({ ok: true, jpeg, frames: 12, decoded: 12 }), close: async () => {} },
   })
   const r = await cam.grab({})

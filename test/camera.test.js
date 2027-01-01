@@ -161,7 +161,7 @@ test('decode: an empty stream says so instead of returning a frame', { skip: !FF
 })
 
 test('ffmpeg discovery either finds a runnable binary or reports nothing', () => {
-  const found = findFfmpeg({ python: process.env.DUCK_PYTHON || 'python3' })
+  const found = findFfmpeg({})
   if (found) {
     assert.ok(existsSync(found.path), 'a reported path must exist')
     assert.ok(['config', 'PATH', 'imageio_ffmpeg'].includes(found.how))

@@ -77,8 +77,9 @@ export const DEFAULTS = {
   // stage and its assertions off the critical path (measured 160-230 ms warm vs 1063 ms
   // through three fresh interpreters).
   'tts.resident': { env: 'DUCK_TTS_RESIDENT', def: true, kind: 'bool' },
-  'tts.daemonScript': { env: 'DUCK_TTS_DAEMON', def: '' },
-  'tts.python': { env: 'DUCK_TTS_PYTHON', def: 'python3' },
+  'tts.worker': { env: 'DUCK_TTS_WORKER', def: '' },
+  'tts.node': { env: 'DUCK_TTS_NODE', def: '' },
+  'tts.rubberband': { env: 'DUCK_TTS_RUBBERBAND', def: '' },
   'tts.daemonTimeout': { env: 'DUCK_TTS_DAEMON_TIMEOUT', def: 25, kind: 'float' },
   // Donald's recipe. vibrato and rasp are the two parameters that cost intelligibility
   // (a moving formant and added noise), so they are config rather than constants and the
@@ -304,7 +305,6 @@ export const DEFAULTS = {
   // duck's camera; overriding it is for a board reached somewhere else.
   'camera.host': { env: 'DUCK_CAMERA_HOST', def: '' },
   'camera.ffmpeg': { env: 'DUCK_FFMPEG', def: '' },
-  'camera.python': { env: 'DUCK_CAMERA_FFMPEG_PYTHON', def: 'python3' },
   'camera.maxEdge': { env: 'DUCK_CAMERA_MAX_EDGE', def: 640, kind: 'int' },
   'camera.quality': { env: 'DUCK_CAMERA_JPEG_Q2', def: 4, kind: 'int' },
   // Frames collected before decoding: the newest frame is the answer to "what do you see
