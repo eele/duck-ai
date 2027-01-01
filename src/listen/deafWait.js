@@ -22,6 +22,31 @@
 const BLUZA = /^bluez_input/
 
 /**
+ * What to tell a person whose headset node is present but was refused. One sentence, and only
+ * ever about the reason the router actually gave - the heartbeat used to guess "profile stuck on
+ * a2dp-sink" for every refusal, and a healthy mSBC link whose uplink had not opened yet was
+ * told to go fix a profile that was already right.
+ *
+ * @param {{reason?: string, kind?: string}|null} d - the router's last refusal
+ * @returns {string}
+ */
+export function refusalHint(d) {
+  if (!d) return '等探针窗口结束再看原因'
+  switch (d.reason) {
+    case 'digital_zero':
+      return '链路在、但耳机送来的是数字零：把两只都塞实（AirPods 入耳检测不过时麦是静音的），并确认手机没抢走它；守护轮询会再量'
+    case 'no_audio':
+      return '节点在了但还没读到数据：等几秒，守护轮询会再量'
+    case 'deader_than_current':
+      return '耳机比现在用的麦还安静：戴上再说，或确认没被手机抢走'
+    case 'exclusive_conflict':
+      return '要求只走耳机，所以不换板载麦；要用板载麦请 start onboard'
+    default:
+      return `router 说：${d.reason || d.kind || '未知'}`
+  }
+}
+
+/**
  * @param {{
  *   cfg: object, log: object, cap: {child?: object, src?: string}, router?: object,
  *   gate: object|null, lastNodes?: () => string[], want: string, waitS: number,
@@ -77,8 +102,10 @@ export function startDeafWait(deps) {
       state: 'node_present_unusable',
       detail: bt.slice(0, 3),
       reason: d ? `${d.kind || 'refused'}${d.reason ? ':' + d.reason : ''}` : 'router 还没给出原因（探针窗口可能还没结束）',
-      hint: 'profile 多半停在 a2dp-sink：pactl set-card-profile bluez_card.<MAC 下划线> headset-head-unit-msbc'
-        + '；或 DUCK_BT_ENSURE=1 让 duck 自己在启动阶段去 connect',
+      // The hint follows the reason the router actually gave. A live run with a healthy mSBC link
+      // and the uplink not yet open was told "profile 多半停在 a2dp-sink" - a wrong diagnosis,
+      // and one that would have sent the user to change a profile that was already right.
+      hint: refusalHint(d),
     }
   }
 

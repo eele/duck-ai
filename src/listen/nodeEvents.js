@@ -121,11 +121,14 @@ function parseArray(text) {
  * they do not change which microphone the plan would pick, and PipeWire emits them constantly.
  */
 export class InputNodeWatcher {
-  constructor({ board, log, onNodes, cmd = PW_DUMP_MONITOR, coalesceMs = 120, lifeS = 300, minLifeMs = 3000, restartBackoffMs = 200, maxQuickFailures = 3, onClosed = null }) {
+  constructor({ board, log, onNodes, cmd = PW_DUMP_MONITOR, coalesceMs = 120, lifeS = 300, minLifeMs = 3000, restartBackoffMs = 200, maxQuickFailures = 3, onClosed = null, onRebooted = null }) {
     this.board = board
     this.log = log
     this.onNodes = onNodes
     this.onClosed = onClosed
+    // The board came back. Called from the baseline re-seed that follows at least one restart -
+    // never from the first baseline of a session, because a server starting is not a duck waking.
+    this.onRebooted = onRebooted
     // The stream is bounded on purpose. Killing the local ssh process does not reliably kill
     // the remote command, and `pw-dump -m` writes only when something CHANGES -- so an orphan
     // it leaves behind can sit on the board for hours without ever noticing its stdout is gone.
@@ -142,6 +145,9 @@ export class InputNodeWatcher {
     this.maxQuickFailures = Math.max(1, Number(maxQuickFailures) || 3)
     this.coalesceMs = Math.max(0, Number(coalesceMs) || 0)
     this.restarts = 0
+    // Set when a channel died under us (any code but the scheduled 124 expiry); answered by
+    // the next re-seed, which is the moment the board is known to be back.
+    this._diedUnderUs = false
     this._quickFails = 0
     this._startedAt = 0
     this._restartTimer = null
@@ -198,6 +204,10 @@ export class InputNodeWatcher {
       // 124 is the bounded lifetime expiring: expected, and worth more than a debug line
       // because it is also the moment the baseline gets re-seeded.
       this.restarts++
+      // 124 is the bounded lifetime expiring on schedule - every healthy session does this
+      // every `lifeS` seconds, and it says nothing about the board. 255 is the channel dying
+      // under us, which is what a reboot looks like from here. Only the latter can wake the duck.
+      if (code !== 124) this._diedUnderUs = true
       this.log?.[(code === 124 ? 'debug' : 'info')]?.('mic.events.restart', {
         code, life_ms: life, restarts: this.restarts, events: this.events,
       })
@@ -238,6 +248,15 @@ export class InputNodeWatcher {
       }
       this.baseline = true
       this.log?.info?.('mic.events.baseline', { inputs: [...this.inputs.values()].map(shortName) })
+      // Every stream death re-seeds here, and the restarts counter is the only thing that tells
+      // "the board went away and came back" from "the session began". A reboot of the board is the
+      // duck waking up, and this is the one place the server can see it happen: the streams died
+      // (code 255, several times while sshd was down), and now a fresh array has arrived.
+      if (this._diedUnderUs) {
+        this._diedUnderUs = false
+        this.reboots = (this.reboots || 0) + 1
+        this.onRebooted?.({ restarts: this.restarts, reboots: this.reboots, inputs: [...this.inputs.values()] })
+      }
       return
     }
     const added = []

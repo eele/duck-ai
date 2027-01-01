@@ -190,6 +190,57 @@ test('the watcher survives the way SSH actually delivers bytes: mid-object chunk
   await w.stop()
 })
 
+test('the duck waking is the re-seed AFTER a restart - the first baseline is a server starting, not a duck waking', async () => {
+  // Board reboot seen from the server: the stream dies (255, several times while sshd is down),
+  // then a fresh array arrives. That re-seed is the one moment "the board came back" is
+  // observable, and it is where 娃哦，刚睡醒 belongs. The session's own first baseline must NOT
+  // fire it - the server starting says nothing about the duck having slept.
+  const reboots = []
+  const { log, events } = collector()
+  const board = fakeBoard([new FakeChild(), new FakeChild(), new FakeChild()])
+  const w = new InputNodeWatcher({
+    board, log, coalesceMs: 0, lifeS: 300, minLifeMs: 0, restartBackoffMs: 10, onNodes: () => {},
+    onRebooted: (r) => reboots.push(r),
+  })
+  const tick = () => new Promise((r) => setImmediate(r))
+  await w.start()
+  await tick()
+  board.state.child.emitText(JSON.stringify([nodeObject(60, ALC)]))
+  assert.deepEqual(reboots, [], 'first baseline: the session began, nobody slept')
+  // The board goes away and comes back.
+  board.state.child.emit('close', 255)
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(board.state.cmds.length, 2, 'channel respawned')
+  assert.deepEqual(reboots, [], 'dying is not yet waking: nothing is said until the inputs are back')
+  board.state.child.emitText(JSON.stringify([nodeObject(70, ALC)]))
+  assert.equal(reboots.length, 1, 'the re-seed after a restart is the duck waking')
+  assert.equal(reboots[0].restarts, 1)
+  assert.equal(reboots[0].reboots, 1)
+  assert.deepEqual(reboots[0].inputs, [ALC], 'and it carries what came back')
+  // And once more, so the count is a count.
+  board.state.child.emit('close', 255)
+  await new Promise((r) => setTimeout(r, 60))
+  board.state.child.emitText(JSON.stringify([nodeObject(71, ALC)]))
+  assert.equal(reboots.length, 2)
+  assert.equal(reboots[1].reboots, 2)
+  // An expected expiry (124) re-seeds too and must NOT count. Every healthy session expires
+  // every lifeS seconds; a live run said 娃哦，刚睡醒 five minutes after the real reboot because
+  // this branch treated the scheduled expiry as the duck waking a second time. The board's
+  // uptime is not what we can see - the exit code is, and 124 is the one that means "on time".
+  board.state.child.emit('close', 124)
+  await new Promise((r) => setTimeout(r, 60))
+  board.state.child.emitText(JSON.stringify([nodeObject(72, ALC)]))
+  assert.equal(reboots.length, 2, 'a bounded-lifetime expiry is not a reboot')
+  // But a death under us right after an expiry still counts: the flag is about the death, not
+  // about whether an expiry happened to precede it.
+  board.state.child.emit('close', 255)
+  await new Promise((r) => setTimeout(r, 60))
+  board.state.child.emitText(JSON.stringify([nodeObject(73, ALC)]))
+  assert.equal(reboots.length, 3, 'a real death after an expiry still wakes the duck')
+  assert.ok(!events.some(([, ev]) => /reboot/i.test(ev)), 'the watcher does not log it itself; the caller does')
+  await w.stop()
+})
+
 test('the remote stream is bounded, restarts on its own, and only gives up after real failures', async () => {
   // Killing the local ssh process does not reliably kill the remote command, and pw-dump -m
   // writes only on change -- an orphan can sit on the board for hours never noticing its

@@ -178,6 +178,8 @@ export const DEFAULTS = {
   // The poll becomes a watchdog once events are live: it exists to cover a silently hung event
   // stream, which nothing else can detect (an idle PipeWire is silent too).
   'listen.eventPollS': { env: 'DUCK_LISTEN_EVENT_POLL_S', def: 45, kind: 'float' },
+  // SCO 保活刚起来时先等这么久再量耳机：HFP 上行要 1-3 秒才打开，立刻量会量到数字零。
+  'listen.warmSettleMs': { env: 'DUCK_LISTEN_WARM_SETTLE_MS', def: 2500, kind: 'int' },
   // `start airpods` additionally mutes the onboard source on the board, so nothing else on the
   // machine can hear through it while the duck believes it is listening through the earbuds.
   'listen.exclusiveGate': { env: 'DUCK_LISTEN_EXCLUSIVE_GATE', def: true, kind: 'bool' },

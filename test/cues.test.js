@@ -543,18 +543,23 @@ test('committed plays once even when a switch follows: one episode, one sentence
   assert.equal(has('cue.spoken').filter(([, , f]) => f.cue === 'bt_arrived').length, 2, 'one more for the new episode')
 })
 
-test('the boot sentence is wired before the wait for a microphone', async () => {
-  // Placement in a straight-line startup script is not covered by any unit test, and the first
-  // live run of the boot sentence proved why one is needed: the call sat after the deaf wait,
-  // whose budget defaults to -1, so a session started with the earbuds away never reached it.
+test('the boot sentence is said when the BOARD comes back, never when the server starts', async () => {
+  // 娃哦，刚睡醒 is the duck waking, and the duck is the board. A server starting is not that
+  // event - three placements got this wrong by tying the sentence to server start and then
+  // fighting the straight-line startup for a spot (after the deaf wait: never reached, budget
+  // -1; after the startup connect: never reached when it exits 7; at the top: said when the
+  // server starts while the duck has not slept). The only observable "board came back" is the
+  // input watcher's re-seed after a restart, so that is the only call site allowed.
   const fs = await import('node:fs')
   const src = fs.readFileSync(path.join(ROOT, 'src', 'index.js'), 'utf8')
-  const wake = src.indexOf('cues.wake()')
-  const wait = src.indexOf('await wait.run()')
-  assert.ok(wake > 0, 'the session calls cues.wake()')
-  assert.ok(wait > 0, 'the session waits for a source')
-  assert.ok(wake < wait, 'and it speaks before it waits to be heard')
-  // The committed edge is fed from the one place that commits without a router event.
+  const calls = [...src.matchAll(/cues\.wake\(\)/g)].map((m) => m.index)
+  assert.equal(calls.length, 1, 'exactly one call site')
+  const around = src.slice(Math.max(0, calls[0] - 400), calls[0])
+  assert.ok(around.includes('onRebooted'), 'and it is inside the onRebooted handler')
+  assert.ok(!/cues\.wake\(\)/.test(src.split('switch (cmd)')[0]), 'never at server start, before the command switch')
+  // The committed edge is fed where both arrival paths meet - after the deaf wait (buds that
+  // showed up mid-session) and after the startup connect (buds connected before the loop).
   const committed = src.indexOf("kind: 'committed'")
-  assert.ok(committed > wait && committed < wait + 2000, 'reported right after the deaf wait resolves')
+  const meet = src.indexOf('const nowSrc = cap.src || src')
+  assert.ok(meet > 0 && committed > meet && committed < meet + 1500, 'reported where the two arrival paths meet')
 })

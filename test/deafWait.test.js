@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { startDeafWait } from '../src/listen/deafWait.js'
+import { startDeafWait, refusalHint } from '../src/listen/deafWait.js'
 
 // The wait is the part of a session that has no timeout, so it must never be silent. These
 // tests drive a clock rather than real time: "waited ten minutes" costs microseconds, and the
@@ -68,8 +68,10 @@ test('the wait names which of the two waits this is', async () => {
   assert.equal(beatsOf(a)[0][1].state, 'no_headset_node')
   assert.equal(beatsOf(a)[0][1].bounded, true, 'the log says which mode ran, so a bounded wait is visible')
 
-  // (b) A node exists, the router measured it and said no. The operator's move is the profile.
-  // This is the case the first version collapsed into (a) and then exited on.
+  // (b) A node exists, the router measured it and said no. The operator's move depends on WHY.
+  // This test used to assert the hint was "a2dp-sink" for every refusal - and a live run with a
+  // healthy mSBC link, uplink not yet open, digital_zero, told the user to go set a card profile
+  // that was already right. The hint is now a function of the router's reason.
   const b = harness({
     waitS: 2,
     beatS: 1,
@@ -78,7 +80,8 @@ test('the wait names which of the two waits this is', async () => {
   })
   const s2 = b.w.state()
   assert.equal(s2.state, 'node_present_unusable', 'the interesting case must not look like the boring one')
-  assert.match(s2.hint, /a2dp-sink/, 'and it carries the instruction that fixes it')
+  assert.match(s2.hint, /塞实/, 'digital zero is about wearing')
+  assert.doesNotMatch(s2.hint, /a2dp/, 'and not a guess about the profile')
   await b.w.run()
   assert.equal(beatsOf(b)[0][1].state, 'node_present_unusable')
   assert.equal(beatsOf(b)[0][1].reason, 'refuse:digital_zero', "the router's own reason travels to the console")
@@ -169,4 +172,18 @@ test('the beat line cannot be misread as a contradiction', async () => {
   assert.equal(beat.inputs, 1, 'every input node, including the built-in mic')
   assert.deepEqual(beat.headset_nodes, [], 'under its own name: earbud nodes only')
   assert.equal(beat.nodes, undefined, 'the ambiguous name is gone, not kept as an alias')
+})
+
+test('the hint follows the reason the router gave, never a guess', () => {
+  // A live run: mSBC link healthy and RUNNING, uplink not open yet, router said digital_zero -
+  // and the heartbeat told the user "profile 多半停在 a2dp-sink" and to go set a card profile
+  // that was already right. The hint is a function of the refusal, nothing else.
+  assert.match(refusalHint({ reason: 'digital_zero' }), /塞实/, 'digital zero is about wearing, and says so')
+  assert.doesNotMatch(refusalHint({ reason: 'digital_zero' }), /a2dp|profile/, 'it does not send people to fix a profile')
+  assert.match(refusalHint({ reason: 'no_audio' }), /再量/)
+  assert.match(refusalHint({ reason: 'deader_than_current' }), /比现在用的麦还安静/)
+  assert.match(refusalHint({ reason: 'exclusive_conflict' }), /start onboard/)
+  assert.match(refusalHint({ reason: 'something_new' }), /something_new/, 'an unknown reason is named, not hidden')
+  assert.match(refusalHint(null), /探针/, 'no refusal yet: say that, do not invent one')
+  assert.doesNotMatch(refusalHint(null), /a2dp|profile/)
 })

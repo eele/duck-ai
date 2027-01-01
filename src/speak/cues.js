@@ -328,7 +328,9 @@ export function makeBtCues(deps) {
      */
     fire: (id, why, onceKey = '') => (enabled ? play(id, why, onceKey) : Promise.resolve('off')),
     /**
-     * The duck's first words of a session, said once nobody has asked anything yet.
+     * The duck's words when the board under it reboots - 娃哦，刚睡醒. Called from the input
+     * watcher's re-seed after a restart, never from server start (a server starting is not a
+     * duck waking).
      *
      * A baked clip, deliberately: nothing here waits on the LLM or the camera, so a cold start
      * costs one upload and a couple of seconds on the board even when the endpoint is down. The

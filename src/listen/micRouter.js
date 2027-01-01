@@ -11,6 +11,7 @@ import { reapStaleCapture } from '../audio/mic.js'
 const settled = (f) => {
   try { return Promise.resolve(f()).catch(() => {}) } catch { return Promise.resolve() }
 }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 /**
  * Mid-session microphone routing.
@@ -67,7 +68,7 @@ export function allZero(buf) {
  * @param probe    measurement of the candidate (probeSource output), or null
  * @param ref      measurement of the current source over the probe window, or null
  */
-export function planSwitch({ current, resolved, probe, ref, deafPeak = DEAF_PEAK, deaderRatio = DEADER_RATIO }) {
+export function planSwitch({ current, resolved, probe, ref, deafPeak = DEAF_PEAK, deaderRatio = DEADER_RATIO, trustLink = false }) {
   const from = current?.src ?? ''
   const to = resolved?.src ?? ''
   if (!to) return { action: 'none', reason: 'no_source_at_all', from, to: '' }
@@ -93,7 +94,19 @@ export function planSwitch({ current, resolved, probe, ref, deafPeak = DEAF_PEAK
   // Anything else means moving *to* a headset (or to a re-created node of one), which is
   // exactly the case that lies. Measure first.
   if (!probe || !probe.samples) return { action: 'refuse', reason: 'no_audio', from, to, kind: resolved.kind }
-  if (probe.peak < deafPeak) return { action: 'refuse', reason: 'digital_zero', from, to, kind: resolved.kind }
+  if (probe.peak < deafPeak) {
+    // Exclusive mode trusts the LINK over a 1.5 s window. The link is already a measurement:
+    // the SCO is up because the keepalive started it, the HFP profile is the card's active one,
+    // and the node is PipeWire's own. What the window measures is the person, not the headset -
+    // a worn AirPods in a quiet room reads rms 2-3 / peak 15-28, the same numbers a dead one
+    // reads, and a live run spent 2 minutes refusing a working headset because nobody happened
+    // to be talking in any of the four windows. Exact zero is still refused: that is a link
+    // that is not carrying audio at all, not a quiet room.
+    if (trustLink && probe.peak > 0) {
+      return { action: 'switch', reason: 'link_trusted_quiet', from, to, kind: resolved.kind, probeRequired: false, trust: 'link', probe_rms: probe.rms, probe_peak: probe.peak }
+    }
+    return { action: 'refuse', reason: 'digital_zero', from, to, kind: resolved.kind }
+  }
   if (ref && ref.samples && probe.rms < ref.rms * deaderRatio && probe.voicedPct < ref.voicedPct * deaderRatio) {
     return { action: 'refuse', reason: 'deader_than_current', from, to, kind: resolved.kind }
   }
@@ -136,6 +149,7 @@ export class MicRouter {
     exclusive = false,
     deafCheckMs = 400,
     rearmSettleMs = 700,
+    warmSettleMs = 2500,
     recaptureGapMs = 30000,
     deafHoldMs = 60000,
     utteranceOpen = () => false,
@@ -150,6 +164,12 @@ export class MicRouter {
     this.makeKeepalive = makeKeepalive
     this.intervalMs = Math.max(1000, Number(intervalMs) || 5000)
     this.probeSecs = Math.max(0.4, Number(probeSecs) || 1.5)
+    // How long a freshly-started SCO keepalive is given before the first probe trusts it.
+    // The HFP uplink opens 1-3 s after the link is up; probing at once reads digital zero from a
+    // headset that is on and working. A live run measured rms=3.3 twice, 60 s apart, and only
+    // passed on the third poll 139 s in - not because anything was wrong, but because each
+    // 1.5 s window happened to end before the uplink had opened.
+    this.warmSettleMs = Math.max(0, Number(warmSettleMs) || 0)
     this.deafPeak = Number(deafPeak) || DEAF_PEAK
     this.deaderRatio = Number(deaderRatio) || DEADER_RATIO
     this.refuseCooldownMs = Math.max(0, Number(refuseCooldownMs) || 0)
@@ -387,6 +407,26 @@ export class MicRouter {
         // and this is the line that makes the flag above mean something. It was set for a whole
         // commit without ever being read, which is how the 52-lines-in-4-minutes storm came back
         // as 16 lines in 5 minutes with a "one per episode" fix in place and green tests.
+        if (this.exclusive && this._deafAnnounced && this._deafLadder >= 3) {
+          // The ladder is exhausted: keepalive armed, stream recaptured, and the link still
+          // carries nothing. Trusting the link (planSwitch trustLink) bought the person a
+          // switch without having to talk into a 1.5 s window; it does not buy the session an
+          // infinite wait on a headset that is not sending. Give the route back - the session is
+          // deaf either way, but a route we no longer hold lets the next appearance, the next
+          // poll, or the next word re-probe instead of sitting in `same`.
+          this._deafStreak = 0
+          this._deafAnnounced = false
+          this._deafLadder = 0
+          const abandoned = { ...this.current }
+          this.current = { src: '', kind: '' }
+          this._announcedSrc = ''
+          this.log?.warn?.('mic.trust_released', {
+            src: abandoned.src, kind: abandoned.kind,
+            note: '链路在但一直收不到声，放弃这次切换；节点再出现/再说话会重新量',
+          })
+          this.onEvent?.({ kind: 'released', current: abandoned, live_inputs: known?.length ?? -1 })
+          return { action: 'refuse', reason: 'link_trusted_but_deaf', to: abandoned.src, from: abandoned.src }
+        }
         if (this.exclusive && this._deafAnnounced) {
           this._deafStreak = 0
           return { action: 'none', reason: 'deaf_exclusive_announced', to: this.current.src }
@@ -587,12 +627,15 @@ export class MicRouter {
       if (this.exclusive) {
         const k = await this._ensureKeepalive()
         this.keepaliveStartedByUs = !!k.started
+        // Let the link open before measuring it (see warmSettleMs). Only when the keepalive was
+        // actually started here; one that was already running has had its settle long ago.
+        if (k.started && this.warmSettleMs > 0) await sleep(this.warmSettleMs)
         probe = await probeSource(this.board, resolved.src, { secs: this.probeSecs, log: this.log })
         probeKind = 'exclusive_warm'
         probe = await this._trySiblingNodes(resolved, probe)
         this._lastProbe = probe
         this._lastProbeKind = probeKind
-        return planSwitch({ current: this.current, resolved: this._target, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio })
+        return planSwitch({ current: this.current, resolved: this._target, probe, ref, deafPeak: this.deafPeak, deaderRatio: this.deaderRatio, trustLink: true })
       }
       // Measure cold first, without touching the SCO keepalive.
       //

@@ -101,6 +101,15 @@ async function main(argv) {
   const board = new Board({ values: cfg.values, log })
   const camera = new Camera({ values: cfg.values, log }, board)
   const llm = new LlmClient({ values: cfg.values, log })
+  // The duck's voice, and the spoken cues. Built here - before the command switch - so that
+  // the input watcher (built inside `start`) can hand the "board came back" event straight to
+  // the cue that answers it; construction is lazy and starts nothing. Only the `start` paths
+  // ever use them; the other commands close the mux without touching either.
+  const speaker = makeSpeaker(cfg, board, log)
+  // Spoken cues for the ears. Fed from the SAME branches that print the human line, so the
+  // sentence the console shows and the sound the room hears are one fact with two
+  // renderings -- they cannot drift into disagreeing with each other.
+  const cues = makeBtCues({ board, log, values: cfg.values, speaker })
 
   switch (cmd) {
     case 'help':
@@ -345,6 +354,7 @@ async function main(argv) {
             // is the only actionable part of it, so it goes to the console, not just the log.
             log.error('bt.ensure.failed', { code: btAttempt.code, note: btAttempt.note })
             process.stdout.write(`${btAttempt.out}\n想要板载麦：node src/index.js start onboard\n`)
+            await speaker.close?.()
             return 7
           }
           if (!btAttempt.ok) log.warn('bt.ensure.failed', { code: btAttempt.code, note: btAttempt.note, hint: 'auto 模式继续用板载麦' })
@@ -453,11 +463,6 @@ async function main(argv) {
         await g.release().catch(() => {})
       }
 
-      const speaker = makeSpeaker(cfg, board, log)
-      // Spoken cues for the ears. Fed from the SAME branches that print the human line, so the
-      // sentence the console shows and the sound the room hears are one fact with two
-      // renderings -- they cannot drift into disagreeing with each other.
-      const cues = makeBtCues({ board, log, values: cfg.values, speaker })
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const asr = makeAsr({ cfg, log })
       const loop = new VoiceLoop({
@@ -507,6 +512,14 @@ async function main(argv) {
         watcher = new InputNodeWatcher({
           board,
           log,
+          // The duck woke up: the board rebooted under us and its input list has come back.
+          // The fixed 娃哦，刚睡醒 is said HERE. Not when the server starts - a server starting is
+          // not a duck waking - and three placements got that wrong before this one (after the
+          // deaf wait, after the startup connect, at server start).
+          onRebooted: (r) => {
+            log.info('board.rebooted', { restarts: r.restarts, reboots: r.reboots })
+            void cues.wake()?.catch?.(() => {})
+          },
           onNodes: (p) => {
             router?.onNodes(p)
           },
@@ -532,6 +545,9 @@ async function main(argv) {
           eventsLive: !!(watcher && watcher.child),
           exclusive,
           probeSecs: Number(cfg.values['listen.switchProbeS']),
+          // The uplink of a freshly-started SCO opens 1-3 s late; probe before that and a working
+          // headset reads as digital zero. A live run lost 2 minutes to two such probes.
+          warmSettleMs: Number(cfg.values['listen.warmSettleMs']),
           deafPeak: Number(cfg.values['listen.deafPeak']),
           deaderRatio: Number(cfg.values['listen.deaderRatio']),
           refuseCooldownMs: Number(cfg.values['listen.refuseCooldownS']) * 1000,
@@ -593,6 +609,13 @@ async function main(argv) {
             } else if (kind === 'exclusive_conflict') {
               process.stdout.write(`🔇 耳机麦不在了 —— 你要求只走耳机，所以没切回板载麦（现在是听不到的状态）。\n` +
                 `   耳机回来会自动接着用；要用板载麦请 node src/index.js start onboard\n`)
+            } else if (kind === 'released') {
+              // The counterpart of trusting the link: the headset was used on the strength of
+              // its SCO/HFP link, and then carried nothing for the whole repair ladder. Say what
+              // happened in the terms the person can act on - the link was fine, the sound was
+              // not - and that the next word or re-appearance tries again.
+              process.stdout.write(`🔇 耳机链路在、但一直没收到声 —— 放弃这次切换，等下次节点出现或你开口时再量。\n` +
+                `   查两件事：两只是否塞实（AirPods 入耳检测不过时麦是静音的），手机是否握着它\n`)
             }
           },
         })
@@ -630,11 +653,6 @@ async function main(argv) {
       // The router opens the first stream when it commits a headset, so a session that is
       // waiting for one must not open a stream against an empty source name.
       if (!waitSource) cap.start()
-      // The duck says one thing of its own when a session comes up, and it happens **before** the
-      // wait for the microphone: `listen.waitSourceS` defaults to -1, so anything placed after that
-      // wait does not exist in a session started without the earbuds on. A baked fixed clip, not a
-      // description written now by the model - ops-log 42 for what the model did with that freedom.
-      void cues.wake()?.catch?.(() => {})
       let waitedMs = 0
       if (waitSource) {
         const wait = startDeafWait({ cfg, log, cap, router, gate, lastNodes: liveInputs, want, waitS })
@@ -662,18 +680,20 @@ async function main(argv) {
         // The waiting window is not listening time: the seconds the earbuds took to show up
         // must not come out of `--seconds`, or `listen 60` means "60 s minus whoever was slow".
         log.info('mic.source_arrived', { waited_ms: waitedMs, src: cap.src, kind: router?.current?.kind })
-        // Say it out loud too. This commit never reaches the router's event stream, so without
-        // this line the arrival cue for the normal case (buds arriving while we waited) has no
-        // trigger; cueForRouterEvent's `committed` row decides, and the per-episode gate in cues.js
-        // keeps it to one sentence if a `switch` follows.
-        void cues?.onRouterEvent({
-          kind: 'committed', current: { src: cap.src, kind: router?.current?.kind },
-        })?.catch?.(() => {})
       }
       // After a wait, `foundSrc` describes the microphone that was missing; the reader wants
       // the one that is running now.
       const nowSrc = cap.src || src
       const nowKind = router?.current?.kind || foundSrc.kind
+      // Say the headset's arrival out loud, once, from the one place both arrival paths meet:
+      // the deaf wait's own commit, and the startup connect's - neither is a router event, and
+      // `arrived` is deliberately silent (a starting probe is not yet a fact), so the first
+      // connect of a `start airpods` session had no row in the cue table at all. Two live runs:
+      // 断开 audible, 连上了 never, until a `recaptured` from taking the buds off and on.
+      // The per-episode gate in cues.js keeps it to one sentence if a `switch` follows.
+      if (nowKind === 'bt' && nowSrc) {
+        void cues?.onRouterEvent({ kind: 'committed', current: { src: nowSrc, kind: nowKind } })?.catch?.(() => {})
+      }
       process.stdout.write(
         `🎙  ${nowKind}:${nowSrc} — 听着（${secs}s），${nowKind === 'bt' ? '戴上耳机' : '对着鸭子'}说话` +
           (router

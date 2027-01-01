@@ -964,3 +964,139 @@ test('the headset appearing during the wait opens the first capture stream', asy
   assert.ok(events.some(([, ev]) => ev === 'mic.switch'), 'and it is in the log, not only in a variable')
   await router.stop()
 })
+
+test('exclusive mode lets a fresh SCO open before the first probe trusts it', async () => {
+  // The live failure this is for: headset appeared, keepalive started, probe read rms 3.3 /
+  // peak 24 (digital zero) and refused; the same probe 60 s later read the same; the third, at
+  // 139 s, read rms 94 and switched. Nothing was wrong with the link - the HFP uplink opens
+  // 1-3 s after the SCO is up, and a 1.5 s window taken at once ends before it has opened.
+  const board = fakeBoard({ bt: true, btBuf: tone(900) })
+  const { log } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const keep = fakeKeepalive()
+  const marks = []
+  const t0 = Date.now()
+  const router = new MicRouter({
+    board, mode: 'airpods', log, capture: cap,
+    current: { src: '', kind: '' },
+    keepalive: null, makeKeepalive: () => keep,
+    intervalMs: 60000, probeSecs: 0.4, exclusive: true,
+    warmSettleMs: 120,
+    onEvent: () => {},
+  })
+  // The probe opens a capture stream (board.stream), so that is where the mark goes.
+  const realStream = board.stream.bind(board)
+  board.stream = (cmd, opts) => { marks.push(Date.now() - t0); return realStream(cmd, opts) }
+  const d = await router.refresh('event:headset_appeared')
+  assert.equal(d.action, 'switch', 'a working headset is used')
+  assert.equal(keep.starts, 1)
+  assert.equal(marks.length, 1)
+  assert.ok(marks[0] >= 100, `the probe waited for the link to open (waited ${marks[0]}ms)`)
+})
+
+test('an already-running keepalive is not waited for again, and 0 is 0', async () => {
+  // The settle is for a link *we* just started. One that was already up has had its settle.
+  // Measured as the gap between keepalive.start and the probe stream - not wall time, which
+  // includes the 1.6 s of audio the fake board plays and says nothing about the settle.
+  const gap = async (warmSettleMs, keepalive, makeKeepalive) => {
+    const board = fakeBoard({ bt: true, btBuf: tone(900) })
+    const { log } = collector()
+    const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+    const keep = fakeKeepalive()
+    const marks = {}
+    const realStart = keep.start.bind(keep)
+    keep.start = async (...a) => { marks.start = Date.now(); return realStart(...a) }
+    const realStream = board.stream.bind(board)
+    board.stream = (cmd, opts) => { marks.stream ??= Date.now(); return realStream(cmd, opts) }
+    const router = new MicRouter({
+      board, mode: 'airpods', log, capture: cap,
+      current: { src: '', kind: '' },
+      keepalive: keepalive === 'running' ? keep : null,
+      makeKeepalive: keepalive === 'running' ? () => { throw new Error('should not build one') } : () => keep,
+      intervalMs: 60000, probeSecs: 0.4, exclusive: true, warmSettleMs, onEvent: () => {},
+    })
+    await router.refresh('event:headset_appeared')
+    return { gap: marks.start ? marks.stream - marks.start : null, started: keep.starts }
+  }
+  const a = await gap(5000, 'running')
+  assert.equal(a.started, 0, 'the running keepalive was reused, not restarted')
+  assert.equal(a.gap, null, 'no keepalive was started, so there was nothing to wait for')
+  const b = await gap(0, null)
+  assert.equal(b.started, 1)
+  assert.ok(b.gap < 200, `warmSettleMs=0 probes at once (gap ${b.gap}ms)`)
+  const c = await gap(400, null)
+  assert.ok(c.gap >= 350, `and a positive settle is honoured (gap ${c.gap}ms)`)
+})
+
+// ---------------------------------------------------------------------------
+// Trusting the link (plan B): the SCO/HFP link is the measurement; a 1.5 s window measures the person
+// ---------------------------------------------------------------------------
+
+test('planSwitch: exclusive mode uses a quiet worn headset on the strength of its link, but never an exact zero', () => {
+  // The live facts behind this: a worn AirPods in a quiet room reads rms 2-3 / peak 15-28 on
+  // the board - the same numbers a dead one reads. Four windows over 2 minutes refused a working
+  // headset because nobody happened to be talking in any of them; the fifth, taken while the
+  // person was speaking, read peak 443 and passed. The link itself (SCO up via keepalive, HFP
+  // profile active, node present) is what says the headset works; the window only says whether
+  // someone is talking.
+  const cur = { src: ONBOARD_NODE, kind: 'onboard' }
+  const res = { src: BT_NODE, kind: 'bt' }
+  const probe = (peak, rms) => ({ samples: 16000, peak, rms, voicedPct: 0 })
+  const quiet = planSwitch({ current: cur, resolved: res, probe: probe(15, 2.8), trustLink: true })
+  assert.equal(quiet.action, 'switch')
+  assert.equal(quiet.reason, 'link_trusted_quiet')
+  assert.equal(quiet.trust, 'link')
+  // Exact zero is a link that carries nothing at all - not trusted, still refused.
+  const dead = planSwitch({ current: cur, resolved: res, probe: probe(0, 0), trustLink: true })
+  assert.equal(dead.action, 'refuse')
+  assert.equal(dead.reason, 'digital_zero')
+  // Without the flag (non-exclusive, or the cold/warm path) nothing changes.
+  assert.equal(planSwitch({ current: cur, resolved: res, probe: probe(15, 2.8) }).action, 'refuse')
+  // And a window that does hear speech is still reported as what it is.
+  assert.equal(planSwitch({ current: cur, resolved: res, probe: probe(443, 17), trustLink: true }).reason, 'probe_passed_no_reference')
+})
+
+test('the exclusive path switches a quiet headset on the first appearance, without a word spoken', async () => {
+  const board = fakeBoard({ bt: true, btBuf: Buffer.alloc(tone(6000).length, 1) }) // peak 1: quiet, not dead
+  const { log, events } = collector()
+  const cap = fakeCapture(ONBOARD_NODE, 'onboard')
+  const keep = fakeKeepalive()
+  const r = new MicRouter({
+    board, mode: 'airpods', log, capture: cap, current: { src: '', kind: '' },
+    keepalive: null, makeKeepalive: () => keep, exclusive: true, warmSettleMs: 0,
+    intervalMs: 600000, probeSecs: 0.2, utteranceOpen: () => false, onEvent: (e) => events.push(e),
+  })
+  const d = await r.refresh('event:headset_appeared')
+  assert.equal(d.action, 'switch', 'used without anyone having to talk into the window')
+  assert.equal(d.reason, 'link_trusted_quiet')
+  assert.equal(cap.src, BT_NODE, 'and the capture follows')
+  assert.ok(events.some((e) => e.kind === 'switch' && e.decision?.trust === 'link'))
+})
+
+test('a link-trusted headset that stays deaf is released, not held forever', async () => {
+  // Trust buys the switch; it does not buy an infinite wait. After the repair ladder (arm the
+  // keepalive, recapture the stream) has run and the link still carries nothing, the route is
+  // given back so the next appearance or the next word re-probes - instead of sitting in
+  // `same` with 「耳机麦在送数字零」 printed once and nothing after it.
+  const board = fakeBoard({ bt: true })
+  const { log, events } = collector()
+  const cap = fakeCapture(BT_NODE, 'bt')
+  const r = new MicRouter({
+    board, mode: 'airpods', log, capture: cap, current: { src: BT_NODE, kind: 'bt' },
+    keepalive: null, makeKeepalive: fakeKeepalive, exclusive: true, deafStreak: 2, deafCheckMs: 50,
+    recaptureGapMs: 0, intervalMs: 600000, probeSecs: 0.2, utteranceOpen: () => false,
+    onEvent: (e) => events.push(e),
+  })
+  const dead = Buffer.alloc(tone(6000).length)
+  for (let i = 0; i < 8 && r.current.src; i++) {
+    r.tap(dead)
+    await r._lastRefresh
+    await new Promise((res) => setTimeout(res, 150))
+    await r.refresh('deaf-check')
+  }
+  assert.equal(r.current.src, '', 'the route was given back')
+  assert.ok(events.some((e) => e.kind === 'released'), 'and the session was told')
+  assert.ok(events.some((e) => e[0] === 'warn' && e[1] === 'mic.trust_released'), 'the release is a log line')
+  // Not a rescue switch: the board mic is not what it fell to.
+  assert.notEqual(cap.src, ONBOARD_NODE)
+})
