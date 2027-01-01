@@ -187,6 +187,10 @@ export const DEFAULTS = {
   // start has already been noticed by the person. They fire on the router's COMMIT edges, not
   // on a raw BlueZ "connected" -- see src/speak/cues.js.
   'speak.btCues': { env: 'DUCK_SPEAK_BT_CUES', def: true, kind: 'bool' },
+  // 开机固定那一句（烤好的"娃哦，刚睡醒"）。整套提示音关掉时它也不响。
+  'speak.bootWake': { env: 'DUCK_SPEAK_BOOT_WAKE', def: true, kind: 'bool' },
+  // 先等一会再开口：ready 那行和"耳机正好此刻连上"都想用喇叭，交给 cueWaitS 排队不如先让一让。
+  'speak.bootWakeDelayS': { env: 'DUCK_SPEAK_BOOT_WAKE_DELAY_S', def: 2, kind: 'int' },
   // A link that flaps must not turn the duck into a broken record: one cue per id per window.
   'speak.cueDebounceS': { env: 'DUCK_SPEAK_CUE_DEBOUNCE_S', def: 5, kind: 'float' },
   // The duck does not talk over itself, but it also does not queue forever: a cue that lands
@@ -340,11 +344,7 @@ export const DEFAULTS = {
   // the vendor camera service in an unrelated conversation, so they only count inside this
   // window. 45 s is one look-and-comment exchange, not a whole conversation.
   'vision.topicMs': { env: 'DUCK_VISION_TOPIC_MS', def: 45000, kind: 'int' },
-  // The duck takes one turn by itself when a session comes up: take a look and say what is in
-  // front of it. Someone standing in front of a duck that just booted should not have to ask.
-  'vision.bootLook': { env: 'DUCK_VISION_BOOT_LOOK', def: true, kind: 'bool' },
-  // Let the ready line and any Bluetooth cue finish first: two sounds at once reads as a glitch.
-  'vision.bootLookDelayS': { env: 'DUCK_VISION_BOOT_LOOK_DELAY_S', def: 2, kind: 'int' },
+
   'camera.cropZoom': { env: 'DUCK_CAMERA_CROP', def: 1, kind: 'int' },
   // mediad's signalling is plain ws on 8443 (not wss): see src/camera/signalling.js.
   'camera.signalPort': { env: 'DUCK_CAMERA_SIGNAL_PORT', def: 8443, kind: 'int' },

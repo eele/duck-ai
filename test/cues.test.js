@@ -443,3 +443,118 @@ test('one refusal gets one sentence, no matter how often the router re-plans', a
   assert.equal(spoken(), 5)
   fs.rmSync(h.dir, { recursive: true, force: true })
 })
+
+// ---------------------------------------------------------------------------
+// boot_wake: the duck's first words are a baked clip, not a description written by the model
+// ---------------------------------------------------------------------------
+
+test('the boot clip is in the CUES table with the fixed text', () => {
+  const c = CUES.find((x) => x.id === 'boot_wake')
+  assert.ok(c, 'boot_wake is a cue')
+  assert.equal(c.text, '娃哦，刚睡醒', 'the text is pinned: a cue is a recorded sentence, not prose')
+  assert.ok(fs.existsSync(path.join(ROOT, 'assets', 'cues', 'boot_wake.wav')), 'and the wav is baked')
+})
+
+test('wake() pushes and plays the boot clip, and reports the sink it aimed at', async () => {
+  const board = fakeBoard()
+  const { log, has } = collector()
+  const cues = makeBtCues({ board, log, values: values(), speaker: { busy: () => false }, ...fakeClock() })
+  const r = await cues.wake()
+  assert.equal(r, '', 'spoke')
+  assert.equal(board.putFile.endsWith('boot_wake.wav'), true, 'the boot clip is what was uploaded')
+  assert.ok(has('cue.spoken').some(([, , f]) => f.cue === 'boot_wake' && f.text === '娃哦，刚睡醒'))
+  assert.ok(fs.readFileSync(board.putFile).length > 1000, 'a real clip, not an empty placeholder')
+})
+
+test('wake() waits for the speaker before speaking', async () => {
+  const board = fakeBoard()
+  const { log, has } = collector()
+  let busy = true
+  // bootWakeDelayS 0, and a sleep that really yields: the fake clock's sleep resolves at once,
+  // so the busy-poll loop would spin through the whole cueWaitS window in microtasks before the
+  // test ever gets to flip `busy` - it would then read 'dropped' and blame the product.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 2)))
+  const cues = makeBtCues({ board, log, values: values({ 'speak.bootWakeDelayS': 0 }), speaker: { busy: () => busy }, sleep })
+  const p = cues.wake()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(board.calls.length, 0, 'nothing pushed while the duck is mid-sentence')
+  assert.ok(has('cue.dropped').length === 0, 'and it has not given up either')
+  busy = false
+  assert.equal(await p, '', 'speaks once the room is free')
+  assert.ok(has('cue.spoken').length === 1)
+})
+
+test('wake() is off when the whole cue system is off, and off on its own key', async () => {
+  const events = []
+  const log = { info: (e, f) => events.push([e, f]), warn: (e, f) => events.push([e, f]), debug: () => {} }
+  for (const v of [values({ 'speak.btCues': false }), values({ 'speak.bootWake': false })]) {
+    const board = fakeBoard()
+    const cues = makeBtCues({ board, log, values: v, speaker: { busy: () => false }, ...fakeClock() })
+    assert.equal(await cues.wake(), 'off')
+    assert.equal(board.calls.length, 0, 'nothing touched the board')
+  }
+})
+
+test('wake() delays by bootWakeDelayS before it takes the speaker', async () => {
+  const board = fakeBoard()
+  const { log } = collector()
+  const slept = []
+  const sleep = async (ms) => { slept.push(ms); await new Promise((r) => setTimeout(r, Math.min(ms, 5))) }
+  const cues = makeBtCues({ board, log, values: values({ 'speak.bootWakeDelayS': 2 }), speaker: { busy: () => false }, sleep })
+  await cues.wake()
+  assert.equal(slept.length, 1)
+  assert.equal(slept[0], 2000, 'the delay is honoured in ms')
+})
+
+test('wake() cannot throw into the startup path', async () => {
+  const board = fakeBoard({ putCode: 255 })
+  const { log, has } = collector()
+  const cues = makeBtCues({ board, log, values: values(), speaker: { busy: () => false }, ...fakeClock() })
+  const r = await cues.wake()
+  assert.equal(r, 'put_failed')
+  assert.ok(has('cue.put_failed').length === 1, 'the failure is a log line, not an exception')
+})
+
+test('the committed edge: the one arrival a `start airpods` session is guaranteed to have', () => {
+  // The deaf wait commits its own first source and no router event follows, so the first connect
+  // was silent in two live runs - 断开 audible, 连上了 never, until a `recaptured` 73 s later.
+  assert.equal(cueForRouterEvent({ kind: 'committed', current: { kind: 'bt' } }), 'bt_arrived')
+  assert.equal(cueForRouterEvent({ kind: 'committed', current: { kind: 'onboard' } }), '', 'board mic: silence')
+  assert.equal(cueForRouterEvent({ kind: 'committed' }), '', 'no current: silence, do not guess')
+})
+
+test('committed plays once even when a switch follows: one episode, one sentence', async () => {
+  const board = fakeBoard()
+  const { log, has } = collector()
+  const clock = fakeClock()
+  const cues = makeBtCues({ board, log, values: values(), speaker: { busy: () => false }, ...clock })
+  const decision = { kind: 'bt', to: 'bluez_input.A0_9D_22_62_0D_DD.0', from_kind: 'onboard' }
+  await cues.onRouterEvent({ kind: 'committed', current: { src: decision.to, kind: 'bt' } })
+  await cues.onRouterEvent({ kind: 'switch', decision, current: { src: decision.to, kind: 'bt' } })
+  const spoken = has('cue.spoken').filter(([, , f]) => f.cue === 'bt_arrived')
+  assert.equal(spoken.length, 1, 'one sentence for the arrival, however many edges describe it')
+  // And a refusal followed by that same commit is still one episode (pinned before: 26 s apart).
+  // Past the 5 s debounce first: a cue suppressed as `debounced` has not spent the episode, and
+  // the fake clock does not move by itself.
+  cues.forget()
+  clock.advance(10_000)
+  await cues.onRouterEvent({ kind: 'refuse', decision: { kind: 'bt', to: decision.to }, to: decision.to })
+  await cues.onRouterEvent({ kind: 'committed', current: { src: decision.to, kind: 'bt' } })
+  assert.equal(has('cue.spoken').filter(([, , f]) => f.cue === 'bt_arrived').length, 2, 'one more for the new episode')
+})
+
+test('the boot sentence is wired before the wait for a microphone', async () => {
+  // Placement in a straight-line startup script is not covered by any unit test, and the first
+  // live run of the boot sentence proved why one is needed: the call sat after the deaf wait,
+  // whose budget defaults to -1, so a session started with the earbuds away never reached it.
+  const fs = await import('node:fs')
+  const src = fs.readFileSync(path.join(ROOT, 'src', 'index.js'), 'utf8')
+  const wake = src.indexOf('cues.wake()')
+  const wait = src.indexOf('await wait.run()')
+  assert.ok(wake > 0, 'the session calls cues.wake()')
+  assert.ok(wait > 0, 'the session waits for a source')
+  assert.ok(wake < wait, 'and it speaks before it waits to be heard')
+  // The committed edge is fed from the one place that commits without a router event.
+  const committed = src.indexOf("kind: 'committed'")
+  assert.ok(committed > wait && committed < wait + 2000, 'reported right after the deaf wait resolves')
+})

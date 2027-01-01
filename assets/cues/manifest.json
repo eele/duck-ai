@@ -9,7 +9,7 @@
     "boost_db": 2,
     "peak": 0.95
   },
-  "baked_at": "2027-01-01T11:08:57.846Z",
+  "baked_at": "2027-01-01T13:59:21.645Z",
   "cues": {
     "bt_gone": {
       "file": "bt_gone.wav",
@@ -28,6 +28,15 @@
       "dur": 1.614,
       "sample_rate": 22050,
       "worker_md5": "5a0f3b5c79d76a355056afbbf7115297"
+    },
+    "boot_wake": {
+      "file": "boot_wake.wav",
+      "text": "娃哦，刚睡醒",
+      "md5": "6b5d9344c5f906795874a60b0953e439",
+      "bytes": 60460,
+      "dur": 1.37,
+      "sample_rate": 22050,
+      "worker_md5": "6b5d9344c5f906795874a60b0953e439"
     }
   }
 }

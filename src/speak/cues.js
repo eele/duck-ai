@@ -53,6 +53,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const CUES = [
   { id: 'bt_gone', text: '蓝牙断开了', file: 'bt_gone.wav' },
   { id: 'bt_arrived', text: '娃哦，蓝牙连上了', file: 'bt_arrived.wav' },
+  // 开机那一句是烤好的固定音频，不是此刻让模型现写的房间描述：会话刚起来时模型还没说过话，
+  // 让它在"没人问"的情况下自己发挥，实测会把内部指令复述出来念给人听（ops-log §42）。
+  { id: 'boot_wake', text: '娃哦，刚睡醒', file: 'boot_wake.wav' },
 ]
 
 export function defaultCueDir() {
@@ -324,6 +327,20 @@ export function makeBtCues(deps) {
      * the duck makes are decided in the same place, so they cannot disagree.
      */
     fire: (id, why, onceKey = '') => (enabled ? play(id, why, onceKey) : Promise.resolve('off')),
+    /**
+     * The duck's first words of a session, said once nobody has asked anything yet.
+     *
+     * A baked clip, deliberately: nothing here waits on the LLM or the camera, so a cold start
+     * costs one upload and a couple of seconds on the board even when the endpoint is down. The
+     * small delay exists because the ready line and a headset arriving at the same moment both
+     * want the speaker, and the cue machinery already knows how to wait for it (cueWaitS).
+     */
+    wake: async () => {
+      if (!enabled || values['speak.bootWake'] === false) return 'off'
+      const hold = Math.max(0, Number(values['speak.bootWakeDelayS'] ?? 0)) * 1000
+      if (hold > 0) await sleep(hold)
+      return play('boot_wake', 'boot', '')
+    },
     /** Forget which failures already spoke (the router path does this itself on a route change). */
     forget: (why = '') => { said.clear(); log?.debug?.('cue.forget', { why }) },
     play,
@@ -357,6 +374,13 @@ export function makeBtCues(deps) {
  */
 export function cueForRouterEvent({ kind, decision, to = '', current, prevKind = '' }) {
   if (kind === 'gone') return 'bt_gone'
+  // `committed` is not a router event at all: it is the deaf wait's own first commit, reported by
+  // the call site (see index.js). `switch` needs an existing route to change and `arrived` is
+  // deliberately silent because a starting probe is not yet a fact - which left the one arrival a
+  // `start airpods` session is guaranteed to produce (the earbuds showing up while the session was
+  // waiting for them) with no row in this table. Two live runs agreed on the symptom: 断开 audible,
+  // 连上了 never, until someone took the buds off and put them back and `recaptured` fired 73 s late.
+  if (kind === 'committed') return current?.kind === 'bt' ? 'bt_arrived' : ''
   if (kind === 'switch') {
     if (decision?.kind === 'bt') return 'bt_arrived'
     // Leaving a headset: the caller's prevKind if it has one, otherwise the decision's own `from`

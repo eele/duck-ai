@@ -33,7 +33,6 @@ import { findVadWorker, defaultModelDir, vadModelPresent } from './listen/vadWor
 import { replayWav } from './listen/replay.js'
 import { parseListenTokens } from './listen/args.js'
 import { startDeafWait } from './listen/deafWait.js'
-import { bootLook } from './agent/bootLook.js'
 
 /** Silence is a stream event: it is what tells the VAD a sentence has finished. */
 async function replaySilence(worker, seconds) {
@@ -631,12 +630,11 @@ async function main(argv) {
       // The router opens the first stream when it commits a headset, so a session that is
       // waiting for one must not open a stream against an empty source name.
       if (!waitSource) cap.start()
-      // One turn of its own, as soon as eyes and voice stand - deliberately **before** the wait
-      // for the microphone. `listen.waitSourceS` defaults to -1, so a session started without the
-      // earbuds on never reaches the line after that wait, and the first live run of this feature
-      // sat in the waiting loop saying nothing about the room it was looking at. Whether the duck
-      // can describe its surroundings has nothing to do with whether someone is wearing the mic.
-      void bootLook({ brain, log, values: cfg.values })
+      // The duck says one thing of its own when a session comes up, and it happens **before** the
+      // wait for the microphone: `listen.waitSourceS` defaults to -1, so anything placed after that
+      // wait does not exist in a session started without the earbuds on. A baked fixed clip, not a
+      // description written now by the model - ops-log 42 for what the model did with that freedom.
+      void cues.wake()?.catch?.(() => {})
       let waitedMs = 0
       if (waitSource) {
         const wait = startDeafWait({ cfg, log, cap, router, gate, lastNodes: liveInputs, want, waitS })
@@ -664,6 +662,13 @@ async function main(argv) {
         // The waiting window is not listening time: the seconds the earbuds took to show up
         // must not come out of `--seconds`, or `listen 60` means "60 s minus whoever was slow".
         log.info('mic.source_arrived', { waited_ms: waitedMs, src: cap.src, kind: router?.current?.kind })
+        // Say it out loud too. This commit never reaches the router's event stream, so without
+        // this line the arrival cue for the normal case (buds arriving while we waited) has no
+        // trigger; cueForRouterEvent's `committed` row decides, and the per-episode gate in cues.js
+        // keeps it to one sentence if a `switch` follows.
+        void cues?.onRouterEvent({
+          kind: 'committed', current: { src: cap.src, kind: router?.current?.kind },
+        })?.catch?.(() => {})
       }
       // After a wait, `foundSrc` describes the microphone that was missing; the reader wants
       // the one that is running now.
