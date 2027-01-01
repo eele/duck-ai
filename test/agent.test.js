@@ -666,9 +666,15 @@ test('look detection catches the question without swallowing ordinary ones', () 
 test('a model with no frame is told to admit it, not to describe the room', () => {
   assert.match(visionDirective('failed'), /not working|admit/i)
   assert.match(visionDirective('seen'), /your own eyes/)
-  // The persona's blindness sentence was being used for 「this view does not contain the
-  // corner you asked about」, which on a duck whose head cannot turn is not the same fact.
-  assert.match(PERSONA, /不要把话推给眼睛不通/)
+  // The persona used to CARRY the blindness sentence as an approved escape
+  // (「这条消息说眼睛不通，就说"我这边眼睛不通"」), and the model used it for 「this view does
+  // not contain the corner you asked about」 -- not the same fact on a duck whose neck does not
+  // turn. Measured four runs running: it said 「我这边眼睛不通，看不了新的画面」 while correctly
+  // describing a frame attached to that very message. The affordance is gone; the honest
+  // sentence for an off-frame thing is what is offered now.
+  assert.match(PERSONA, /那个角度咱这双眼睛转不过去/)
+  assert.match(PERSONA, /没有第二张可要/, 'and it may not send the user off to say 看看 for a frame it already holds')
+  assert.ok(!/这条消息说眼睛不通，就说/.test(PERSONA), 'the escape sentence is no longer handed out')
 })
 
 test('the two kinds of "no picture" get two different instructions', async () => {
@@ -687,7 +693,7 @@ test('the two kinds of "no picture" get two different instructions', async () =>
   assert.notEqual(notAsked, visionDirective('failed'), 'the two states must not collapse')
   // The persona now distinguishes the two, gates the whole clause on a question about the
   // eyes, and the old blanket license is gone.
-  assert.match(PERSONA, /这条消息没让咱看/)
+  assert.match(PERSONA, /也没人让咱看/)
   assert.match(PERSONA, /别扯眼睛/, 'an unrelated question must not get an answer about eyes')
   assert.ok(!/只有这条消息真的没附画面时，才说/.test(PERSONA), 'a missing frame alone no longer implies a broken camera')
 })
@@ -751,29 +757,33 @@ test('a scene question is a pointer and a question, not either alone', () => {
   assert.equal(wantsLook('这个多少钱', fresh), false, 'price is not a sight')
 })
 
-test('a reused frame is described as the whole view, not as fresh sight', () => {
-  const fresh = visionDirective('seen')
-  const reused = visionDirective('seen', { reused: true })
-  assert.notEqual(reused, fresh, 'told a stale frame is "taken just now", a model asked about another direction concludes its eyes failed')
-  assert.match(reused, /same frame/)
-  assert.match(reused, /cannot turn your head/)
-  assert.match(reused, /do not claim you are blind/)
-  assert.doesNotMatch(fresh, /blind/, 'a fresh frame needs no apology')
+test('a frame in hand is the whole reach of the eyes, never a broken camera', () => {
+  // Measured with a frame successfully attached: asked 「你的右边是什么」, the same payload once
+  // produced a correct description and once produced 「我这边眼睛不通，看不了新的画面。你说一声
+  // 看看我再试」 -- a hardware confession, plus an instruction to ask for a frame this very
+  // message already carries. So the directive has to name the honest sentence for a thing that
+  // is out of the picture, not merely forbid the dishonest one.
+  const seen = visionDirective('seen')
+  assert.match(seen, /taken just now for this question/, 'the frame belongs to this question')
+  assert.match(seen, /neck does not turn|cannot turn/, 'and it is the whole reach of the eyes')
+  assert.match(seen, /out of view, not out of order/, 'off-frame is a geometry fact, not a fault')
+  assert.match(seen, /never say your eyes are broken/i)
+  assert.match(seen, /never ask the user to say 「看看」/, 'there is no second frame to ask for')
 })
 
-test('the reused-frame hint is what actually reaches the model', async () => {
-  let n = 0
+test('every look forces a new picture, and the frame hint is what reaches the model', async () => {
+  const reqs = []
   const { brain } = fakeBrain('嘎,一个杯子。', {
-    camera: { grab: async () => { n++; return { ok: true, backend: 'grab', cached: n > 1, image: jpegImage() } } },
+    camera: { grab: async (req) => { reqs.push(req ?? {}); return { ok: true, backend: 'grab', image: jpegImage() } } },
   })
   await brain.say('看看你眼前有什么')
-  assert.equal(brain.visionReused, false, 'the first frame cannot be a repeat')
   await brain.say('那右边呢？')
-  assert.equal(brain.visionReused, true, 'the camera said cached, and the prompt has to know')
+  assert.equal(reqs.length, 2, 'two looks, two shutter presses')
+  assert.ok(reqs.every((r) => r.force === true), 'and each one demanded a fresh frame from the camera')
   const sys = (await brain.transformContext([{ role: 'user', content: 'x' }]))
     .filter((m) => m.role === 'system').map((m) => (typeof m.content === 'string' ? m.content : m.content.map((c) => c.text).join('')))
     .join('\n')
-  assert.match(sys, /same frame/, 'the hint goes in as a system message or it is not on the wire')
+  assert.match(sys, /taken just now for this question/, 'the hint goes in as a system message or it is not on the wire')
 })
 
 test('a look question attaches the frame to the prompt as an image part', async () => {
@@ -1009,12 +1019,23 @@ test('duck_look does not restart the camera twice in one turn, and admits failur
   })
   await brain.tools[0].execute('call_1')
   const again = await brain.tools[0].execute('call_2')
-  assert.equal(grabs, 1, 'a second call inside the cache window reuses the frame')
-  assert.match(again.content[0].text, /刚看过这一帧/)
-  // The sentence above is a promise, so the picture has to be behind it. Live run: the model
-  // called duck_look twice, the cached branch returned text only, and the duck described a
-  // working camera as broken -- a text promise with no payload behind it is the bug class.
-  assert.ok(brain._takePendingImage()?.data, 'the cached call re-attaches the frame it just described')
+  // The old behaviour here was a 10 s frame cache. It is gone: a look is a claim about right
+  // now, so duck_look fires the shutter every time it is called.
+  assert.equal(grabs, 2, 'asking to look twice takes two pictures')
+  assert.notEqual(again.details?.cached, true, 'and neither answer is a reused frame')
+  assert.ok(brain._takePendingImage()?.data, 'the second answer carries the picture it describes')
+
+  // The one sharing that is not staleness: calls that overlap are waiting for the same shutter
+  // press, and restarting the vendor camera service twice inside a turn buys nothing.
+  let inflight = 0
+  let held = 0
+  const slow = fakeBrain('嘎。', {
+    camera: {
+      grab: () => { inflight++; held = inflight; return new Promise((r) => setTimeout(() => r({ ok: true, image: jpegImage() }), 30)) },
+    },
+  })
+  await Promise.all([slow.brain.tools[0].execute('a'), slow.brain.tools[0].execute('b')])
+  assert.equal(held, 1, 'two calls in the air share one grab')
 
   // A model told the eyes failed in prose but handed a successful-looking result keeps
   // answering from imagination; isError is the only thing that makes it stop.

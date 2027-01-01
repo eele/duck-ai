@@ -69,7 +69,13 @@ export class Camera {
    */
   async grab(req = {}) {
     const t0 = Date.now()
-    if (this.cache && !req.force && Date.now() - this.cache.at < this.cacheTtlMs) {
+    // Stale frames are opt-in now. This cache used to be the default path with `force` as the
+    // escape, which means the quiet default was "answer from a picture up to six seconds old"
+    // -- and a frame the duck was asked to take is a claim about what is in front of it right
+    // now, not a claim about six seconds ago. Callers that want a fresh view (every look, and
+    // duck_look) get one; `allowStale` is for the latency harnesses that measure the grab path
+    // and do not care about the room.
+    if (this.cache && req.allowStale && !req.force && Date.now() - this.cache.at < this.cacheTtlMs) {
       if (this.log) this.log.info('camera.hit', { backend: this.backend, age_ms: Date.now() - this.cache.at })
       return { ok: true, image: this.cache.image, backend: this.backend, ms: Date.now() - t0, cached: true }
     }

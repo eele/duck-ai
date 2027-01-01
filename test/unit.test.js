@@ -172,8 +172,10 @@ test('camera backend webrtc turns a frame into an image payload', async () => {
   assert.equal(r.image.mimeType, 'image/jpeg')
   assert.equal(Buffer.from(r.image.data, 'base64').compare(jpeg), 0, 'base64 round trip must be exact')
   assert.equal(r.image.rotated, 0, 'rotate=0 means leave the sensor orientation alone')
-  const cached = await cam.grab({})
-  assert.equal(cached.cached, true, 'a frame is reused inside one topic instead of re-opening a session')
+  const fresh = await cam.grab({})
+  assert.notEqual(fresh.cached, true, 'a second look opens a second session; reuse is opt-in')
+  const cached = await cam.grab({ allowStale: true })
+  assert.equal(cached.cached, true, 'and allowStale is how you ask for it')
 })
 
 test('a frame is rotated when asked, and says so when it cannot be', async () => {
@@ -245,17 +247,23 @@ test('askpass is read from a file outside the repo, not exec-bit trusted', async
   assert.equal(Buffer.from(cmd.match(/echo (\S+) \| base64/)[1], 'base64').toString('utf8').trim(), 'from-askpass')
 })
 
-test('grab result becomes a cached image and does not re-enter the board', async () => {
+test('a look always re-enters the board; frame reuse is something you have to ask for', async () => {
   const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(4000, 9), Buffer.from([0xff, 0xd9])])
   const board = fakeGrabBoard({ jpeg })
   const cam = new Camera(stubCfg('grab', { 'camera.rotate': 0 }), board)
   const first = await cam.grab({})
   assert.equal(first.ok, true)
   assert.equal(first.image.bytes, jpeg.length)
+  // The rule this pins down: 「看看」 is a claim about right now, so the six-second cache is no
+  // longer on the default path. Reusing a frame is now an explicit request.
   const second = await cam.grab({})
-  assert.equal(second.cached, true)
-  const grabCalls = board.calls.filter((c) => c.label === 'camera.grab').length
-  assert.equal(grabCalls, 1, 'a cached frame must not stop mediad a second time')
+  assert.notEqual(second.cached, true, 'the second look is a new picture, not the first one')
+  let grabCalls = board.calls.filter((c) => c.label === 'camera.grab').length
+  assert.equal(grabCalls, 2, 'and it really did go back to the board')
+  const third = await cam.grab({ allowStale: true })
+  assert.equal(third.cached, true, 'allowStale is how you ask for reuse (latency harnesses do)')
+  grabCalls = board.calls.filter((c) => c.label === 'camera.grab').length
+  assert.equal(grabCalls, 2, 'and the reuse does not restart mediad again')
 })
 
 // --- mic selection ---------------------------------------------------------

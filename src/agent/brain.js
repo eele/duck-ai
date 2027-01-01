@@ -170,7 +170,7 @@ export function toLlmMessages(messages, { image = null } = {}) {
  * of grab, so its time-to-first-audio lands around 4-5 s instead of 1.6 s. That is the price
  * of an answer that is not 「我看不到」.
  */
-export function makeLookTool(brain, { cacheMs = 10000 } = {}) {
+export function makeLookTool(brain) {
   return {
     name: 'duck_look',
     label: '看一眼',
@@ -183,7 +183,7 @@ export function makeLookTool(brain, { cacheMs = 10000 } = {}) {
     // vLLM sends `{}`; some models send a stray field, and a schema failure here is a turn
     // that answers nothing.
     prepareArguments: () => ({}),
-    execute: (toolCallId) => brain._runLookTool(toolCallId, { cacheMs }),
+    execute: (toolCallId) => brain._runLookTool(toolCallId),
   }
 }
 
@@ -313,8 +313,9 @@ export class DuckBrain {
     this.camera = camera ?? null
     /** A frame pulled by duck_look, waiting one request to be attached to the user turn. */
     this._pendingLook = null
-    /** The last frame the model pulled, with its age. Lives longer than the one-shot above. */
-    this._lastFrame = null
+    /** A grab in flight: two calls in one turn restart the camera once, not twice. Not a
+     *  stale-frame cache -- both callers get the picture being taken right now. */
+    this._lookFlight = null
     /** Turns where the model pulled its own frame, and the failures among them. */
     this.toolLooks = 0
     this.toolLookFailures = 0
@@ -384,7 +385,7 @@ export class DuckBrain {
     // model describes the room from the conversation; told the eyes are broken, it confesses
     // to a broken camera it does not have. Both are wrong answers, and they need different
     // corrections.
-    const vh = visionDirective(this.visionState, { reused: !!this.visionReused, canLook: this.canLook })
+    const vh = visionDirective(this.visionState, { canLook: this.canLook })
     if (vh) hints.push({ role: 'system', content: vh })
     const sent = hints.length ? [...hints, ...kept] : kept
     // Logged here because this is the last point where the messages are still text, and it
@@ -420,26 +421,24 @@ export class DuckBrain {
    * Body of duck_look. Kept on the brain (not inside the tool object) so the grab, the
    * cache window and the failure state are reachable from tests without an Agent.
    */
-  async _runLookTool(toolCallId, { cacheMs = 10000 } = {}) {
+  async _runLookTool(toolCallId) {
     const t = Date.now()
     if (!this.camera) {
       this.visionState = 'failed'
       this.toolLookFailures++
       return { content: [{ type: 'text', text: '这只鸭子没有接摄像头，抓不到任何画面。' }], details: { reason: 'no_camera' }, isError: true }
     }
-    // A model that calls the tool twice in one turn must not pay a second mediad restart and
-    // a second 2.2 s -- and it must not be handed a sentence saying "the picture is attached"
-    // for a picture that is not attached. Measured live: the model called duck_look twice, the
-    // one-shot frame had already gone out with the first follow-up, so the cached branch
-    // promised a frame the request did not carry, and the duck answered 「我眼睛不通」 about a
-    // working camera while a frame sat in the process. A request the model asked for a frame
-    // for gets the frame.
-    if (this._lastFrame && Date.now() - this._lastFrame.at < cacheMs) {
-      this._pendingLook = this._lastFrame
-      this.log?.info?.('brain.look.tool', { ms: Date.now() - t, cached: true, bytes: this._lastFrame.image.bytes })
-      return { content: [{ type: 'text', text: '你一秒钟前刚看过这一帧，它又附回给你了；头不能转，再问也是同一帧。' }], details: { cached: true } }
-    }
-    const got = await this.camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+    // No frame cache anywhere on this path: if the model asks to look, the camera fires. A
+    // frame kept from an earlier call pictures a moment that may already be over, and a 「看看」
+    // answered with it is a claim the duck cannot tell apart from the truth.
+    //
+    // Concurrent calls share the one grab that is happening -- restarting the vendor camera
+    // service twice inside a turn buys nothing, and both callers are waiting for the SAME
+    // picture, so nothing is being reused.
+    const got = await (this._lookFlight ??= (async () => {
+      try { return await this.camera.grab({ force: true }) } catch (e) { return { ok: false, reason: String(e?.message ?? e) } }
+      finally { this._lookFlight = null }
+    })())
     if (!got?.ok || !got.image) {
       this.visionState = 'failed'
       this.toolLookFailures++
@@ -456,8 +455,7 @@ export class DuckBrain {
       this.log?.warn?.('brain.look.tool.too_big', { bytes, max: Number(this.values['vision.maxBytes'] ?? 400000) })
       return { content: [{ type: 'text', text: `抓到的帧太大（${bytes} 字节），被拒了。这帧没有，不要编。` }], details: { bytes }, isError: true }
     }
-    this._lastFrame = { image: got.image, at: Date.now() }
-    this._pendingLook = this._lastFrame
+    this._pendingLook = { image: got.image, at: Date.now() }
     this.visionState = 'seen'
     this.visionReused = false
     this.lastLookAt = Date.now()
@@ -605,7 +603,9 @@ export class DuckBrain {
       })
       if (!image && this.camera && this.values['vision.enabled'] !== false && this.values['vision.auto'] !== false && askedToLook) {
         const t = Date.now()
-        const got = await this.camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+        // force: a look is an observation of right now. A frame from the cache would answer
+        // 「看看眼前有什么」 with what stood there before the last sentence was spoken.
+        const got = await this.camera.grab({ force: true }).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
         if (got?.ok && got.image) {
           image = got.image
           this.visionState = 'seen'

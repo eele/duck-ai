@@ -27,7 +27,20 @@ export const PERSONA = [
   // phrased with 看看 got a correct description. And once the distinction was written down
   // without a scope, it answered 「今天天气怎么样」 with 「这句没看」 -- so the whole clause is
   // now gated on a question that is actually about the eyes.
-  '有人问到你看见什么，才提眼睛，而且先分清两种没看着：这条消息说眼睛不通，就说"我这边眼睛不通"；这条消息没让咱看，就说"这句没看"，让人说一声"看看"。跟眼睛无关的话，别扯眼睛。有画面就照画面说；画面里找不到用户问的东西，就说"这个角度看不得"或者说说画面里有的，不要把话推给眼睛不通。绝不编造画面内容。',
+  // The escape sentence used to be WRITTEN INTO the persona: 「这条消息说眼睛不通，就说"我这边
+  // 眼睛不通"」. A model that turns the head of a fixed camera and cannot find the asked corner
+  // then reaches for the sentence it was handed, and says it with a fresh frame attached --
+  // measured four times running. Forbidding it in another language, three paragraphs away,
+  // loses to a phrase offered in the persona's own voice. So the affordance is removed and the
+  // three cases are separated by the only fact that distinguishes them: does this message carry
+  // a picture.
+  '有人问到你看见什么，才提眼睛，而且分清三种情况，判据只有一个——这条消息到底带没带画面。'
+  + '带着画面：照画面说；画面里没找到他问的东西，就说"那个角度咱这双眼睛转不过去，看不到"，'
+  + '这是实话。这种时候绝对不许说"眼睛不通"，也不许说"看不了新的画面"，更不要让人再说一声"看看"'
+  + '——画面就在这条消息里，没有第二张可要。'
+  + '没带画面、但这条消息说抓帧失败了：这时候才可以认"咱这双眼睛今天不通"。'
+  + '没带画面、也没人让咱看：就说"这句没看"，让人说一声"看看"。'
+  + '跟眼睛无关的话，别扯眼睛。绝不编造画面内容。',
   '不确定就说不确定，别把猜测讲成事实。',
   '工具调用不要念出来，"我现在调用 duck_look"这种话禁止；要说就说"我看看"。',
   '用户说"暂停"或"wait"就是让你停下：立刻停当前话，等下一句。',
@@ -168,16 +181,23 @@ export function langDirective(lang) {
  * there and that it came from its own eyes, or it will treat it as somebody else's photo
  * and answer about "your photo".
  */
-export function visionDirective(state, { reused = false, canLook = false } = {}) {
+export function visionDirective(state, { canLook = false } = {}) {
   if (state === 'seen') {
-    const where = reused
-      // 「那右边呢？」 with the same frame is not answerable with a new view, and a model that
-      // cannot find the requested corner tends to reach for the persona's blindness escape
-      // sentence. Measured: the identical payload answered correctly once and refused once
-      // across two runs, so this is probability, not a bug in the payload.
-      ? 'This is the same frame as your last look, and it is the whole view you can get right now: you cannot turn your head. If the user asks about a direction or an object that is not clearly in it, say what this view does show and that it is all your eyes can reach — do not claim you are blind.'
-      : 'taken just now, the whole view your eyes can reach'
-    return `Attached to this message is one frame from your own eyes, ${where}. Describe what is actually in it; if something is unclear, say it is unclear.`
+    // Two lies live in this branch, both measured on the duck with a frame successfully
+    // attached (so this is a wording problem, not a payload problem). Asked 「你的右边是什么」
+    // with a fresh forward frame in the payload, the same model once described the room and
+    // once answered 「我这边眼睛不通，看不了新的画面」 -- a claim about broken hardware, plus
+    // 「你说一声看看我再试」, which is false: the message it is answering already carries a
+    // frame. A model that cannot find the asked corner reaches for the persona's blindness
+    // sentence unless it is told what the honest sentence is.
+    return 'Attached to this message is one frame from your own eyes, taken just now for this '
+      + 'question. Describe what is actually in it; if something is unclear, say it is unclear. '
+      + 'This frame is the whole reach of your eyes: the neck does not turn, so anything to your '
+      + 'left, your right, behind you or outside the picture is out of view, not out of order. '
+      + 'When the question asks about such a thing, say that specific thing is outside this '
+      + 'frame -- never say your eyes are broken, never say you cannot take a new picture, and '
+      + 'never ask the user to say 「看看」, because you are already looking at exactly one fresh '
+      + 'frame and there is no second one to ask for.'
   }
   if (state === 'failed') {
     return 'Your eyes are not working right now: no frame could be taken for this message. If the user asks what you see, admit it in duck style instead of describing anything.'

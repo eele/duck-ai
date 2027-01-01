@@ -114,7 +114,8 @@ async function main(argv) {
       const question = args.join(' ').trim() || '你现在看到了什么？'
       // Grabbed here rather than left to the brain's keyword gate: this command *is* the
       // look, so it must not depend on the phrasing matching, nor on vision.auto.
-      const shot = await camera.grab({}).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+      // An explicit 看看 is an explicit request for the present moment: no cached frame.
+      const shot = await camera.grab({ force: true }).catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
       await warmMux(board, log)
       // makeSpeaker's signature is (cfg, board, log). This line used to read
       // makeSpeaker(cfg, log, board, { noMux: true }): javascript accepts any order, so the
