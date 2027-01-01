@@ -42,9 +42,25 @@ export function startDeafWait(deps) {
   let timedOut = false
   let lastKey = ''
 
-  /** Which of the two waits this is, from what the node stream last reported. */
+  /** Which of the two waits this is, from what the node stream last reported.
+   *
+   * `nodes()` is contracted to return an array of node names. When it does not, that is a wiring
+   * bug and it used to be a fatal one: the watcher's event payload `{ added, removed, known }` was
+   * handed in here once, and `nodes(...).filter is not a function` ended the process at 19:12:15 on
+   * the board, taking the session with it. A heartbeat is not allowed to be the thing that kills a
+   * conversation, so an unreadable shape now reports itself as its own state instead of throwing.
+   */
   const state = () => {
-    const bt = nodes().filter((n) => BLUZA.test(String(n)))
+    const raw = nodes()
+    if (!Array.isArray(raw)) {
+      return {
+        state: 'node_list_unreadable',
+        detail: [`type=${Array.isArray(raw?.known) ? 'payload(known=' + raw.known.length + ')' : typeof raw}`],
+        reason: 'nodes() 返回的不是名字数组',
+        hint: '接线 bug（心跳拿到的是事件载荷，不是在线节点列表）——去看 mic.events 那行报了什么',
+      }
+    }
+    const bt = raw.filter((n) => BLUZA.test(String(n)))
     if (!bt.length) {
       return {
         state: 'no_headset_node',

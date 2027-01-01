@@ -117,3 +117,42 @@ test('the wait owns up to the microphone it muted', async () => {
   assert.equal(beatsOf(ungated)[0][1].onboard_gate, 'not gated',
     'a session must not claim to have muted something it never touched')
 })
+
+test('a heartbeat cannot kill the session, even when it is handed the wrong shape', async () => {
+  // Exactly what ended the process on the board at 19:12:15: the watcher's event payload
+  // { added, removed, known } was passed where a list of live node names was contracted, and the
+  // first beat that touched it threw `nodes(...).filter is not a function` out through run() and
+  // took the whole conversation with it. A heartbeat is the worst possible place for that - it
+  // fires whether or not anything is happening. Now it reports its own blindness and keeps going.
+  const h = harness({ nodes: { added: [], removed: [], known: ['bluez_input.x.0'] } })
+  const st = h.w.state()
+  assert.equal(st.state, 'node_list_unreadable', 'an unreadable evidence source names itself')
+  assert.ok(String(st.hint).includes('接线'), 'and says it is a wiring bug, not a hardware fault')
+  assert.ok(String(st.detail[0]).includes('known=1'), 'it even reports how big the payload it got was')
+
+  // And the proof that matters: a beat with that state must not throw. Before, this line killed
+  // the session; a session that cannot read its own evidence still gets to keep waiting.
+  // Three beats on a fake clock, bounded by waitS so the loop ends: none of them may throw.
+  const wait = harness({ nodes: { added: [], removed: [], known: [] }, beatS: 1000, waitS: 2500 })
+  await wait.w.run()
+  assert.ok(beatsOf(wait).length >= 2, `the beat still printed: ${beatsOf(wait).length}`)
+  assert.match(beatsOf(wait)[0][1].state, /node_list_unreadable/)
+})
+
+test('the heartbeat distinguishes "no earbud node" from "node here, cannot measure through it"', async () => {
+  // The distinction the user needed at 19:12: the node had come back and the probe had read
+  // rms=7.4/voiced=0. "等它出现" was a lie by then; the console has to say 出现了但听不见 and give
+  // the router's own reason, because the two cases need different hands (put them on / open the
+  // lid, versus check the profile and the mic gain).
+  const none = harness({ nodes: ['alsa_input.platform-sound-aic3104.stereo-fallback'] })
+  assert.equal(none.w.state().state, 'no_headset_node')
+
+  const here = harness({
+    nodes: ['bluez_input.A0_9D_22_33_44_55.0', 'alsa_input.platform-sound-aic3104.stereo-fallback'],
+    router: { lastRefusal: () => ({ src: 'bluez_input.A0_9D_22_33_44_55.0', reason: 'digital_zero', at: 0 }) },
+  })
+  const st = here.w.state()
+  assert.equal(st.state, 'node_present_unusable', 'a node that exists but cannot be measured is a fault, not a wait')
+  assert.match(String(st.reason), /digital_zero/, 'the router reason travels with the state')
+  assert.match(String(st.hint), /数字零|profile/)
+})

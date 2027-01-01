@@ -269,6 +269,19 @@ export class InputNodeWatcher {
     this._schedule()
   }
 
+  /**
+   * The input node names online right now, read from the watcher's own map.
+   *
+   * This exists because the event payload is not a list of what is online: `onNodes` fires with
+   * `{ added, removed, known }`, and only when the set *changes*. Using that payload as a list is
+   * what ended the whole process on the board at 19:12:15 (`nodes(...).filter is not a function`),
+   * and remembering only the last event is what made a heartbeat claim "0 inputs online" while the
+   * built-in mic sat there. Ask the watcher, not the last event.
+   */
+  names() {
+    return [...this.inputs.values()].map(shortName)
+  }
+
   _schedule() {
     if (this.coalesceMs === 0) return this._flush()
     if (this._timer) return

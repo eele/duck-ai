@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { CUES, cuePlayCommand, defaultCueDir, makeBtCues } from '../src/speak/cues.js'
+import os from 'node:os'
+import { CUES, cuePlayCommand, defaultCueDir, makeBtCues, cueForRouterEvent } from '../src/speak/cues.js'
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 
@@ -205,11 +206,19 @@ test('cues fire on commit edges only', async () => {
   await cues.onRouterEvent({ kind: 'arrived', to: 'bluez_input.x' })
   await cues.onRouterEvent({ kind: 'refuse', decision: { reason: 'digital_zero' } })
   await cues.onRouterEvent({ kind: 'defer', to: 'bluez_input.x' })
+  // A refusal with no target in it says nothing about the earbuds. But the refusal below names a
+  // bluez node, and refusing means the router measured that node - which is the measurement that
+  // the link came back. Two reports of "没有听到提示音" with the earbuds connected and unusable came
+  // from treating that as not-an-event.
+  await cues.onRouterEvent({ kind: 'refuse', decision: { to: 'bluez_input.x.0', reason: 'digital_zero' } })
   const played = board.calls.filter((c) => c.kind === 'put').map((c) => path.basename(c.file))
-  assert.deepEqual(played, ['bt_arrived.wav', 'bt_gone.wav', 'bt_gone.wav'],
-    'switch→bt speaks, switch away from a bluez source speaks, a removed node speaks; arrived/refuse/defer are silent')
-  assert.equal(cues.stats.played, 3)
-  assert.equal(has('cue.spoken').filter(([, , f]) => f.cue === 'bt_arrived').length, 1)
+  assert.deepEqual(played, ['bt_arrived.wav', 'bt_gone.wav', 'bt_gone.wav', 'bt_arrived.wav'],
+    'switch→bt speaks, switch away from a bluez source speaks, a removed node speaks, a refusal that '
+    + 'names a bluez node speaks; a target-less refusal / arrived / defer stay silent')
+  assert.equal(cues.stats.played, 4)
+  // Twice, and that is the point: once for the commit, once for the refusal that named a bluez
+  // node. The second is the case two people reported as "没有听到提示音".
+  assert.equal(has('cue.spoken').filter(([, , f]) => f.cue === 'bt_arrived').length, 2)
 })
 
 test('a switch between two non-headset sources stays quiet', async () => {
@@ -326,4 +335,97 @@ test('a speaker that cannot answer "are you busy" is reported, not guessed past 
   })
   assert.equal(await cues.fire('bt_gone', 'wiring'), '', 'the cue still plays - guessing "free" is the recoverable direction')
   assert.equal(has('cue.no_busy_predicate').length, 1, 'but the wiring bug is named once, not swallowed')
+})
+
+test('the mapping from router event to prompt is a table, and the table is argued here', async () => {
+  const bt = 'bluez_input.A0_9D_22_33_44_55.0'
+  const cases = [
+    // the node left PipeWire: the link is gone, say so
+    [{ kind: 'gone', current: { kind: 'bt' } }, 'bt_gone'],
+    // a committed switch in either direction
+    [{ kind: 'switch', decision: { kind: 'bt', to: bt } }, 'bt_arrived'],
+    [{ kind: 'switch', decision: { kind: 'onboard', to: 'alsa_input.onboard' }, prevKind: 'bt' }, 'bt_gone'],
+    // ...and the same edge as reported by the router, which carries the node we are leaving and no
+    // prevKind at all: deriving the old kind from `from` is what keeps this cue alive.
+    [{ kind: 'switch', decision: { kind: 'onboard', from: bt, to: 'alsa_input.onboard' } }, 'bt_gone'],
+    [{ kind: 'switch', decision: { kind: 'onboard', to: 'alsa_input.onboard' }, prevKind: 'onboard' }, ''],
+    // the case a person wearing the earbuds reported twice as "没有听到提示音": the node came
+    // back, the probe read digital zero, the router refused to switch -- and the link reappeared,
+    // which is exactly what the sentence claims.
+    [{ kind: 'refuse', decision: { to: bt, reason: 'digital_zero' } }, 'bt_arrived'],
+    [{ kind: 'refuse', decision: { to: 'alsa_input.onboard', reason: 'deader_than_current' } }, ''],
+    // the required earbud route has nothing to route to
+    [{ kind: 'exclusive_conflict', wanted: 'bt', found: '' }, 'bt_gone'],
+    // not yet a fact / about to be said by the switch itself
+    [{ kind: 'arrived', to: bt }, ''],
+    [{ kind: 'defer', to: bt }, ''],
+    [{ kind: 'deaf', current: { kind: 'bt' } }, ''],
+    [{ kind: 'recaptured', current: { src: bt } }, ''],
+    [{ kind: 'waiting', mode: 'airpods' }, ''],
+  ]
+  for (const [ev, want] of cases) {
+    assert.equal(cueForRouterEvent(ev), want, `${ev.kind}${ev.decision?.reason ? '/' + ev.decision.reason : ''}`)
+  }
+})
+
+// A cues harness with real clips on disk and a room that is always free, so what is being
+// measured is the announcement policy and not the player.
+async function mkCues(over = {}) {
+  const dir = path.join(os.tmpdir(), `duck-once-${Math.random().toString(36).slice(2)}`)
+  fs.mkdirSync(dir, { recursive: true })
+  const md5 = {}
+  for (const id of ['bt_arrived', 'bt_gone']) {
+    // Bytes, not audio: the fake board never decodes them. What the clip has to satisfy is the
+    // manifest md5 and the existence check - everything past that is the player's contract, which
+    // the board test double already pins elsewhere.
+    const file = path.join(dir, `${id}.wav`)
+    fs.writeFileSync(file, Buffer.from(`${id}-clip`.repeat(40)))
+    md5[id] = crypto.createHash('md5').update(fs.readFileSync(file)).digest('hex')
+  }
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ cues: [
+    { id: 'bt_arrived', file: 'bt_arrived.wav', text: '娃哦，蓝牙连上了', md5: md5.bt_arrived },
+    { id: 'bt_gone', file: 'bt_gone.wav', text: '蓝牙断开了', md5: md5.bt_gone },
+  ] }))
+  const board = fakeBoard({ exists: new Set([path.join(dir, 'bt_arrived.wav'), path.join(dir, 'bt_gone.wav')]) })
+  const col = collector()
+  const clock = fakeClock()
+  const { makeBtCues } = await import('../src/speak/cues.js')
+  const cues = makeBtCues({
+    board, log: col.log, dir,
+    values: values({ 'speak.cueDebounceS': 0, 'speak.cueWaitS': 1 }),
+    speaker: { busy: () => false },
+    clock: clock.now,
+  })
+  return { cues, col, board, clock, dir }
+}
+
+test('one refusal gets one sentence, no matter how often the router re-plans', async () => {
+  // The router re-runs its plan every couple of seconds while it is deaf, so a node that exists
+  // but reads digital zero produces `refuse` over and over. Saying each one turned a single fault
+  // into a loop of 娃哦蓝牙连上了 every few seconds - which is how "tell them when the earbuds came
+  // back" would have been switched off within a day.
+  const h = await mkCues()
+  const src = 'bluez_input.A0_9D_22_33_44_55.0'
+  const spoken = () => h.col.has('cue.spoken').length
+  const suppressedByEpisode = () => h.col.has('cue.suppressed').filter(([, , f]) => f.once).length
+  const refuse = () => h.cues.onRouterEvent({ kind: 'refuse', decision: { to: src, reason: 'digital_zero' } })
+
+  await refuse()
+  assert.equal(spoken(), 1, 'the first refusal speaks')
+  await refuse(); await refuse(); await refuse()
+  assert.equal(spoken(), 1, 'the second, third and fourth do not')
+  assert.equal(suppressedByEpisode(), 3)
+
+  // The route itself changed (a commit, then the node went away): the next refusal is a new
+  // episode and gets its sentence again - same node, same reason.
+  await h.cues.onRouterEvent({ kind: 'switch', decision: { kind: 'bt', from: 'alsa_input.aic3104', to: src } })
+  const afterCommit = spoken()
+  await h.cues.onRouterEvent({ kind: 'gone', current: { kind: 'bt' } })
+  await refuse()
+  assert.equal(spoken(), afterCommit + 2, 'the commit cue, the gone cue, then a fresh refusal cue')
+
+  // A different node is a different fault inside the same episode.
+  await h.cues.onRouterEvent({ kind: 'refuse', decision: { to: 'bluez_input.OTHER.0', reason: 'no_audio' } })
+  assert.equal(spoken(), afterCommit + 3)
+  fs.rmSync(h.dir, { recursive: true, force: true })
 })

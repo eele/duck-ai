@@ -480,7 +480,11 @@ async function main(argv) {
       // one listening -- the keepalive is part of the route, not a startup ceremony.
       let router = null
       let watcher = null
-      let lastNodes = []
+      // "What is online right now" is asked of the watcher, never remembered from an event: the
+      // event payload is { added, removed, known } and only fires on a change, so the old
+      // `lastNodes = p` was both the wrong shape (it crashed the session) and the wrong question
+      // (a session that saw no change would claim zero inputs online while the built-in mic ran).
+      const liveInputs = () => (watcher ? watcher.names() : [])
       const currentKindRef = { v: foundSrc.kind }
       const cap = new Capture({
         board,
@@ -504,7 +508,6 @@ async function main(argv) {
           board,
           log,
           onNodes: (p) => {
-            lastNodes = p
             router?.onNodes(p)
           },
         })
@@ -534,12 +537,21 @@ async function main(argv) {
           refuseCooldownMs: Number(cfg.values['listen.refuseCooldownS']) * 1000,
           deafStreak: Number(cfg.values['listen.deafStreak']),
           utteranceOpen: () => loop.open,
-          onEvent: ({ kind, decision, probe, ref, keepalive, to, current, exclusive }) => {
+          onEvent: (ev) => {
+            const { kind, decision, probe, ref, keepalive, to, current, exclusive } = ev
             const nm = (k) => (k === 'bt' ? '耳机麦' : '板载麦')
             // Captured before any branch rewrites it: "we left a headset" is a fact about the
             // moment before this event, and by the time the cue has been awaited the ref holds
             // the new kind.
             const prevKind = currentKindRef.v
+            // One place decides whether a recorded prompt is said, and it is a pure function so the
+            // judgement can be argued with in a test instead of by listening. See
+            // cueForRouterEvent for why a refused headset still says 连上了 and why 一次探针开始
+            // (arrived) / 说完再切 (defer) stay silent.
+            // One call, one judgement, inside cues.js: the same function decides both this line's
+            // words and the duck's sound, and it owns the per-episode gate (a refusal repeats, a
+            // commit edge does not). See cueForRouterEvent for the table.
+            void cues?.onRouterEvent({ ...ev, prevKind })?.catch?.(() => {})
             const nums = probe && probe.samples
               ? `（rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
                 (ref && ref.samples ? `，现在的${nm(currentKindRef.v)}：rms=${ref.rms.toFixed(0)} 有声=${ref.voicedPct.toFixed(1)}%` : '') +
@@ -547,11 +559,9 @@ async function main(argv) {
               : ''
             if (kind === 'switch' && decision.kind === 'bt') {
               process.stdout.write(`🎧 耳机麦连上了 → 已切到耳机收音 ${keepalive?.ok ? '（保活已起）' : '（保活没起，耳机麦可能只送数字零！）'}\n   ${decision.to}\n`)
-              void cues?.fire('bt_arrived', 'switch_to_bt')?.catch?.(() => {})
               currentKindRef.v = 'bt'
             } else if (kind === 'switch') {
               process.stdout.write(`🔇 耳机不在了 → 已切回${nm(decision.kind)}收音\n   ${decision.to}\n`)
-              if (prevKind === 'bt') void cues?.fire('bt_gone', 'switch_from_bt')?.catch?.(() => {})
               currentKindRef.v = decision.kind
             } else if (kind === 'refuse') {
               const why = {
@@ -580,11 +590,9 @@ async function main(argv) {
               process.stdout.write(`🔇 ${current?.kind === 'bt' ? '耳机麦' : '板载麦'}的节点已经从 PipeWire 上消失了（不是聋，是不在了）\n` +
                 `   还在线上的是 ${current?.src ?? ''}；` +
                 `${exclusive ? '你要求只走耳机，所以保持这条路由，耳机回来会自动接上' : '正在按计划书换另一只麦'}\n`)
-              void cues?.fire('bt_gone', 'node_gone')?.catch?.(() => {})
             } else if (kind === 'exclusive_conflict') {
               process.stdout.write(`🔇 耳机麦不在了 —— 你要求只走耳机，所以没切回板载麦（现在是听不到的状态）。\n` +
                 `   耳机回来会自动接着用；要用板载麦请 node src/index.js start onboard\n`)
-              void cues?.fire('bt_gone', 'exclusive_conflict')?.catch?.(() => {})
             }
           },
         })
@@ -624,7 +632,7 @@ async function main(argv) {
       if (!waitSource) cap.start()
       let waitedMs = 0
       if (waitSource) {
-        const wait = startDeafWait({ cfg, log, cap, router, gate, lastNodes: () => lastNodes, want, waitS })
+        const wait = startDeafWait({ cfg, log, cap, router, gate, lastNodes: liveInputs, want, waitS })
         wait.announce()
         waitedMs = await wait.run()
         if (wait.timedOut()) {
@@ -632,12 +640,12 @@ async function main(argv) {
           // failure, but the report carries the waiting: how long, and which input nodes were
           // actually online while we waited.
           log.error('mic.no_source', {
-            want, waited_ms: waitedMs, live_inputs: lastNodes.length,
-            nodes: lastNodes.slice(0, 4), state: wait.state().state,
+            want, waited_ms: waitedMs, live_inputs: liveInputs().length,
+            nodes: liveInputs().slice(0, 4), state: wait.state().state,
             hint: `等了 ${Math.round(waitS)}s 没等到耳机麦。要么它真的没连上这块板（DUCK_BT_ENSURE=1 让启动阶段自己去 connect），`
               + `要么连上了但 profile 停在 a2dp-sink（pactl set-card-profile bluez_card.<MAC 下划线> headset-head-unit-msbc）`
           })
-          process.stdout.write(`⏳ 等了 ${Math.round(waitS)}s，耳机麦没出现（在线输入节点 ${lastNodes.length} 个）。这次不猜了。\n`)
+          process.stdout.write(`⏳ 等了 ${Math.round(waitS)}s，耳机麦没出现（在线输入节点 ${liveInputs().length} 个）。这次不猜了。\n`)
           await cap.stop()
           await asr.stop()
           await (router ? router.stop() : keep?.stop())

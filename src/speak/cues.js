@@ -163,6 +163,11 @@ export function makeBtCues(deps) {
   const vol = Number(values['audio.volume'])
   const last = new Map() // cue id -> when it last spoke
   const inflight = new Set()
+  // One sentence per failure episode. The router re-plans every couple of seconds while it is
+  // deaf, so `refuse` for the same unusable earbud node arrives over and over; the time-debounce
+  // alone would turn one fault into a loop of 娃哦蓝牙连上了 every few seconds. Cleared when the
+  // route itself changes (see onRouterEvent), so the next episode gets to speak again.
+  const said = new Set()
   const stats = { played: 0, dropped: 0, suppressed: 0, deferred: 0, missing: 0 }
 
   /**
@@ -201,7 +206,7 @@ export function makeBtCues(deps) {
   const fileFor = (id) => path.join(dir, `${id}.wav`)
 
   /** One cue, start to finish. Returns why it did not speak, or '' when it did. */
-  const play = async (id, why) => {
+  const play = async (id, why, onceKey = '') => {
     const cue = CUES.find((c) => c.id === id)
     if (!cue) return `unknown cue ${id}`
     if (inflight.has(id)) return 'already_speaking'
@@ -211,6 +216,11 @@ export function makeBtCues(deps) {
       stats.suppressed += 1
       log?.debug?.('cue.suppressed', { cue: id, since_ms: t - prev, why })
       return 'debounced'
+    }
+    if (onceKey && said.has(onceKey)) {
+      stats.suppressed += 1
+      log?.debug?.('cue.suppressed', { cue: id, why, once: onceKey, reason: '这一轮已经说过一遍了' })
+      return 'already_announced'
     }
     const file = fileFor(id)
     if (!fs.existsSync(file)) {
@@ -261,6 +271,9 @@ export function makeBtCues(deps) {
         return 'play_failed'
       }
       last.set(id, now())
+      // Only a sentence that was actually said spends its episode: a cue dropped because the duck
+      // was mid-sentence must leave the fault still allowed to speak later.
+      if (onceKey) said.add(onceKey)
       stats.played += 1
       log?.info?.('cue.spoken', {
         cue: id, text: cue.text, why, ms: r.ms,
@@ -279,26 +292,24 @@ export function makeBtCues(deps) {
    * Feed it the router's events. Only commit edges speak; see the header.
    * @param {{kind: string, decision?: object, current?: object}} evt
    */
+  /**
+   * Feed it the router's events. The mapping itself is `cueForRouterEvent`, a pure function, so
+   * the judgement can be argued in a test instead of by listening for hours.
+   *
+   * A route change (a commit, or the node going away) ends every "already announced" claim: the
+   * next refusal is a new episode and gets its sentence again even if it is the same node refusing
+   * for the same reason.
+   * @param {{kind: string, decision?: object, current?: object, prevKind?: string}} evt
+   */
   const onRouterEvent = (evt) => {
     if (!enabled || !evt) return Promise.resolve('off')
-    if (evt.kind === 'switch') {
-      const d = evt.decision || {}
-      // The decision carries the TARGET kind, and `from` is the source node we are leaving.
-      // Deriving the old kind from its name (bluez_input.*) rather than trusting a field that
-      // does not exist keeps this honest: a missing field would otherwise read as "we left a
-      // non-headset", which is exactly the case where a cue is owed.
-      const to = d.kind || ''
-      const fromKind = d.from_kind || (/^bluez/.test(String(d.from || '')) ? 'bt' : '')
-      if (to === 'bt') return play('bt_arrived', 'switch:to_bt')
-      if (fromKind === 'bt') return play('bt_gone', 'switch:from_bt')
-      return Promise.resolve('not_a_headset_edge')
-    }
-    if (evt.kind === 'gone') {
-      // Exclusive mode: the headset left and nothing can replace it, so no `switch` will
-      // follow. This is the only place the duck can still say so.
-      return play('bt_gone', 'gone')
-    }
-    return Promise.resolve('ignored')
+    if (evt.kind === 'switch' || evt.kind === 'gone') said.clear()
+    const id = cueForRouterEvent(evt)
+    if (!id) return Promise.resolve('ignored')
+    // Only a refusal is per-episode: it repeats by design. A commit edge is a real transition and
+    // is governed by the time-debounce alone.
+    const once = evt.kind === 'refuse' ? `refuse:${evt.decision?.to || evt.to || ''}` : ''
+    return play(id, `${evt.kind}:${id}`, once)
   }
 
   return {
@@ -308,7 +319,9 @@ export function makeBtCues(deps) {
      * branches in index.js). One fact, two renderings: the line a person reads and the sound
      * the duck makes are decided in the same place, so they cannot disagree.
      */
-    fire: (id, why) => (enabled ? play(id, why) : Promise.resolve('off')),
+    fire: (id, why, onceKey = '') => (enabled ? play(id, why, onceKey) : Promise.resolve('off')),
+    /** Forget which failures already spoke (the router path does this itself on a route change). */
+    forget: (why = '') => { said.clear(); log?.debug?.('cue.forget', { why }) },
     play,
     stats,
     enabled,
@@ -316,4 +329,42 @@ export function makeBtCues(deps) {
     debounceMs,
     waitMs,
   }
+}
+
+/**
+ * Which recorded prompt a mic-router event should say, or '' when it should say nothing.
+ *
+ * Extracted from the console handler because the mapping is the part with a judgement in it, and
+ * a judgement that only exists inside a switch statement full of `process.stdout.write` cannot be
+ * tested - which is how the case below first went unnoticed.
+ *
+ *  - `gone` (the node was removed from PipeWire) says 蓝牙断开了.
+ *  - a committed switch to the earbuds says 娃哦，蓝牙连上了; a committed switch away from them
+ *    says 蓝牙断开了 (`prevKind` is read before any branch rewrites the shared ref).
+ *  - `refuse` with a Bluetooth target says 娃哦，蓝牙连上了 too. This is the correction: the line
+ *    is a claim about the LINK, and a bluez input node existing - which is what `refuse` proves,
+ *    since refusing means the router measured it - is the measurement of that link. Whether the
+ *    ear is actually usable is a different fact with its own console line and its own numbers
+ *    (rms/peak/voiced). Withholding every sound until the probe passed made "连上了" a statement
+ *    about usability, and twice a person wearing the earbuds reported the disconnect/reconnect as
+ *    "没有听到提示音" while the program was, by that narrower reading, behaving correctly.
+ *  - `arrived` (a probe is starting) and `defer` stay silent: the former is not yet a fact, and
+ *    the latter would repeat what the switch is about to say.
+ */
+export function cueForRouterEvent({ kind, decision, to = '', prevKind = '' }) {
+  if (kind === 'gone') return 'bt_gone'
+  if (kind === 'switch') {
+    if (decision?.kind === 'bt') return 'bt_arrived'
+    // Leaving a headset: the caller's prevKind if it has one, otherwise the decision's own `from`
+    // node name. Deriving it from `from` rather than trusting a `from_kind` field that does not
+    // exist is deliberate - a missing field would otherwise read as "we left a non-headset", which
+    // is exactly the case where a cue is owed.
+    const left = prevKind === 'bt' || /^bluez/i.test(String(decision?.from_kind || decision?.from || ''))
+    return left ? 'bt_gone' : ''
+  }
+  if (kind === 'refuse' && /^bluez/i.test(String(decision?.to || to))) return 'bt_arrived'
+  // Emitted when the earbud route this session requires has no mic to route to - which is
+  // what the operator needs to hear as: the link we depended on is not carrying us.
+  if (kind === 'exclusive_conflict') return 'bt_gone'
+  return ''
 }

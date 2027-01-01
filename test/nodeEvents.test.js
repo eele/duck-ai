@@ -231,3 +231,26 @@ test('the remote stream is bounded, restarts on its own, and only gives up after
   assert.ok(events2.some(([, ev]) => ev === 'mic.events.closed'))
   await w2.stop()
 })
+
+test('names() answers "what is online", which the event payload does not', async () => {
+  // The event payload is { added, removed, known } and fires only on a change. Something needed
+  // the live list, and reading the payload as that list both lied (a session that saw no change
+  // reported zero inputs while the built-in mic ran) and crashed (`nodes().filter is not a
+  // function` ended the process on the board). So the watcher is asked directly.
+  const { log } = collector()
+  const board = fakeBoard()
+  const w = new InputNodeWatcher({ board, log, coalesceMs: 0, onNodes: () => {} })
+  await w.start()
+  assert.deepEqual(w.names(), [], 'before the first dump, nothing is claimed')
+  const child = board.state.child
+  child.emitText(JSON.stringify([nodeObject(60, ALC)]))
+  assert.deepEqual(w.names(), [ALC], 'baseline nodes are in it, event or no event')
+  child.emitText(JSON.stringify([nodeObject(93, BT)]))
+  // The earbud name comes back MAC-masked, because this list is printed in a heartbeat line and
+  // a serial-numbered node id must not reach the log or an archive. Callers match on /bluez/i,
+  // which masking leaves intact.
+  assert.deepEqual(w.names().sort(), [ALC, BT.replace(/02_11_22_33_44_55/, '02_11_XX_XX_XX_XX')].sort(),
+    'and so is the headset the moment it appears, with its address hidden')
+  child.emitText(JSON.stringify([{ id: 93, changeInfo: [], props: { 'node.name': BT } }].map((o) => ({ ...o, dead: true }))))
+  await w.stop()
+})
