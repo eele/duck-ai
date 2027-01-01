@@ -49,13 +49,34 @@ export function findBtEnsureScript(pkgDir, override = '') { // eslint-disable-li
  * @param {Record<string, unknown>} values config values
  * @returns {null | {rounds: number, each: number, strict: boolean}}
  */
+/**
+ * Which argument words mean "this input is not a headset, do not go looking for one".
+ * Exported because the console has to explain *why* no connect was attempted, and a second
+ * copy of this list in src/index.js is how an alias gets honoured in one file and ignored in
+ * the other (`start builtin` reporting "startup connect is disabled" while it never wanted a
+ * headset would send the operator to the wrong switch).
+ */
+export const ONBOARD_INPUTS = ['onboard', 'builtin', 'mic', 'aic3104']
+
+/** @param {string} input */
+export function wantsHeadset(input) {
+  const mode = String(input ?? 'auto').toLowerCase()
+  return mode !== 'auto' && !ONBOARD_INPUTS.includes(mode)
+}
+
 export function planBtEnsure(input, values) {
   if (values['listen.btEnsure'] === false) return null
   const mode = String(input ?? 'auto').toLowerCase()
-  if (['onboard', 'builtin', 'mic', 'aic3104'].includes(mode)) return null
-  const strict = ['airpods', 'bt', 'headset', 'bluez'].includes(mode)
-  const rounds = Number(values['listen.btRounds'] ?? (strict ? 3 : 1))
-  const each = Number(values['listen.btEach'] ?? (strict ? 12 : 8))
+  if (ONBOARD_INPUTS.includes(mode)) return null
+  const strict = wantsHeadset(mode)
+  // Empty or nonsense falls back to the mode's own numbers; see the config comment for what
+  // happens when a flat schema default shadows that fallback.
+  const positive = (raw, fallback) => {
+    const n = Number(raw)
+    return Number.isFinite(n) && n > 0 ? n : fallback
+  }
+  const rounds = positive(values['listen.btRounds'], strict ? 3 : 1)
+  const each = positive(values['listen.btEach'], strict ? 12 : 8)
   return { rounds: Math.max(1, rounds), each: Math.max(3, each), strict }
 }
 

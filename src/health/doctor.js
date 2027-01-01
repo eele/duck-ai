@@ -71,7 +71,10 @@ export async function runDoctor(board, camera, cfg, log) {
     'mic.bt_ensure',
     v['listen.btEnsure'] === false ? WARN : bt.script ? OK : WARN,
     v['listen.btEnsure'] === false
-      ? '自动重连已关闭（listen.btEnsure=false）'
+      // Not "off is broken": say what is off and what still works, because the operator who
+      // never enabled it must not read this row as a regression. The router still switches on
+      // its own; nothing here will ever *connect* an earbud that is switched off.
+      ? '启动阶段不自动连接（listen.btEnsure=false，默认）：耳机出现时 mic router 会自动切过去，但没有任何东西会去 connect 一只关着的耳机；要启动就连 → DUCK_BT_ENSURE=1'
       : bt.script || `未找到 bt_ensure.sh${bt.override ? `（指定路径 ${bt.override} 不存在）` : ''}`,
     bt.script || v['listen.btEnsure'] === false
       ? undefined

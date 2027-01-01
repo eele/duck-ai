@@ -43,7 +43,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 
 | Command | What it does | Status |
 | --- | --- | --- |
-| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> vad/asr -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Since 2026-12-29 it also **connects the headset** instead of only noticing it is absent (ops-log #55) |
+| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> vad/asr -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Startup now **does not connect the headset** (ops-log #55 added it, ops-log #36 made it opt-in via `DUCK_BT_ENSURE=1`): the event-driven mic router switches to the earbuds the moment their input node exists |
 | `listen [秒] [耳机] [轮数] [--wav f.wav]` | one listening window: hear -> think -> answer out loud | works; `--wav` replays a recording through the live path, VAD and HTTP recogniser included |
 | `chat <话>` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s |
 | `ask <话>` | one question to the LLM, console only, no voice | works |
@@ -142,7 +142,7 @@ PipeWire 一有节点增减就动。默认 `listen.inputEvents=true`；事件活
 
 ### `start airpods` = 只走耳机，没有第二条路
 
-`node src/index.js start airpods` 是**指令不是偏好**，三件事一起生效：
+`node src/index.js start airpods` 是**指令不是偏好**，四件事一起生效：
 
 1. 路由只认耳机麦，永不退回板载麦（`mic.watch.exclusive` + `🔇 耳机麦不在了 —— …没切回板载麦`）；
 2. 耳机麦哑了也**不拿板载麦救场**（`mic.deaf` 带 `exclusive`，终端告诉你去查佩戴/是否被手机抢链路）；
@@ -150,6 +150,10 @@ PipeWire 一有节点增减就动。默认 `listen.inputEvents=true`；事件活
    会话结束（含 SIGINT）恢复（`mic.onboard.ungated`）。
    被 SIGKILL 的会话来不及收尾也没关系：**下一次非独占启动会先把锁打开并说明**。
    不想静音：`DUCK_LISTEN_EXCLUSIVE_GATE=false`（那就只是路由层面的独占）。
+4. 启动阶段**不主动去连耳机**（`listen.btEnsure` 默认 `false`，2027-01-01 起）：耳机不在就直接
+   以 `mic.no_source` 退出（不退回板载麦），并告诉你是谁关的开关。让耳机出现的办法是戴上它 /
+   在手机上断开它——节点一长出来 mic router 就切过去；要 duck 自己在启动阶段 `connect`，
+   `DUCK_BT_ENSURE=1`（唯一 router 做不到的情况：耳机醒着但链路被手机抢着）。
 
 判据只有两条硬的 + 一条相对的（`listen.deafPeak` 以下算数字零；`listen.deaderRatio`
 倍于当前麦的哑算“没在听”；相对是因为**安静房间在健康麦上也很低**，绝对阈值会把好麦判死）。
@@ -413,6 +417,13 @@ The knobs that matter most:
   way and nothing here holds a voice model.
 - `DUCK_BT_MAC` - which earphones this duck owns. Hardware, so no default; `scripts/bt_ensure.sh`
   asks for it instead of containing it.
+- `DUCK_BT_ENSURE` (`false`) - whether the *startup* phase pages the earbuds for up to
+  `btBudgetMs(rounds, each)` before the session begins. Off, because that wait is dead air in
+  front of a person who wants to talk, and the router already handles the case that matters:
+  it switches to the headset when its input node appears. Turn it on for one situation the
+  router cannot reach - buds that are awake but whose audio link is being held by a phone.
+  With it off, nothing in this program will ever `connect` a headset that is switched off, and
+  `start airpods` therefore exits rather than falling back to the onboard mic.
 - `DUCK_TTS_URL` - the speech service, and the **only**
   speech engine. There is no local model behind it: unreachable service = every sentence
   fails with the service's own error, and `doctor` reports FAIL rather than WARN, because

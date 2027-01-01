@@ -110,18 +110,28 @@ export const DEFAULTS = {
   'listen.seconds': { env: 'DUCK_LISTEN_SECONDS', def: 8, kind: 'float' },
   // auto = headset first, built-in mic as fallback (sourcePlan carries the numbers)
   'listen.input': { env: 'DUCK_LISTEN_INPUT', def: 'auto' },
-  // Connect the headset instead of noticing that it is not connected. The retry budget is
-  // the script's (asr/scripts/bt_ensure.sh): explicit headset input gets the full three
-  // rounds, `auto` gets one because it also means "fall back to the board mic".
-  'listen.btEnsure': { env: 'DUCK_BT_ENSURE', def: true },
+  // Connect the headset at startup instead of noticing that it is not connected. **Off by
+  // default since 2027-01-01**: a startup that spends 135 s paging an earbud that is in a
+  // pocket is a duck that answers to nobody, and the retries never produced anything the
+  // event-driven mic router cannot do better -- the router switches to the headset the moment
+  // its input node appears, which is the same moment a connect would have made it appear,
+  // without blocking the session on it. What switching this on buys is the case the router
+  // cannot reach: an earbud that is awake but still held by the phone. Explicit headset input
+  // (`start airpods`) gets three rounds, `auto` gets one, budget = btBudgetMs(rounds, each).
+  'listen.btEnsure': { env: 'DUCK_BT_ENSURE', def: false },
   // Which earphones this duck owns. A hardware fact, so it has no default and does not live in
   // a script: bt_ensure.sh used to contain the address, which is how "the repository describes
   // the protocol" quietly turns into "the repository describes one person's duck". Read from
   // .env and handed to the script through the environment (src/transport/childEnv.js) -- a
   // config value that is never exported is invisible to every script we spawn.
   'headset.mac': { env: 'DUCK_BT_MAC', def: '' },
-  'listen.btRounds': { env: 'DUCK_BT_ROUNDS', def: 3 },
-  'listen.btEach': { env: 'DUCK_BT_EACH', def: 12 },
+  // Empty means "ask the mode", and it has to stay empty: these two used to default to 3/12,
+  // which silently overrode `planBtEnsure`'s per-mode numbers -- a *configured* program always
+  // has the keys, so `?? 1` never fired and `auto` paged the earbuds for the strict three
+  // rounds (up to ~3 minutes of dead air) before falling back to the board mic it was
+  // allowed to use in the first place.
+  'listen.btRounds': { env: 'DUCK_BT_ROUNDS', def: '' },
+  'listen.btEach': { env: 'DUCK_BT_EACH', def: '' },
   'listen.btScript': { env: 'DUCK_BT_ENSURE_SCRIPT', def: '' },
   'listen.keepalive': { env: 'DUCK_LISTEN_KEEPALIVE', def: true, kind: 'bool' },
   // Mid-session microphone routing. The headset is a shared device that connects and leaves

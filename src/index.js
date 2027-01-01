@@ -26,7 +26,7 @@ import { VoiceLoop } from './listen/loop.js'
 import { Capture, Keepalive, resolveSource, SOURCE_COMMANDS, probeSource } from './listen/audioSource.js'
 import { MicRouter } from './listen/micRouter.js'
 import { InputNodeWatcher } from './listen/nodeEvents.js'
-import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
+import { ensureHeadset, findBtEnsureScript, planBtEnsure, wantsHeadset } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
 import { findVadWorker, defaultModelDir, vadModelPresent } from './listen/vadWorker.js'
 import { replayWav } from './listen/replay.js'
@@ -311,6 +311,17 @@ async function main(argv) {
       // reconnects without clearing the link key and switches the profile that actually
       // grows the input node -- sat in the package unused.
       const btPlan = planBtEnsure(want, cfg.values)
+      if (!btPlan && wantsHeadset(want) && cfg.values['listen.btEnsure'] === false) {
+        // The difference between "we did not try" and "we tried and it lied" has to be visible
+        // *before* the run fails, not only in the exit message: with the startup connect off,
+        // the only way the headset shows up mid-session is the mic router noticing a node that
+        // something else had to connect.
+        log.warn('bt.ensure.disabled', {
+          want,
+          hint: '启动阶段不会去连耳机（默认）。戴上/打开手机上的耳机，mic router 会在输入节点出现时切过去；'
+            + '要让 duck 自己在启动阶段 connect（耳机醒着但被手机抢着链路时只有这个有用）→ DUCK_BT_ENSURE=1',
+        })
+      }
       let btAttempt = null
       if (btPlan) {
         const probe = await board.exec(SOURCE_COMMANDS.bt, { timeout: 15, label: 'mic.probe' })
@@ -348,7 +359,13 @@ async function main(argv) {
           bt_ensure: btAttempt ? { ok: btAttempt.ok, code: btAttempt.code, note: btAttempt.note } : 'not attempted',
           hint: btAttempt?.ok
             ? '连接脚本报成功但没长出输入节点：八成是 profile 停在 a2dp-sink，在板上跑 pactl set-card-profile bluez_card.<MAC 下划线> headset-head-unit-msbc'
-            : '耳机没连/没戴，或板上 aic3104 输入节点不存在',
+            : btAttempt
+              ? '耳机没连/没戴，或板上 aic3104 输入节点不存在'
+              // Two different "we never tried": the switch is off, or this input never wants a
+              // headset. Naming the wrong one sends the operator to look in the wrong place.
+              : cfg.values['listen.btEnsure'] === false
+                ? `没有尝试连接：启动阶段自动连接默认关闭。戴上耳机等 mic router 切换，或 DUCK_BT_ENSURE=1 让启动阶段自己去 connect（want=${want}）`
+                : `没有尝试连接：want=${want} 不需要耳机麦`, // unreachable for headset inputs, kept so no branch prints a lie
         })
         return 4
       }

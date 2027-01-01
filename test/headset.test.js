@@ -10,7 +10,8 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ensureHeadset, findBtEnsureScript, planBtEnsure, btBudgetMs } from '../src/audio/headset.js'
+import { ensureHeadset, findBtEnsureScript, planBtEnsure, btBudgetMs, wantsHeadset } from '../src/audio/headset.js'
+import { DEFAULTS } from '../src/config.js'
 import { Keepalive } from '../src/listen/audioSource.js'
 import { findScript } from '../src/transport/scripts.js'
 
@@ -33,30 +34,47 @@ const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
 }
 
 // ---- when do we attempt a connect at all -----------------------------------------------
+// Every case here reads the *real* defaults, not `{}`. A plan function called with an empty
+// values object is "configured however the test author guessed", which is how a default that
+// flipped in src/config.js would keep these green while the shipped program did something else.
+const VALUES = Object.fromEntries(Object.entries(DEFAULTS).map(([k, d]) => [k, d.def]))
+const ON = { 'listen.btEnsure': true }
 {
-  // Explicit headset input: the person asked for the AirPods, so spending the retry budget
-  // reconnecting them is what they want.
-  const strict = planBtEnsure('airpods', {})
+  // Startup connect is off in the shipped configuration: a session must not spend two minutes
+  // paging an earbud that is in someone's pocket, and the event-driven mic router covers the
+  // case that matters (it switches the moment the input node exists).
+  assert.equal(DEFAULTS['listen.btEnsure'].def, false, 'startup connect must be opt-in')
+  assert.equal(planBtEnsure('airpods', VALUES), null, 'with the shipped defaults, `start airpods` must not page the headset')
+  assert.equal(planBtEnsure('auto', VALUES), null)
+
+  // Turned on, an explicit headset input gets the full budget ...
+  const strict = planBtEnsure('airpods', { ...VALUES, ...ON })
   assert.equal(strict.strict, true)
   assert.ok(strict.rounds >= 2, 'explicit headset input should get more than one attempt')
 
-  // auto means "headset if it is there, board mic otherwise", so it must stay quick.
-  const auto = planBtEnsure('auto', {})
+  // ... while auto stays quick, because auto also means "fall back to the board mic".
+  const auto = planBtEnsure('auto', { ...VALUES, ...ON })
   assert.equal(auto.strict, false)
   assert.equal(auto.rounds, 1)
 
-  // Never block a board-mic run on Bluetooth.
-  assert.equal(planBtEnsure('onboard', {}), null)
-  assert.equal(planBtEnsure('aic3104', {}), null)
-  assert.equal(planBtEnsure('airpods', { 'listen.btEnsure': false }), null)
+  // Never block a board-mic run on Bluetooth, under any setting of the switch.
+  for (const word of ['onboard', 'aic3104', 'builtin', 'mic']) {
+    assert.equal(planBtEnsure(word, { ...VALUES, ...ON }), null, `${word} must never go near Bluetooth`)
+    // ... and the console must not tell a board-mic operator that the headset switch is off,
+    // because that is the wrong lever for what they asked for.
+    assert.equal(wantsHeadset(word), false, `${word} is not a headset request`)
+  }
+  assert.equal(wantsHeadset('auto'), false, 'auto is not a headset request either: it wants whichever mic answers')
+  assert.equal(wantsHeadset('airpods'), true)
+  assert.equal(planBtEnsure('airpods', { ...VALUES, 'listen.btEnsure': false }), null)
 
   // The budget is configurable, and a nonsense value must not produce a zero-length wait.
   assert.deepEqual(
-    { rounds: planBtEnsure('airpods', { 'listen.btRounds': 5, 'listen.btEach': 20 }).rounds,
-      each: planBtEnsure('airpods', { 'listen.btRounds': 5, 'listen.btEach': 20 }).each },
+    { rounds: planBtEnsure('airpods', { ...VALUES, ...ON, 'listen.btRounds': 5, 'listen.btEach': 20 }).rounds,
+      each: planBtEnsure('airpods', { ...VALUES, ...ON, 'listen.btRounds': 5, 'listen.btEach': 20 }).each },
     { rounds: 5, each: 20 },
   )
-  assert.ok(planBtEnsure('airpods', { 'listen.btRounds': 0 }).rounds >= 1)
+  assert.ok(planBtEnsure('airpods', { ...VALUES, ...ON, 'listen.btRounds': 0 }).rounds >= 1)
 }
 
 // ---- script discovery ------------------------------------------------------------------
