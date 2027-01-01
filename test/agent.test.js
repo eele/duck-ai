@@ -428,12 +428,9 @@ test('speaker requires a player', () => {
 
 // --- board player: push, verify, play over one multiplexed connection --------
 
-import { playCommand, parseSynthOutput, makeBoardPlayer } from '../src/speak/boardPlayer.js'
+import { playCommand, makeBoardPlayer } from '../src/speak/boardPlayer.js'
 import { makePlayer } from '../src/speak/player.js'
 import path from 'node:path'
-
-// findScript takes the package root and appends speak/scripts itself.
-const PKG = path.join(process.cwd(), '..')
 
 test('the play command verifies the transfer before making any sound', () => {
   const cmd = playCommand('a.b.wav', { vol: 0.6, md5: 'abc123' })
@@ -447,13 +444,6 @@ test('the play command verifies the transfer before making any sound', () => {
   assert.equal(playCommand('x.wav', { vol: 0.4 }).includes('MD5_MISMATCH'), false, 'no hash given: nothing to compare against')
 })
 
-test('the synth output is read as a path, or as a failure with a reason', () => {
-  assert.deepEqual(parseSynthOutput('--no-play：文件在 /tmp/duck_run/2026.a.wav'), { ok: true, wav: '/tmp/duck_run/2026.a.wav' })
-  const bad = parseSynthOutput('some python traceback here')
-  assert.equal(bad.ok, false)
-  assert.match(bad.reason, /traceback/)
-  assert.equal(parseSynthOutput('').ok, false, 'no output is a failure, not a silent success')
-})
 
 /** Fake pool: records what was asked and replays a plausible board transcript. */
 function fakeBoard({ putCode = 0, playText = 'MD5_OK\nnode=11 0.60\nPLAY_STARTED\nPLAY_DONE\n', playCode = 0 } = {}) {
@@ -531,17 +521,39 @@ test('the queue times first audio off the marker, not off the return', async () 
   assert.ok(sp.firstAudioMs < 250, `first audio came back at ${sp.firstAudioMs}ms; the marker was ignored`)
 })
 
-test('tts.mode decides the player, and an unusable fast path degrades out loud', () => {
+test('tts.mode decides the player, and an unusable fast path refuses out loud', async () => {
   const warns = []
   const log = { warn: (e, f) => warns.push([e, f]), error: (e, f) => warns.push([e, f]), debug: () => {} }
   const silent = makePlayer({ values: { 'tts.mode': 'none', 'audio.volume': 0.6 }, log })
-  assert.equal(silent.script, '', 'mode none must not hand out a script it will run')
-  const fallback = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log }, {})
-  assert.equal(fallback.kind, undefined, 'without a pool the board player cannot exist')
-  assert.ok(warns.some((w) => w[0] === 'tts.board_player_unavailable'), 'the fallback has to be logged')
-  const board = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log }, { board: fakeBoard() })
-  assert.equal(board.kind, 'board')
-  makePlayer({ values: { 'tts.mode': 'donaldish', 'audio.volume': 0.6, 'transport.pkgDir': PKG }, log })
+  assert.equal(silent.kind, 'none')
+  assert.equal((await silent.play('喂')).ok, true, 'mode none reports the silence it intends')
+
+  // There is no shell fallback to degrade to any more, so each way the fast path can be
+  // unusable ends in a player that refuses every sentence -- and says so once, at
+  // construction. A 'muted' kind that still returned ok:true would be the worst possible
+  // version of this: the voice loop would believe the duck had spoken.
+  const noPool = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6 }, log }, {})
+  assert.equal(noPool.kind, 'muted')
+  assert.equal((await noPool.play('喂')).ok, false, 'a muted player may not report success')
+  assert.ok(warns.some((w) => w[0] === 'tts.board_player_unavailable'), 'the reason has to be logged')
+
+  const noSynth = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6 }, log }, { board: fakeBoard(), daemon: null })
+  assert.equal(noSynth.kind, 'muted')
+  assert.ok(warns.some((w) => w[0] === 'tts.synth_source_missing'), 'no worker is not the same as silence by choice')
+
+  const realBoard = makePlayer({ values: { 'tts.mode': 'board', 'audio.volume': 0.6 }, log }, { board: fakeBoard() })
+  assert.equal(realBoard.kind, 'board', 'with a pool and a worker there is a real player')
+  await realBoard.close?.()
+
+  // A mode that stops existing is not the same as a typo: someone's .env says `donald`
+  // today, and the failure mode of ignoring it is a duck that stopped talking after an
+  // update with nothing in the log to say why.
+  const legacy = makePlayer({ values: { 'tts.mode': 'donald', 'audio.volume': 0.6 }, log }, { board: fakeBoard() })
+  assert.equal(legacy.kind, 'board', 'an .env that still says donald keeps working as board')
+  assert.ok(warns.some((w) => w[0] === 'tts.mode_removed'), 'and says once that the mode is gone')
+  await legacy.close?.()
+
+  makePlayer({ values: { 'tts.mode': 'donaldish', 'audio.volume': 0.6 }, log })
   assert.ok(warns.some((w) => w[0] === 'tts.mode_unknown'), 'a typo in the mode is worth a warning')
 })
 

@@ -164,7 +164,11 @@ test('ffmpeg discovery either finds a runnable binary or reports nothing', () =>
   const found = findFfmpeg({})
   if (found) {
     assert.ok(existsSync(found.path), 'a reported path must exist')
-    assert.ok(['config', 'PATH', 'imageio_ffmpeg'].includes(found.how))
+    // 'site-packages' is the pip-bundled binary, located by globbing since duck-ai has no
+    // python to ask. It was briefly deleted along with the python calls, and the only sign
+    // was two camera tests going to SKIP on a machine where that binary is the only ffmpeg
+    // there is -- which is the shape of a silent capability regression.
+    assert.ok(['config', 'PATH', 'imageio_ffmpeg', 'site-packages'].includes(found.how))
   }
 })
 

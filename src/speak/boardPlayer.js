@@ -14,21 +14,20 @@
  * un-multiplexed SSH round trips are. The pool already keeps one ControlMaster
  * alive (2108 ms cold, 46 ms warm), which collapses three of those.
  *
- * Synthesis has two backends, and both are the duck's real voice. The resident worker
- * (tts.resident, default) keeps the Donald DSP chain and its numpy warm-up loaded;
- * synthesis is one HTTP round trip per sentence, so the worker no longer holds a model: 1063 ms ->
- * 160-230 ms per sentence, with the DSP stage verified byte-identical against
- * donald.py + gain.py on the same input. `run_donald.sh` is the fallback and is still
- * what runs when the worker is unavailable. What must not happen is the voice depending
- * on which of the two is live, so the semitones/timing/peak come from config and are
- * passed to both paths.
+ * Synthesis has one backend now: the resident node worker (tts.resident). It used to be two
+ * -- the worker, and `run_donald.sh` shelling out to python as a per-sentence fallback. The
+ * shell path is gone because the thing it was falling back to no longer exists: the Donald
+ * chain is node code in this repo (src/speak/dsp.js, gain.js), so a fallback would have been
+ * a second *copy* of the voice rather than a second route to it, and two copies of a voice
+ * definition is how you get a duck that sounds different depending on which helper happened
+ * to be alive. A failed synthesis is therefore reported as a failure (D12: there is no local
+ * synthesis behind this), never papered over.
  *
  * The playback command is built by `playCommand`, one round trip that verifies
  * the transfer before making any sound (a truncated /tmp file must never play)
  * and announces itself before the blocking player starts, so the caller can time
  * first audio instead of last audio.
  */
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -67,99 +66,35 @@ export function playCommand(base, { vol, md5 }) {
   return lines.join('\n')
 }
 
-/** Parse run_donald.sh's --no-play output into the wav it produced. */
-export function parseSynthOutput(stdout) {
-  const m = /--no-play：文件在 (\S+\.wav)/.exec(stdout ?? '')
-  if (m) return { ok: true, wav: m[1] }
-  const done = /本地成品:\s*\n\s*\d+ bytes\s+(\S+\.wav)/.exec(stdout ?? '')
-  if (done) return { ok: true, wav: done[1] }
-  return { ok: false, wav: '', reason: stdout ? stdout.slice(-200) : 'no output from the synth script' }
-}
-
 /**
- * The CLI arguments that define the voice, derived from config.
- *
- * Extracted from makeBoardPlayer because an inline array is invisible to tests: the last
- * time a voice parameter was added, the shell path silently kept using the old recipe and
- * nobody noticed until somebody listened. "Does the shell path carry the whole recipe" is
- * a one-line assertion, but only if the array can be built without a board.
+ * The voice recipe lives in one place: `dspRequestFor` in ttsDaemon.js, which is what the
+ * worker is configured with. It used to be mirrored here as `dspArgsFor` for the shell path,
+ * with a test walking the flags -- the mirror is exactly what that test existed to police, and
+ * deleting the second copy is a better answer than testing that two copies agree.
  */
-export function dspArgsFor(values) {
-  return [
-    // The same recipe the resident worker is given. If the shell path carried a subset,
-    // the duck's voice would depend on whether a helper process happens to be alive, and
-    // no log line would say so.
-    '--url', String(values['tts.url'] ?? ''),
-    '--rate', String(values['tts.rate'] ?? 1),
-    '--semitones', String(values['tts.semitones'] ?? 7),
-    '--timing', String(values['tts.timing'] ?? 1),
-    '--vibrato', String(values['tts.vibrato'] ?? 20),
-    '--rasp', String(values['tts.rasp'] ?? 0.012),
-    '--boost-db', String(values['tts.boostDb'] ?? 5),
-    '--peak', String(values['audio.peak'] ?? 0.95),
-  ]
-}
-
-export function makeBoardPlayer({ values, log, board, script, synth: synthOverride, daemon }) {
+export function makeBoardPlayer({ values, log, board, synth: synthOverride, daemon }) {
   if (!board) throw new Error('board player needs a board (transport pool)')
   // The seam exists for tests and for the resident worker: the push / verify / play
   // choreography below is the part worth testing, and it must not depend on reaching a
   // speech service.
   const synth = synthOverride ?? null
-  if (!synth && !script) throw new Error('board player needs the run_donald.sh path')
+  if (!synth && !daemon) {
+    throw new Error('board player needs a synthesis source: pass a daemon (makeTtsDaemon) or a synth function')
+  }
   const vol = Number(values['audio.volume'])
-  const synthTimeout = Math.round(Number(values['transport.ttsTimeout'] ?? 30) * 1000)
   const playTimeout = Math.round(Number(values['transport.playTimeout'] ?? 60) * 1000)
-  const dspArgs = dspArgsFor(values)
-
-  /** Synthesize only. The scripts own the voice; we only ask for the file. */
-  const spawnSynth = (text) =>
-    new Promise((resolve) => {
-      const t0 = Date.now()
-      const child = spawn('bash', [script, '-t', text, '--vol', String(vol), ...dspArgs, '--no-play'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
-      })
-      let out = ''
-      let err = ''
-      child.stdout.on('data', (c) => {
-        out = (out + c.toString()).slice(-1600)
-      })
-      child.stderr.on('data', (c) => {
-        err = (err + c.toString()).slice(-700)
-      })
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL')
-      }, synthTimeout)
-      child.on('error', (e) => {
-        clearTimeout(timer)
-        resolve({ ok: false, wav: '', ms: Date.now() - t0, reason: String(e?.message ?? e) })
-      })
-      child.on('close', (code) => {
-        clearTimeout(timer)
-        const parsed = parseSynthOutput(out)
-        const ok = code === 0 && parsed.ok
-        if (!ok) log?.warn?.('tts.synth_failed', { exit: code ?? -1, stderr: err.slice(-240), stdout: (parsed.reason ?? '').slice(-160) })
-        resolve({ ok, wav: parsed.wav, ms: Date.now() - t0, via: 'shell', reason: ok ? '' : parsed.reason || `synth exit ${code}` })
-      })
-    })
-
-  const runSynth = synth ? (text) => Promise.resolve(synth(text)) : spawnSynth
 
   /**
-   * Resident worker first, shell path on any refusal -- including a worker that never
-   * started. Silence is the only unacceptable outcome here, so the fallback is
-   * per-sentence and permanent switching-off is the worker's own decision (it counts
-   * its failed starts), not something this file gets to forget about.
+   * One sentence of audio, from the worker. A refusal is returned as a failure: the
+   * per-sentence fallback used to be the shell path, and there isn't one any more (see the
+   * header). Falling back to nothing and saying so is the honest version.
    */
   const synthesize = async (text) => {
-    if (synth) return runSynth(text)
-    if (!daemon) return runSynth(text)
+    if (synth) return { ...(await synth(text)), via: 'injected' }
     const d = await daemon.synth(text)
     if (d.ok) return { ok: true, wav: d.wav, ms: d.ms, seconds: d.seconds, via: 'daemon', reason: '' }
-    log?.debug?.('tts.daemon_fallback', { reason: d.reason, status: daemon.status?.() })
-    const s = await runSynth(text)
-    return { ...s, via: 'shell-after-daemon', daemonReason: d.reason }
+    log?.warn?.('tts.synth_failed', { reason: d.reason, status: daemon.status?.() })
+    return { ok: false, wav: '', ms: d.ms, via: 'daemon', reason: d.reason || 'worker refused the request' }
   }
 
   return {

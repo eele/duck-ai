@@ -225,57 +225,50 @@ const values = {
   'transport.playTimeout': 60,
 }
 
-test('when the worker refuses a sentence the shell path still speaks it', async () => {
-  const wav = path.join(os.tmpdir(), 'duck_tts_test', 'shell.wav')
-  const argsFile = path.join(os.tmpdir(), 'duck_tts_test', 'args.txt')
-  fs.mkdirSync(path.dirname(wav), { recursive: true })
-  // The fixture reads its paths from the environment, which is also the only way to
-  // prove what the child actually saw.
-  process.env.DUCK_TEST_WAV = wav
-  process.env.DUCK_TEST_ARGS = argsFile
+test('a refused synthesis is a failed sentence, never a silently skipped one', async () => {
+  // The old contract here was the opposite: the worker refused and the shell path said the
+  // sentence anyway, because at the time the shell path was a second, equally real way to
+  // make the duck's voice. It isn't any more -- it was python -- so keeping that behaviour
+  // would mean keeping a second copy of the voice definition, which is the thing that made
+  // "did the voice change?" unanswerable. What must not regress is the *reporting*: a
+  // sentence that was not spoken has to arrive as a failure with the worker's own reason,
+  // and must not push a file that does not exist.
   const board = fakeBoard()
-  const log = { warn() {}, debug() {}, info() {}, error() {} }
+  const seen = []
   const player = makeBoardPlayer({
     values,
-    log,
+    log: { warn: (e, x) => seen.push([e, x]), debug() {}, info() {}, error() {} },
     board,
-    script: path.join(HERE, 'fixtures', 'fake_synth.sh'),
-    daemon: { synth: async () => ({ ok: false, wav: '', ms: 1, reason: 'worker refused the request' }), status: () => ({ alive: false }) },
+    daemon: { synth: async () => ({ ok: false, wav: '', ms: 1, reason: 'TTS 服务不可达' }), status: () => ({ alive: false }) },
   })
   const r = await player.play('测试一下')
-  delete process.env.DUCK_TEST_WAV
-  delete process.env.DUCK_TEST_ARGS
-  assert.equal(r.ok, true, 'a dead helper must never be the reason the duck goes quiet')
-  assert.equal(r.via, 'shell-after-daemon')
-  assert.equal(board.puts.length, 1)
-  const args = fs.readFileSync(argsFile, 'utf8')
-  for (const flag of ['--semitones', '7.5', '--timing', '1.05', '--peak', '0.9']) {
-    assert.ok(args.includes(flag), `the shell path has to be handed ${flag} too, got: ${args}`)
-  }
+  assert.equal(r.ok, false)
+  assert.equal(r.stage, 'synth')
+  assert.match(r.reason, /TTS 服务不可达/, "the worker's own words, not a paraphrase")
+  assert.equal(board.puts.length, 0, 'nothing may be pushed for audio that was never made')
+  assert.ok(seen.some(([e]) => e === 'tts.synth_failed'), 'the refusal is logged, not just returned')
 })
 
-test('with a healthy worker the shell path is never touched', async () => {
+test('with a healthy worker the sentence is synthesised once and pushed once', async () => {
   const out = tmpWav('happy.wav')
   const board = fakeBoard()
   const player = makeBoardPlayer({
     values,
     log: { warn() {}, debug() {}, info() {}, error() {} },
     board,
-    // A script that does not exist: if anything falls back to the shell path, the play
-    // cannot succeed, which is the assertion.
-    script: path.join(HERE, 'fixtures', 'this_script_does_not_exist.sh'),
     daemon: { synth: async () => ({ ok: true, wav: out, ms: 120, seconds: 1.2, md5: '' }), status: () => ({ alive: true }), close: async () => {} },
   })
   const r = await player.play('你好')
   assert.equal(r.ok, true)
   assert.equal(r.via, 'daemon')
-  assert.equal(r.synthMs, 120)
+  assert.equal(r.synthMs, 120, "the worker's own timing is what the latency log reports")
+  assert.equal(board.puts.length, 1, 'one sentence, one push')
   await player.close()
 })
 
 // ---------------------------------------------------------------- HTTP speech backend
 
-import { dspArgsFor } from '../src/speak/boardPlayer.js'
+import { dspRequestFor } from '../src/speak/ttsDaemon.js'
 import { DEFAULTS, validate } from '../src/config.js'
 
 // A values bag exactly as loadConfig would build it, so validate() can be exercised on its
@@ -321,20 +314,19 @@ test('the token ceiling is big enough to never bite, and refuse to be tiny', () 
   assert.equal(tiny.values['llm.maxTokens'], 1024)
 })
 
-test('the shell path carries the whole voice recipe, not a subset', () => {
-  // Every parameter the resident worker can receive must also reach run_donald.sh, or the
-  // duck's voice depends on whether a helper process happens to be alive. This assertion
-  // is the only thing standing between "added a clarity knob to config" and "the shell
-  // path kept the old recipe forever".
-  const args = dspArgsFor({
+test('the worker is configured with the whole voice recipe, not a subset', () => {
+  // Every knob in config has to reach the worker, or "added a clarity knob to config"
+  // lands as "one call site still sends the old recipe". This is the same invariant the
+  // shell path used to need a flag-walking test for; the second copy is gone, so the check
+  // now runs against the object the worker is actually configured with.
+  const req = dspRequestFor({
     'tts.url': 'http://tts.example:8080', 'tts.rate': 1.15, 'tts.semitones': 6,
     'tts.timing': 1, 'tts.vibrato': 12, 'tts.rasp': 0.02, 'tts.boostDb': 7, 'audio.peak': 0.9,
   })
-  for (const [flag, value] of [['--url', 'http://tts.example:8080'], ['--rate', '1.15'],
-    ['--semitones', '6'], ['--vibrato', '12'], ['--rasp', '0.02'], ['--boost-db', '7'], ['--peak', '0.9']]) {
-    const i = args.indexOf(flag)
-    assert.ok(i >= 0, `${flag} missing from the shell arguments`)
-    assert.equal(args[i + 1], value, `${flag} did not carry the configured value`)
+  for (const [key, value] of [['url', 'http://tts.example:8080'], ['rate', 1.15],
+    ['semitones', 6], ['vibrato', 12], ['rasp', 0.02], ['boost_db', 7], ['peak', 0.9]]) {
+    assert.ok(key in req, `${key} missing from the worker request`)
+    assert.equal(req[key], value, `${key} did not carry the configured value`)
   }
 })
 

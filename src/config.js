@@ -45,8 +45,9 @@ export const DEFAULTS = {
   // donald = synthesize and play; synth-only = synthesize only (--no-play, same
   // cost minus the speaker, for latency runs); none = do not touch the board at
   // all, which is how the model and the splitter get measured without audio.
-  // donald     = run_donald.sh does synth+push+play itself: one process and four
-  //              un-reused SSH round trips per sentence; measured 8.1 s to first audio.
+  // (donald     = run_donald.sh did synth+push+play itself: one process, four un-reused
+  //              SSH round trips, 8.1 s to first audio. Removed with the python chain it
+  //              ran; an env that still says `donald` maps to `board` with a warning.)
   // board      = synthesise here, then push and play over the multiplexed pool
   //              (three fewer round trips, first audio timed at play start).
   // synth-only = synthesise, stay silent (same cost profile minus the speaker).
@@ -54,8 +55,8 @@ export const DEFAULTS = {
   //              measured without audio in the loop.
   // `board` is the default now: synthesise once here, push a single clip, play on the
   // board. Measured first audio 8091 ms -> 943 ms P50 across three regression runs
-  // (~30 turns) with no fallback triggered. `donald` still works and stays the explicit
-  // opt-out for comparing the two paths.
+  // (~30 turns). It is now the only path there is, not merely the fastest one: the voice is
+  // node code in this repo, so there is no second implementation left to fall back to.
   'tts.mode': { env: 'DUCK_TTS_MODE', def: 'board' },
   // Speech synthesis is the HTTP service, and there is no local engine behind it. The
   // worker asks it for every sentence; if the service is down the sentence fails and says

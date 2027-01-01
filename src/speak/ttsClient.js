@@ -1,8 +1,8 @@
 import { parseWav } from '../audio/wav.js'
 
 /**
- * Synthesis over HTTP -- a port of speak/scripts/http_tts.py. The service is
- * `tts.byte.art:8080`, one mixed zh/en model, no voice selection.
+ * Synthesis over HTTP -- a port of speak/scripts/http_tts.py. One mixed zh/en model
+ * behind `tts.url` (an installation fact, so not written here), no voice selection.
  *
  * The one thing here that is a contract and not a preference:
  *

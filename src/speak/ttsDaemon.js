@@ -323,6 +323,35 @@ export class TtsDaemon {
 }
 
 /**
+ * The voice recipe, from config, as the worker receives it.
+ *
+ * One function instead of an inline literal because the invariant it carries has bitten
+ * twice: every knob that exists in config must reach the synthesis path, or the duck's voice
+ * quietly depends on which code path happened to run the sentence. The old shell path had
+ * `dspArgsFor` for the same reason and a test that walked the flags; that test now walks this
+ * object, so "added a clarity knob to config" cannot land as "only one caller sends it".
+ *
+ * `url` is sent per request as well as in the worker's environment on purpose: the env is
+ * what the start-up health probe uses, the field is what lets one running worker be pointed
+ * at a different service, and the log line then says which service answered.
+ */
+export function dspRequestFor(values) {
+  return {
+    url: String(values['tts.url'] ?? ''),
+    rate: Number(values['tts.rate'] ?? 1),
+    semitones: Number(values['tts.semitones'] ?? 7),
+    timing: Number(values['tts.timing'] ?? 1),
+    vibrato: Number(values['tts.vibrato'] ?? 20),
+    rasp: Number(values['tts.rasp'] ?? 0.012),
+    boost_db: Number(values['tts.boostDb'] ?? 5),
+    peak: Number(values['audio.peak'] ?? 0.95),
+    // Only present when configured: the worker's own default is the bare binary name, and
+    // sending an empty string would put '' in front of rubberband as the program to run.
+    ...(String(values['tts.rubberband'] || '') ? { rubberband: String(values['tts.rubberband']) } : {}),
+  }
+}
+
+/**
  * Build the worker from effective config, or return null when the resident path is
  * not wanted or not possible. Lives here so the CLI, the latency harness and the voice
  * loop cannot each construct it slightly differently -- that is how a benchmark ends up
@@ -345,24 +374,7 @@ export function makeTtsDaemon(cfg, { board } = {}) {
     url: String(values['tts.url'] ?? ''),
     log,
     timeoutMs: Math.round(Number(values['tts.daemonTimeout'] ?? 25) * 1000),
-    request: {
-      // The synthesis service and the recipe that keeps the voice intelligible. `url` is
-      // sent per request rather than only as the worker's env so one process can be
-      // pointed at a different service without restarting it (and so the log line shows
-      // which service answered).
-      url: String(values['tts.url'] ?? ''),
-      rate: Number(values['tts.rate'] ?? 1),
-      semitones: Number(values['tts.semitones'] ?? 7),
-      timing: Number(values['tts.timing'] ?? 1),
-      vibrato: Number(values['tts.vibrato'] ?? 20),
-      rasp: Number(values['tts.rasp'] ?? 0.012),
-      boost_db: Number(values['tts.boostDb'] ?? 5),
-      peak: Number(values['audio.peak'] ?? 0.95),
-      // Which pitch-shifter binary the worker shells out to. A knob rather than a
-      // constant because the sandbox, the laptop and the board do not necessarily agree on where
-      // it lives, and the failure is a silent mute rather than a message.
-      ...(String(values['tts.rubberband'] || '') ? { rubberband: String(values['tts.rubberband']) } : {}),
-    },
+    request: dspRequestFor(values),
     // The board path is the only one that times synthesis separately; the shell path
     // re-synthesises through its own script regardless of what we have warm here.
     warm: String(values['tts.mode'] || '').toLowerCase() === 'board',

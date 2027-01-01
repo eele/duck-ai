@@ -15,9 +15,58 @@
  * ago, which reads as a laggy camera rather than as the bug it is.
  */
 import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 const SOI = Buffer.from([0xff, 0xd8])
 const EOI = Buffer.from([0xff, 0xd9])
+
+/**
+ * Standalone ffmpeg binaries left behind by `pip install imageio-ffmpeg`, found by looking at
+ * the directories rather than by asking python, which this program no longer has. Bounded and
+ * cheap: a few known roots, one directory level, names that start with `ffmpeg-`.
+ *
+ * @returns {string[]} existing candidates, most recent python version first
+ */
+export function bundledFfmpegPaths() {
+  const home = os.homedir()
+  const roots = [
+    path.join(home, '.local', 'lib'),
+    '/usr/lib/python3',
+    '/usr/local/lib/python3',
+    ...(process.env.DUCK_PY_SITE ? process.env.DUCK_PY_SITE.split(path.delimiter).filter(Boolean) : []),
+  ]
+  const found = []
+  for (const root of roots) {
+    let versions = []
+    try {
+      versions = fs.readdirSync(root).filter((n) => /^python3(\.\d+)?$/.test(n))
+    } catch {
+      continue // that root does not exist on this machine
+    }
+    // Newest interpreter first: it is the one a `pip install --user` would have written to.
+    versions.sort().reverse()
+    for (const v of versions) {
+      const dir = path.join(root, v, 'site-packages', 'imageio_ffmpeg', 'binaries')
+      let names = []
+      try {
+        names = fs.readdirSync(dir).filter((n) => n.startsWith('ffmpeg-'))
+      } catch {
+        continue
+      }
+      for (const n of names.sort().reverse()) {
+        const full = path.join(dir, n)
+        try {
+          if (fs.statSync(full).isFile()) found.push(full)
+        } catch {
+          /* unreadable entry; there may be another candidate */
+        }
+      }
+    }
+  }
+  return found
+}
 
 /**
  * Locate a usable ffmpeg. Order matters: explicit config, then PATH, then the pip
@@ -38,16 +87,20 @@ export function findFfmpeg(opts = {}) {
     }
   }
   const candidates = []
-  if (opts.ffmpegPath) candidates.push({ how: 'config', run: () => tryRun(opts.ffmpegPath, ['-version']) })
-  candidates.push({ how: 'PATH', run: () => tryRun('ffmpeg', ['-version']) })
-  // There used to be a third candidate here: ask python's imageio_ffmpeg where its bundled
-  // binary lives. It is gone because the product no longer has a python interpreter to ask,
-  // and asking was only ever a way to find a binary that PATH would have found anyway.
+  if (opts.ffmpegPath) candidates.push({ path: opts.ffmpegPath, how: 'config', run: () => tryRun(opts.ffmpegPath, ['-version']) })
+  candidates.push({ path: whichOrSelf('ffmpeg'), how: 'PATH', run: () => tryRun('ffmpeg', ['-version']) })
+  // A pip-installed imageio-ffmpeg leaves a standalone ffmpeg binary in site-packages, and on
+  // the machines this project runs on that is often the ONLY ffmpeg there is (there was no
+  // system one when the camera path was built). duck-ai no longer has a python interpreter to
+  // ask for its path, so the directory is globbed instead: this is a search for an executable,
+  // not a python dependency, and the binary is run directly.
+  for (const p of bundledFfmpegPaths()) {
+    candidates.push({ path: p, how: 'site-packages', run: () => tryRun(p, ['-version']) })
+  }
   for (const c of candidates) {
-    if (c.run()) {
-      const path = c.how === 'PATH' ? whichOrSelf('ffmpeg') : c.how === 'config' ? opts.ffmpegPath : ''
-      if (path) return { path, how: c.how }
-    }
+    // Every candidate is EXECUTED, not stat'd: a path left behind by an uninstalled venv looks
+    // present and fails in a much more confusing place.
+    if (c.path && c.run()) return { path: c.path, how: c.how }
   }
   return null
 }
