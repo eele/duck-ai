@@ -156,3 +156,17 @@ test('the heartbeat distinguishes "no earbud node" from "node here, cannot measu
   assert.match(String(st.reason), /digital_zero/, 'the router reason travels with the state')
   assert.match(String(st.hint), /数字零|profile/)
 })
+
+test('the beat line cannot be misread as a contradiction', async () => {
+  // `inputs=1 nodes=[]` was printed while the built-in mic was online: the first number counts
+  // every input node, the second listed only the earbud ones. Two numbers with names that invite
+  // reading them as the same quantity is how a correct log looks like a bug.
+  const h = harness({ nodes: ['alsa_input.platform-sound-aic3104.stereo-fallback'], beatS: 1, waitS: 5 })
+  await h.w.run()
+  const beats = beatsOf(h)
+  assert.ok(beats.length >= 1, 'it printed')
+  const beat = beats[0][1]
+  assert.equal(beat.inputs, 1, 'every input node, including the built-in mic')
+  assert.deepEqual(beat.headset_nodes, [], 'under its own name: earbud nodes only')
+  assert.equal(beat.nodes, undefined, 'the ambiguous name is gone, not kept as an alias')
+})

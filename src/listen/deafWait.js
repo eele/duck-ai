@@ -101,7 +101,10 @@ export function startDeafWait(deps) {
       waited_s: elapsedS(),
       state: s.state,
       inputs: nodes().length,
-      nodes: s.detail,
+      // `inputs` counts every input node (the built-in mic is one, always); this one lists only
+      // the earbud ones, which is the question being waited on. Called `nodes` until a beat read
+      // `inputs=1 nodes=[]` and looked like a contradiction.
+      headset_nodes: s.detail,
       onboard_gate: gate ? 'muted by this session' : 'not gated',
       reason: s.reason,
       bounded: !infinite,
