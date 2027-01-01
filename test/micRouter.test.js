@@ -11,7 +11,7 @@ if (process.env.WATCH_DEBUG) {
 }
 import { gateOnboardMic, ensureOnboardUnmuted } from '../src/audio/mic.js'
 
-const BT_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0'
+const BT_NODE = 'bluez_input.02_11_22_33_44_55.0'
 const ONBOARD_NODE = 'alsa_input.platform-aic3104_analog.stereo-fallback'
 
 /** s16le mono PCM at a given sine amplitude: amplitude 6000 ≈ rms 4200. */
@@ -621,8 +621,8 @@ test('exclusive sessions mute the onboard source and put it back', async () => {
 // by `grep -m1` (oldest index wins = the leftover of the dead transport), the refusal we owed
 // that old node was still being honoured, and the keepalive was "already running" against a
 // SCO link that had died with the previous connection.
-const STALE_NODE = 'bluez_input.A0_9D_22_62_0D_DD.headset-head-unit-msbc' // older, profile-named
-const FRESH_NODE = 'bluez_input.A0_9D_22_62_0D_DD.0' // re-created by the reconnect, bare name
+const STALE_NODE = 'bluez_input.02_11_22_33_44_55.headset-head-unit-msbc' // older, profile-named
+const FRESH_NODE = 'bluez_input.02_11_22_33_44_55.0' // re-created by the reconnect, bare name
 const ZEROS = Buffer.alloc(2 * 16000 * 2)
 
 test('when the picked bluez node is digital zero, the OTHER bluez nodes get asked before the headset is accused', async () => {
@@ -748,8 +748,8 @@ test('which bluez node to listen through is a decision, not a grep flag', async 
   assert.ok(!BT_SOURCE_QUERY.includes('-m1'), 'no head/grep -m1 on the headset source query')
   assert.ok(/print \$1/.test(BT_SOURCE_QUERY), 'the pactl index must reach the JS side')
 
-  const A = 'bluez_input.A0_9D_22_62_0D_DD.0'
-  const B = 'bluez_input.A0_9D_22_62_0D_DD.headset-head-unit-msbc'
+  const A = 'bluez_input.02_11_22_33_44_55.0'
+  const B = 'bluez_input.02_11_22_33_44_55.headset-head-unit-msbc'
   assert.equal(pickBluezSource([`9\t${A}`, `5\t${B}`]).src, B, 'a name that says headset-mic-unit beats a bare one')
   assert.equal(pickBluezSource([`5\t${A}`, `9\t${A}`]).index, 9, 'a tie goes to the newest node')
   assert.equal(pickBluezSource(['9\tbluez_input.x.monitor']).src, '', 'a monitor is not a microphone')

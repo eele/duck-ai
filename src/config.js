@@ -114,6 +114,12 @@ export const DEFAULTS = {
   // the script's (asr/scripts/bt_ensure.sh): explicit headset input gets the full three
   // rounds, `auto` gets one because it also means "fall back to the board mic".
   'listen.btEnsure': { env: 'DUCK_BT_ENSURE', def: true },
+  // Which earphones this duck owns. A hardware fact, so it has no default and does not live in
+  // a script: bt_ensure.sh used to contain the address, which is how "the repository describes
+  // the protocol" quietly turns into "the repository describes one person's duck". Read from
+  // .env and handed to the script through the environment (src/transport/childEnv.js) -- a
+  // config value that is never exported is invisible to every script we spawn.
+  'headset.mac': { env: 'DUCK_BT_MAC', def: '' },
   'listen.btRounds': { env: 'DUCK_BT_ROUNDS', def: 3 },
   'listen.btEach': { env: 'DUCK_BT_EACH', def: 12 },
   'listen.btScript': { env: 'DUCK_BT_ENSURE_SCRIPT', def: '' },

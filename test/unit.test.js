@@ -272,7 +272,7 @@ const micBoard = (table) => ({
 })
 
 test('headset mic wins over the onboard mic', async () => {
-  const r = await detectMic(micBoard({ bluez: 'bluez_input.A0_9D_22_62_0D_DD.analog-stereo', onboard: 'alsa_analog-stereo' }))
+  const r = await detectMic(micBoard({ bluez: 'bluez_input.02_11_22_33_44_55.analog-stereo', onboard: 'alsa_analog-stereo' }))
   assert.equal(r.mic, 'airpods')
 })
 

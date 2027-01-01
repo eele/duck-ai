@@ -323,6 +323,7 @@ async function main(argv) {
             ).script,
             rounds: btPlan.rounds,
             each: btPlan.each,
+            values: cfg.values,
             log,
             onLine: (l) => process.stdout.write(`   ${l}\n`),
           })

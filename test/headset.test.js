@@ -10,12 +10,27 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ensureHeadset, findBtEnsureScript, planBtEnsure } from '../src/audio/headset.js'
+import { ensureHeadset, findBtEnsureScript, planBtEnsure, btBudgetMs } from '../src/audio/headset.js'
 import { Keepalive } from '../src/listen/audioSource.js'
 import { findScript } from '../src/transport/scripts.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
+
+// ---- how long the connect sequence is allowed to take -----------------------------------
+{
+  // Measured on the real board, 2026-12-31: one round with each=12 against an AirPods that is
+  // not answering took ~46 s. The formula in use until then allowed 15 s per round, so the run
+  // was killed at 135 s -- and what got cut was the last round plus the script's ranked advice
+  // ("a phone is holding it / it fell asleep / the pairing is gone"), the only part a person can
+  // act on. A timeout that fires before the diagnosis is worse than no timeout at all.
+  const measuredRoundMs = 46_000
+  const budget = btBudgetMs(3, 12)
+  assert.ok(budget >= 3 * measuredRoundMs, `budget ${budget}ms must cover 3 measured rounds (${3 * measuredRoundMs}ms)`)
+  assert.ok(btBudgetMs(1, 8) < btBudgetMs(3, 12), 'more retries, more budget')
+  // ...and it must stay bounded: someone is standing in front of the duck waiting to be heard.
+  assert.ok(budget <= 5 * 60_000, `budget ${budget}ms is too long to leave someone standing there`)
+}
 
 // ---- when do we attempt a connect at all -----------------------------------------------
 {

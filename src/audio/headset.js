@@ -22,6 +22,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { findScript } from '../transport/scripts.js'
+import { childEnv } from '../transport/childEnv.js'
 
 /**
  * Locate bt_ensure.sh. `pkgDir` stays in the signature because callers pass it, and is
@@ -59,6 +60,31 @@ export function planBtEnsure(input, values) {
 }
 
 /**
+ * Per-round cost the script pays on top of the `each` wait, in ms.
+ *
+ * Measured 2026-12-31 with rounds=3 each=12: a round against an unreachable headset took ~46 s,
+ * not the 15 s the old formula (`rounds * (each + 3) + 90`) allowed. The gap is not the wait:
+ * it is `bluetoothctl --timeout 15 connect` plus about six SSH round trips per round (probe,
+ * paired?, connect, profile switch, node list, state), each paying connection and command time.
+ * The guard that trips first turns "the buds are asleep, here is what to do" into "连接尝试超时,
+ * 已中止" -- and the actionable diagnosis is exactly what the run was for.
+ */
+export const BT_ROUND_SLACK_MS = 40_000
+
+/**
+ * The wall-clock budget for a connect sequence: the retries the person asked for, the per-round
+ * overhead above, and a margin, so that a *hung ssh session* is what trips the guard and not a
+ * retry that was about to succeed.
+ *
+ * @param {number} rounds
+ * @param {number} each seconds waited per round
+ * @returns {number} milliseconds
+ */
+export function btBudgetMs(rounds, each) {
+  return rounds * (each * 1000 + BT_ROUND_SLACK_MS) + 30_000
+}
+
+/**
  * Run the connect sequence. Never throws: a missing script, a non-zero exit and a timeout
  * all come back as {ok:false, note}, because the caller has a fallback path (the onboard
  * mic) or a message to show, and neither is an exception.
@@ -67,20 +93,21 @@ export function planBtEnsure(input, values) {
  *          timeoutSec?: number, onLine?: (line: string) => void}} opts
  */
 export async function ensureHeadset(opts) {
-  const { script, rounds = 3, each = 12, log, env = {}, timeoutSec = 0, onLine } = opts
+  const { script, rounds = 3, each = 12, log, values, env, timeoutSec = 0, onLine } = opts
   if (!script || !existsSync(script)) {
     return { ok: false, code: -1, out: '', note: '找不到 bt_ensure.sh（设 DUCK_BT_ENSURE 或检查包目录）' }
   }
-  const budget = timeoutSec > 0 ? timeoutSec * 1000
-    // The script's own worst case is rounds*(each+3)+connect timeouts; add a margin so a
-    // hung ssh session -- not the retries -- is what trips the guard.
-    : (rounds * (each + 3) + 90) * 1000
+  const budget = timeoutSec > 0 ? timeoutSec * 1000 : btBudgetMs(rounds, each)
   log?.info?.('bt.ensure.begin', { script, rounds, each, budget_ms: budget })
   const out = []
   const started = Date.now()
   return await new Promise((resolve) => {
     const child = spawn('bash', [script, String(rounds), String(each)], {
-      env: { ...process.env, ...env },
+      // The helper needs the board address, the SSH password helper and the headset MAC, and
+      // all three are config values: `.env` fills an object, a spawned script reads the
+      // environment, so without this mapping the script legitimately reports "no MAC" while
+      // the MAC sits in .env. Hence `values` rather than an env bag at the call site.
+      env: env ?? childEnv(values ?? {}),
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let timer = null

@@ -382,8 +382,19 @@ invisible any more:
 
 ## Configuration
 
-Precedence: process env > `.env` > `~/.config/duck-ai/config.json` > defaults.
-All keys and their env names are listed in [`.env.example`](.env.example).
+Precedence: process env > `DUCK_ENV_FILE` > `duck-ai/.env` > `~/.config/duck/duck.env` >
+defaults. All keys and their env names are listed in [`.env.example`](.env.example). Nothing is
+found by probing parent directories: where an operator keeps their secrets is an installation
+fact, and encoding it in source meant this program could only run next to one particular folder.
+
+**A key in `.env` is not automatically visible to the scripts we start.** `.env` is parsed into a
+config object; `scripts/bt_ensure.sh` and the SSH library read the *environment*. The bridge is
+`src/transport/childEnv.js` -- one mapping, used by every spawn site -- and a key that is missing
+from it produces the worst kind of symptom: the value is in the file, and the program says it is
+not set. That is how `start airpods` reported "no headset MAC address" on a machine where
+`DUCK_BT_MAC` had been in `.env` for days, and `test/childEnv.test.js` is written so the two
+directions of that mistake are mechanical failures, not discoveries: every variable a shipped
+shell script reads must be supplied, and every variable supplied must be read by something.
 
 The knobs that matter most:
 
@@ -394,12 +405,12 @@ The knobs that matter most:
 - `DUCK_SERVO_ENABLED` (`0`) - stays off until the operator confirms the battery
   swap; head movement is not enabled by any code path by default.
 - `DUCK_LOG_LEVEL` (`info`) - `debug` adds per-command SSH timings.
-- `DUCK_TTS_RESIDENT` (`true`) - keep the Donald DSP chain and its numpy warm-up loaded
-  between sentences: 1063 ms -> 113-276 ms per sentence. It is not a different voice: the
-  worker calls donald.py's and gain.py's own `main()`, and the same dry wav through both
-  paths gives byte-identical output. If the worker will not start, every sentence falls back
-  to `run_donald.sh` and after three failed starts the resident path switches itself off.
-  Synthesis itself is one HTTP round trip either way, so the worker no longer holds a model.
+- `DUCK_TTS_RESIDENT` (`true`) - keep the Donald DSP worker (pitch, formants, vibrato, gain,
+  all Node now) alive between sentences: 1063 ms -> 113-276 ms per sentence, because the cost
+  being saved is process startup, not synthesis. Synthesis itself is one HTTP round trip either
+  way and nothing here holds a voice model.
+- `DUCK_BT_MAC` - which earphones this duck owns. Hardware, so no default; `scripts/bt_ensure.sh`
+  asks for it instead of containing it.
 - `DUCK_TTS_URL` - the speech service, and the **only**
   speech engine. There is no local model behind it: unreachable service = every sentence
   fails with the service's own error, and `doctor` reports FAIL rather than WARN, because

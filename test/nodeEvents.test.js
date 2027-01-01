@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { splitArrays, isInputNodeName, objectName, shortName, InputNodeWatcher, PW_DUMP_MONITOR } from '../src/listen/nodeEvents.js'
 
-const BT = 'bluez_input.A0_9D_22_62_0D_DD.headset-head-unit-msbc'
+const BT = 'bluez_input.02_11_22_33_44_55.headset-head-unit-msbc'
 const ALC = 'alsa_input.platform-sound-aic3104.stereo-fallback'
 
 function collector() {
@@ -149,14 +149,16 @@ test('a burst is coalesced, one death restarts the channel, and the MAC never re
   // routine traffic. Only repeated failures count as a dead channel (next test).
   assert.equal(closed, 0, 'a single restart must not be reported as a dead channel')
   assert.ok(!events.some(([, ev]) => ev === 'mic.events.closed'), 'and it must not be logged as one')
-  assert.ok(!JSON.stringify(events).includes('A0_9D_12_34_62_0D_DD'), 'even the restart chatter carries no MAC')
+  assert.ok(!JSON.stringify(events).includes('02_11_22_33_44_55'), 'even the restart chatter carries no MAC')
 
   // The headset MAC is an installation fact. Logs get the kind of node, not the address.
   const masked = shortName(BT)
-  assert.ok(!masked.includes('62_0D_DD'), masked)
-  assert.ok(masked.startsWith('bluez_input.A0_9D'), masked)
+  // 02:11:22:33:44:55 is a locally-administered address (see test/secrets.test.js): no real
+  // hardware owns it, and the tail below is the part masking has to hide.
+  assert.ok(!masked.includes('44_55'), masked)
+  assert.ok(masked.startsWith('bluez_input.02_11'), masked)
   assert.ok(masked.includes('headset-head-unit'), 'what the node IS must survive the masking')
-  assert.ok(!JSON.stringify(events).includes('62_0D_DD'), 'no log line may carry the full address')
+  assert.ok(!JSON.stringify(events).includes('44_55'), 'no log line may carry the full address')
   assert.ok(PW_DUMP_MONITOR.includes('XDG_RUNTIME_DIR'), 'a plain SSH session has no pipe socket without it')
 })
 

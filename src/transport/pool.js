@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { childEnv } from './childEnv.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const SSH_SH = path.join(HERE, 'ssh.sh')
@@ -26,21 +27,9 @@ export class Board {
     this.maxConcurrent = 2
     this.active = 0
     this.queue = []
-    this.env = {
-      ...process.env,
-      DUCK_HOST: String(values['board.host']),
-      DUCK_USER: String(values['board.user']),
-      DUCK_SSH_PORT: String(values['board.port']),
-      DUCK_SSH_MUX: values['transport.mux'] ? '1' : '0',
-      DUCK_CM_TTL: String(values['transport.cmTtl']),
-      DUCKVOL: String(values['audio.volume']),
-    }
-    if (values['board.askpass']) this.env.DUCK_ASKPASS = String(values['board.askpass'])
-    // The bundled askpass helper prints this variable instead of containing a password, which
-    // is the only reason the helper can live in a git repository. Set here rather than left to
-    // the ambient environment because a child of a test runner or a cron job inherits whatever
-    // happens to be exported, and "ssh asked for a password" is a miserable thing to debug.
-    if (values['board.sudoPassword']) this.env.DUCK_SUDO_PASSWORD = String(values['board.sudoPassword'])
+    // One mapping for every process this program starts -- see childEnv.js for why a mapping
+    // has to exist at all (`.env` lands in an object; scripts read the environment).
+    this.env = childEnv(values)
   }
 
   _wait(slot) {

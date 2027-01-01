@@ -140,7 +140,36 @@ test('installation facts -- addresses, hostnames, credentials -- are not in trac
       }
     })
   }
-  assert.deepEqual(hits, [], 'put it in ../duck-archive/env/duck.env and read it from config (see ../duck-archive/ENVIRONMENT.md)')
+  assert.deepEqual(hits, [], 'put it in duck-ai/.env (gitignored) or DUCK_ENV_FILE, and read it from config')
+})
+
+test('a real device address is not in the repository either', () => {
+  // A MAC is not a secret in the way a password is, and that is exactly why it ends up in
+  // fixtures: "what could anyone do with it". Two answers. (1) It identifies one person's
+  // hardware, so a repository that is supposed to describe the protocol stops describing the
+  // protocol -- which is the reason bt_ensure.sh's hardcoded address moved to DUCK_BT_MAC.
+  // (2) It is a stable identifier for cross-device tracking. Either way it buys the code
+  // nothing, so tests use locally-administered addresses (first octet & 0x02), which no
+  // manufacturer ever assigned: 02:11:22:33:44:55 reads as fake because it IS fake.
+  //
+  // The negative lookarounds keep DTLS fingerprints out of this: those are colon-separated
+  // hex too, 32 octets of them, and test/fixtures/mediad-offer.sdp needs to stay real-ish.
+  const MAC = /(?<![0-9A-Fa-f::])([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])/g
+  const files = trackedFiles()
+  if (!files.length) return this?.skip?.()
+  const hits = []
+  for (const f of files) {
+    if (f === SELF) continue
+    let body
+    try { body = readFileSync(join(REPO, f), 'utf8') } catch { continue }
+    body.split('\n').forEach((line, i) => {
+      for (const m of line.matchAll(MAC)) {
+        const first = parseInt(m[0].slice(0, 2), 16)
+        if ((first & 0x02) === 0) hits.push(`${f}:${i + 1}: a hardware address -- ${m[0]} (use 02:...)`)
+      }
+    })
+  }
+  assert.deepEqual(hits, [], 'a MAC that some hardware actually owns does not belong in a pushed repo')
 })
 
 test('the board login name is not defaulted into the code either', () => {
