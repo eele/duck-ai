@@ -10,8 +10,8 @@
 import path from 'node:path'
 import { detectMic } from '../audio/mic.js'
 import { findBtEnsureScript } from '../audio/headset.js'
-import { findAsrHelper, findAsrScript } from '../listen/asr.js'
-import { findVadWorker } from '../listen/vadWorker.js'
+import { findScript } from '../transport/scripts.js'
+import { findVadWorker, defaultModelDir, vadModelPresent } from '../listen/vadWorker.js'
 import { rubberbandVersion } from '../speak/dsp.js'
 import { findWorker } from '../speak/ttsDaemon.js'
 import { ARROW } from '../log.js'
@@ -66,7 +66,7 @@ export async function runDoctor(board, camera, cfg, log) {
   // A missing script is not fatal -- an already-connected headset still works -- but then a
   // dropped link means opening a shell and finding the script by hand, and learning that at
   // the moment you need it is exactly what doctor is for.
-  const bt = findBtEnsureScript(v['transport.pkgDir'], String(v['listen.btScript'] || ''))
+  const bt = findBtEnsureScript('', String(v['listen.btScript'] || ''))
   push(
     'mic.bt_ensure',
     v['listen.btEnsure'] === false ? WARN : bt.script ? OK : WARN,
@@ -75,7 +75,7 @@ export async function runDoctor(board, camera, cfg, log) {
       : bt.script || `未找到 bt_ensure.sh${bt.override ? `（指定路径 ${bt.override} 不存在）` : ''}`,
     bt.script || v['listen.btEnsure'] === false
       ? undefined
-      : { hint: '耳机掉线时 start 不会自动重连：设 DUCK_PKG_DIR（或 DUCK_BT_ENSURE_SCRIPT 直指脚本）' },
+      : { hint: 'start will not reconnect a dropped headset: bt_ensure.sh is missing from scripts/ (or point listen.btScript / DUCK_BT_ENSURE_SCRIPT at a copy)' },
   )
 
   // 3. SCO keepalive: without it the headset upstream goes silent after 2-3s.
@@ -89,7 +89,7 @@ export async function runDoctor(board, camera, cfg, log) {
   const kaOn = /bt_keepalive|PIDFILE_PRESENT/.test(ka.text)
   // "not running" and "cannot be started" are different problems: the first is fixed by
   // `start airpods` (which pushes the script and starts it), the second needs a package path.
-  const kaLocal = kaOn ? { script: 'x' } : findAsrHelper(String(v['asr.keepalivePath'] || '/tmp/bt_keepalive.sh').split('/').pop(), v['transport.pkgDir'])
+  const kaLocal = kaOn ? { script: 'x' } : findScript(String(v['asr.keepalivePath'] || '/tmp/bt_keepalive.sh').split('/').pop())
   push(
     'audio.keepalive',
     kaOn ? OK : kaLocal.script ? WARN : FAIL,
@@ -97,8 +97,8 @@ export async function runDoctor(board, camera, cfg, log) {
       ? 'running'
       : kaLocal.script
         ? `未运行，但板上也没有脚本且包里有副本 -> start 会自动推送并启动（${kaLocal.script}）`
-        : 'not running and bt_keepalive.sh is not in the package (headset mic will deliver zeros)',
-    kaOn || kaLocal.script ? undefined : { hint: '设 DUCK_PKG_DIR 或 DUCK_KEEPALIVE_SCRIPT' },
+        : 'not running and bt_keepalive.sh is not in scripts/ (the headset mic will deliver zeros)',
+    kaOn || kaLocal.script ? undefined : { hint: 'bt_keepalive.sh belongs in scripts/ (or set asr.keepaliveScript / DUCK_KEEPALIVE_SCRIPT)' },
   )
 
   // 4. playback sink: the node id changes across wireplumber restarts, so we read
@@ -134,16 +134,18 @@ export async function runDoctor(board, camera, cfg, log) {
   // config will use them. A hardcoded WARN that outlives the milestone it describes
   // trains everyone to ignore the line -- this one said "not built yet (M1/M2)" long
   // after both workers were built and running.
-  const pkgDir = v['transport.pkgDir'] || process.env.DUCK_PKG_DIR || ''
-  let asrPath = null
+  // Both resident helpers are node files inside this repo: synthesis (the voice) and VAD (when
+  // a sentence ended). There is no recogniser worker to report any more -- recognition is an
+  // HTTP call, and its health is the `asr.api` line, not a file on disk.
+  let vadPath = null
   let ttsPath = null
-  try { asrPath = findAsrScript(pkgDir).script } catch { /* missing */ }
+  try { vadPath = findVadWorker().worker } catch { /* missing */ }
   try { ttsPath = findWorker(String(v['tts.worker'] || '')).worker } catch { /* missing */ }
   push(
     'workers',
-    asrPath && ttsPath ? OK : WARN,
-    `asr=${asrPath ? path.basename(asrPath) : 'missing'} tts=${ttsPath ? path.basename(ttsPath) : 'missing'} `
-    + `resident_tts=${v['tts.resident']} pkgDir=${pkgDir || 'unset (set DUCK_PKG_DIR)'}`,
+    vadPath && ttsPath ? OK : WARN,
+    `vad=${vadPath ? path.basename(vadPath) : 'missing'} tts=${ttsPath ? path.basename(ttsPath) : 'missing'} `
+    + `resident_tts=${v['tts.resident']} asr=${v['asr.api.url'] ? 'http' : 'NO URL'}`,
   )
 
   // 6a. the pitch shifter. Since the voice moved in-process, every sentence calls the
@@ -159,10 +161,17 @@ export async function runDoctor(board, camera, cfg, log) {
   // 6b. which recogniser answers, and whether it is reachable. The default backend is
   // a network service, so the failure an operator actually hits is "the duck stopped
   // answering" with nothing in the board's log. One GET on /health says which side died.
-  const vadName = (() => {
-    try { return findVadWorker(pkgDir).worker ? path.basename(findVadWorker(pkgDir).worker) : 'missing' } catch { return 'missing' }
-  })()
-  if (v['asr.backend'] === 'http') {
+  // The VAD is not decoration for this row: a healthy service and no sentence detector is a
+  // duck that hears a continuous hum and answers nothing, and the service's own /health cannot
+  // know that. So the model's presence is folded into this row's status, and the directory it
+  // was looked for in is printed -- "missing" without a path is the kind of warning that gets
+  // read as a mystery instead of fixed.
+  const vadFound = findVadWorker()
+  const vadDir = String(v['asr.modelDir'] || defaultModelDir())
+  const vadModelOk = vadModelPresent(vadDir)
+  const vadName = `${vadFound.worker ? path.basename(vadFound.worker) : 'worker-missing'}${
+    vadModelOk ? '' : ` vad-model-MISSING under ${vadDir}`}`
+  {
     let note = 'unreachable'
     let status = FAIL
     try {
@@ -176,9 +185,9 @@ export async function runDoctor(board, camera, cfg, log) {
     } catch (e) {
       note = `probe failed: ${String(e?.message ?? e).slice(0, 70)}`
     }
-    push('asr.backend', status, `http ${v['asr.api.url']} :: ${note} :: vad=${vadName} margin=${v['asr.api.prerollMs']}/${v['asr.api.tailMs']}ms barge_in=off(partial 停词需 asr.backend=local)`)
-  } else {
-    push('asr.backend', OK, `local (asr_live.py 双引擎) :: vad=${vadName}`)
+    // Either half dead means the duck cannot hear, so either half makes this row fail.
+    if (!vadFound.worker || !vadModelOk) status = FAIL
+    push('asr.http', status, `${v['asr.api.url']} :: ${note} :: vad=${vadName} margin=${v['asr.api.prerollMs']}/${v['asr.api.tailMs']}ms`)
   }
 
   // 6c. speech backend. There is deliberately no local engine behind this one, so an

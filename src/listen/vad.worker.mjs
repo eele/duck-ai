@@ -9,7 +9,7 @@
  *   {"ev":"seg","t0":...,"why":"flush"}      # leftovers flushed at EOF
  *   {"ev":"exit","frames":412,"bytes":131840,"segs":10}
  *
- * This is the node port of duck-archive/asr/scripts/vad_worker.py and speaks its
+ * This is the node port of the archive's asr/scripts/vad_worker.py and speaks its
  * protocol byte for byte, including the field names (`t0`, `min_silence`, not
  * `minSilence`) -- the reader of those names is src/listen/vadWorker.js, which was
  * written against the python worker and has no reason to change.
@@ -30,30 +30,19 @@ import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { pkgRoots } from '../transport/pkgroots.js'
 
 const SR = 16000
-void fileURLToPath // the import is kept only so this file can locate its own package root if a future default needs it
+const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 /**
- * Model root. Same rule as every other finder in this repo: go through pkgRoots(), which
- * is the single place that knows where the package scripts and models live (they moved
- * under duck-archive/ once, and a hand-rolled ".." fallback is how a module ends up with a
- * slightly different answer than its neighbours). ~/asr/models stays as a candidate because
- * that is where a manual install put it and the python worker looked there too.
+ * Where the model is. DUCK_ASR_DIR, then this repository's own models/ -- the same two rules
+ * as `defaultModelDir()` in vadWorker.js. It is spelled out twice because this file runs as a
+ * separate process and cannot import the parent's state; `test/vad.test.js` asserts that both
+ * spellings land on the same directory, which is what keeps a duplicated rule honest.
  */
 function defaultModelRoot() {
-  if (process.env.DUCK_ASR_DIR) return process.env.DUCK_ASR_DIR
-  const candidates = [
-    path.join(os.homedir(), 'asr', 'models'),
-    ...pkgRoots().map((r) => path.join(r, 'asr', 'models')),
-  ]
-  for (const p of candidates) {
-    try {
-      if (fs.statSync(path.join(p, 'vad', 'silero_vad.onnx')).isFile()) return p
-    } catch { /* not here */ }
-  }
-  return candidates[0]
+  if (String(process.env.DUCK_ASR_DIR ?? '').trim()) return String(process.env.DUCK_ASR_DIR).trim()
+  return path.resolve(HERE, '..', '..', 'models')
 }
 
 function parseArgs(argv) {

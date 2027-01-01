@@ -4,7 +4,7 @@
  *
  *   node latency/http_asr_run.mjs samples/airpods/air_test.wav [--truth f.json] [--realtime]
  *
- * Nothing here is a mock: the real vad_worker.py (Silero), the real capture buffer, the
+ * Nothing here is a mock: the real VAD worker (Silero, src/listen/vad.worker.mjs), the real capture buffer, the
  * real window planner, the real service. Which is the point -- the unit tests prove the
  * margins are in the payload, and only this proves a whole recording comes back as the
  * sentences that were spoken, with the ends attached.

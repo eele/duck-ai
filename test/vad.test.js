@@ -17,11 +17,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { VadWorker, findVadWorker, parseVadLine } from '../src/listen/vadWorker.js'
-import { pkgRoots } from '../src/transport/pkgroots.js'
+import { VadWorker, findVadWorker, parseVadLine, defaultModelDir } from '../src/listen/vadWorker.js'
+import { readWav } from '../src/audio/wav.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const PKG = path.resolve(HERE, '..')
 
 function firstExisting(list) {
   for (const p of list) {
@@ -30,16 +29,22 @@ function firstExisting(list) {
   return null
 }
 
-// The sample and the model both live in duck-archive, outside this repo. They are not
-// downloaded by `npm install`, so this test skips rather than fails on a fresh checkout --
-// but it must not silently vanish: the point of it is a number the CI box can produce too.
+// Both files this test needs are inside the repository: the 2.3 MB model is the one the
+// product loads at runtime, and the recording is a 1.7 MB test fixture. They used to live in
+// the archive, which meant the one test that pins "the duck knows where a sentence ends" was
+// skipped on any machine without a second checkout -- a capability test that quietly reports
+// nothing is worse than a failing one.
+//
+// The expected segments below are NOT produced here. They are the numbers the python worker
+// reported for these bytes, recorded before the node port existed; the test's whole purpose is
+// that the port agrees with an answer it could not have influenced.
 const SAMPLE = firstExisting([
   process.env.DUCK_VAD_SAMPLE,
-  ...pkgRoots(PKG).map((r) => path.join(r, 'asr', 'samples', 'human_take_1455.wav')),
+  path.join(HERE, 'fixtures', 'audio', 'human_take_1455.wav'),
 ].filter(Boolean))
 const MODEL = firstExisting([
+  path.join(defaultModelDir(), 'vad', 'silero_vad.onnx'),
   ...(process.env.DUCK_ASR_DIR ? [path.join(process.env.DUCK_ASR_DIR, 'vad', 'silero_vad.onnx')] : []),
-  ...pkgRoots(PKG).map((r) => path.join(r, 'asr', 'models', 'vad', 'silero_vad.onnx')),
 ].filter(Boolean))
 
 const ORACLE = [
@@ -51,11 +56,11 @@ const ORACLE = [
 /** PCM16LE frames of a wav, without a wav library: the samples are all 16k/mono/16-bit. */
 function pcmOf(wavPath) {
   try {
-    return execFileSync('python3', ['-c', `
-import sys, wave
-w = wave.open(sys.argv[1]); assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 16000, (w.getnchannels(), w.getsampwidth(), w.getframerate())
-sys.stdout.buffer.write(w.readframes(w.getnframes()))
-`, wavPath], { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'] })
+    const w = readWav(wavPath)
+    // Mono/16-bit is asserted inside readWav; the rate check is the one this test adds, because
+    // a 48 kHz fixture would make the VAD report segments 3x too short and still "work".
+    if (w.sampleRate !== 16000) throw new Error(`unexpected rate ${w.sampleRate}Hz`)
+    return Buffer.from(w.pcm.buffer, w.pcm.byteOffset, w.pcm.byteLength)
   } catch {
     return null
   }
@@ -71,7 +76,7 @@ test('parseVadLine reads the python protocol and shrugs at onnxruntime noise', (
 })
 
 test('the vad worker is found next to the code that spawns it', () => {
-  const found = findVadWorker(PKG)
+  const found = findVadWorker()
   assert.ok(found.worker, 'src/listen/vad.worker.mjs must be in this repo')
   assert.equal(path.basename(found.worker), 'vad.worker.mjs')
   assert.ok(fs.existsSync(found.worker))
@@ -80,12 +85,12 @@ test('the vad worker is found next to the code that spawns it', () => {
 test('the node vad worker cuts the same sentences as the python one did', async (t) => {
   if (!SAMPLE || !MODEL) return t.skip(`needs the capture and the model (sample=${SAMPLE ?? 'missing'} model=${MODEL ?? 'missing'})`)
   const pcm = pcmOf(SAMPLE)
-  assert.ok(pcm, 'python3 is the wav reader here; without it the fixture cannot be read')
+  assert.ok(pcm, `the fixture must be readable by the repo's own wav reader: ${SAMPLE}`)
 
   const segs = []
   const logs = []
   const worker = new VadWorker({
-    worker: findVadWorker(PKG).worker,
+    worker: findVadWorker().worker,
     modelDir: path.dirname(path.dirname(MODEL)),
     // The worker's own defaults are the python worker's defaults (0.20/0.25/15/100ms), and
     // the oracle was recorded with them. Production passes vad.threshold=0.5 and

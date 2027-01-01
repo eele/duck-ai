@@ -9,8 +9,10 @@
  * microphone's own behaviour is covered by the live `duck-ai listen` runs. It also
  * makes the measurement repeatable -- a person's timing varies, a file's does not.
  *
- * One ASR worker serves every turn. Spawning it per turn would reload 1.4 GB of
- * models and would report model loading as thinking time.
+ * One recogniser serves every turn. With the HTTP backend that is two things rather than
+ * one process: the VAD worker (which decides where a sentence ends) and the service behind
+ * it. Spawning the VAD worker per turn would report process startup and model load as
+ * thinking time, which is the same trap the old local engine had.
  *
  * Two numbers per turn, because they answer different questions:
  *   ttfa_final  sentence handed to us -> first sound (engine-internal definition)
@@ -26,7 +28,8 @@ import { Logger } from '../src/log.js'
 import { Board } from '../src/transport/pool.js'
 import { makeSpeaker } from '../src/speak/player.js'
 import { DuckBrain } from '../src/agent/brain.js'
-import { AsrWorker, findAsrScript } from '../src/listen/asr.js'
+import { makeAsr } from '../src/listen/factory.js'
+import { findVadWorker, vadModelPresent, defaultModelDir } from '../src/listen/vadWorker.js'
 import { replayWav, readWav } from '../src/listen/replay.js'
 import { VoiceLoop, percentile } from '../src/listen/loop.js'
 
@@ -37,8 +40,13 @@ const reportDir = reportIdx > -1 ? process.argv[reportIdx + 1] : path.join(proce
 // Candidate utterances: the auto-saved VAD cuts. Their filenames carry what the engine
 // heard, which is enough to eyeball a run without a separate transcript.
 function candidates() {
-  const dir = process.env.DUCK_TURNS_DIR ?? path.resolve(process.cwd(), '..', 'asr', 'samples', 'auto')
-  if (!fs.existsSync(dir)) throw new Error('no sample directory: ' + dir)
+  // Point this at a directory of short 16k mono utterances. The VAD-trimmed corpus this
+  // harness was built on lives in the project archive (asr/samples/auto, one file per
+  // utterance with the recognised text in the filename); set DUCK_TURNS_DIR to wherever you
+  // keep such recordings. Nothing is downloaded with the repository, so an empty default is
+  // reported as a missing directory rather than measured as zero turns.
+  const dir = process.env.DUCK_TURNS_DIR ?? path.resolve(process.cwd(), 'test', 'fixtures', 'audio')
+  if (!fs.existsSync(dir)) throw new Error('no sample directory: ' + dir + ' -- set DUCK_TURNS_DIR to a folder of short 16k mono wavs')
   const out = []
   for (const name of fs.readdirSync(dir).sort()) {
     if (!name.endsWith('.wav')) continue
@@ -76,9 +84,11 @@ const cfg = loadConfig({ quiet: true })
 const log = new Logger({ level: process.env.DUCK_LOG_LEVEL ?? 'warn' })
 const board = new Board({ values: cfg.values, log })
 
-const found = findAsrScript(cfg.values['transport.pkgDir'])
-if (!found.script) {
-  console.error('asr_live.py not found; set DUCK_PKG_DIR')
+// The two things this harness genuinely needs locally: the VAD worker (in the repo) and its
+// model (2 MB, in models/). Recognition itself is an HTTP call, so if `asr.api.url` is unset
+// the run below reports failed requests, which is a truthful result and not this script's bug.
+if (!findVadWorker().worker || !vadModelPresent(cfg.values['asr.modelDir'] || defaultModelDir())) {
+  console.error('need src/listen/vad.worker.mjs and vad/silero_vad.onnx in models/ (set DUCK_ASR_DIR elsewhere)')
   process.exit(4)
 }
 const picks = candidates()
@@ -90,14 +100,7 @@ console.log(`samples: ${picks.list.length} runs from ${picks.unique} recordings 
 
 const speaker = makeSpeaker(cfg, board, log)
 const brain = new DuckBrain({ values: cfg.values, log, speaker })
-const asr = new AsrWorker({
-  script: found.script,
-  python: String(cfg.values['asr.python']),
-  chunkMs: Number(cfg.values['asr.chunkMs']),
-  frameMs: Number(cfg.values['asr.frameMs']),
-  extraArgs: cfg.values['asr.extraArgs'],
-  log,
-})
+const asr = makeAsr({ cfg, log })
 const loop = new VoiceLoop({ asr, speaker, brain, log, aliases: cfg.values['steer.aliases'] })
 asr.start()
 

@@ -18,7 +18,7 @@ import { Logger } from '../src/log.js'
 import { Board } from '../src/transport/pool.js'
 import { MicRouter } from '../src/listen/micRouter.js'
 import { InputNodeWatcher } from '../src/listen/nodeEvents.js'
-import { Capture, resolveSource } from '../src/listen/asr.js'
+import { Capture, resolveSource } from '../src/listen/audioSource.js'
 
 const secs = Math.max(3, Number(process.argv[2]) || 12)
 const churn = process.argv.includes('--churn')

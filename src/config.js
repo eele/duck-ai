@@ -94,19 +94,19 @@ export const DEFAULTS = {
   'audio.peak': { env: 'DUCK_AUDIO_PEAK', def: 0.95, kind: 'float' },
   'transport.playTimeout': { env: 'DUCK_PLAY_TIMEOUT', def: 60, kind: 'float' },
 
-  // Listening. The models live in the sandbox; the board only ever captures.
-  'asr.chunkMs': { env: 'DUCK_ASR_CHUNK', def: 160, kind: 'int' },
-  'asr.frameMs': { env: 'DUCK_ASR_FRAME_MS', def: 60, kind: 'int' },
+  // Listening. The board only ever captures; recognition happens in a service over HTTP, so
+  // the only model this program touches is the 2 MB voice-activity detector that decides where
+  // a sentence ends (the service is stateless per request and is never told about time).
+  //
+  // Removed with the local pipeline: asr.chunkMs, asr.frameMs, asr.python, asr.extraArgs,
+  // asr.lang, asr.refine, asr.backend. A key that configures a program no longer started is not
+  // a setting, it is a way for an operator to change nothing and believe they changed something.
   'asr.latencyMs': { env: 'DUCK_ASR_LATENCY', def: 160, kind: 'int' },
-  'asr.python': { env: 'DUCK_ASR_PYTHON', def: 'python3' },
-  // Interpreter for the one worker that is still python (the local dual-engine recogniser).
-  // Empty means "this process's own node", which is what the VAD worker is.
+  // Interpreter for the VAD worker. Empty means "this process's own node".
   'asr.node': { env: 'DUCK_ASR_NODE', def: '' },
-  // Where asr/models lives. Empty means "ask pkgRoots()", which is also what the python
-  // side did with DUCK_ASR_DIR unset; the env name is the python one on purpose, so one
-  // export serves both.
+  // Where `vad/silero_vad.onnx` lives. Empty means this repository's own models/. The env name
+  // is the one the local pipeline used, so one export serves both worlds.
   'asr.modelDir': { env: 'DUCK_ASR_DIR', def: '' },
-  'asr.extraArgs': { env: 'DUCK_ASR_ARGS', def: [], kind: 'list' },
   'listen.seconds': { env: 'DUCK_LISTEN_SECONDS', def: 8, kind: 'float' },
   // auto = headset first, built-in mic as fallback (sourcePlan carries the numbers)
   'listen.input': { env: 'DUCK_LISTEN_INPUT', def: 'auto' },
@@ -144,26 +144,19 @@ export const DEFAULTS = {
   // `start airpods` additionally mutes the onboard source on the board, so nothing else on the
   // machine can hear through it while the duck believes it is listening through the earbuds.
   'listen.exclusiveGate': { env: 'DUCK_LISTEN_EXCLUSIVE_GATE', def: true, kind: 'bool' },
-  // Override only. Empty means "locate asr/scripts/bt_keepalive.sh in the package", which is
-  // what almost everyone wants; a required-but-undocumented path is how a shipped script ends
-  // up looking like a missing dependency.
+  // Override only. Empty means "the bt_keepalive.sh shipped in this repository's scripts/",
+  // which is what almost everyone wants; a required-but-undocumented path is how a shipped
+  // script ends up looking like a missing dependency.
   'asr.keepaliveScript': { env: 'DUCK_KEEPALIVE_SCRIPT', def: '' },
   'asr.keepalivePath': { env: 'DUCK_KEEPALIVE_PATH', def: '/tmp/bt_keepalive.sh' },
   'audio.echoSim': { env: 'DUCK_ECHO_SIM', def: 0.75, kind: 'float' },
 
-  'asr.lang': { env: 'DUCK_ASR_LANG', def: 'zh' },
   'asr.minSilence': { env: 'DUCK_ASR_MIN_SILENCE', def: 0.35, kind: 'float' },
   'asr.maxSpeech': { env: 'DUCK_ASR_MAX_SPEECH', def: 15, kind: 'float' },
-  'asr.refine': { env: 'DUCK_ASR_REFINE', def: true, kind: 'bool' },
-
-  // Which recogniser answers a turn. `http` is the default: the Qwen3-ASR service got
-  // 3.9 % CER on the 10-sentence reference corpus against this project's own dual
-  // engine's 10.0 %, and it costs the Zero no compute. `local` is the fallback for a
-  // network outage -- and it is also the only backend that can produce partial results,
-  // so barge-in on a stop word needs it (see asrHttp.js).
-  'asr.backend': { env: 'DUCK_ASR_BACKEND', def: 'http', enum: ['http', 'local'] },
-  // No default: the address of the speech-recognition service is an installation fact, like
-  // board.host. Empty is legal only with asr.backend=local; validate() says so for http.
+  // No default, and no way to run without it: the address of the speech-recognition service is
+  // an installation fact, like board.host. There is deliberately no fallback to a local model --
+  // see the note at the top of this file about what happens when a "just in case" second
+  // implementation stops being tested.
   'asr.api.url': { env: 'DUCK_ASR_API_URL', def: '' },
   // auto is right for this duck (it hears both languages and the model is told to
   // decide); zh/en are there because a misdetected language brings the wrong script.
@@ -240,21 +233,15 @@ export const DEFAULTS = {
   // Extra stop words. The built-in ones are exact by design and are
   // not configurable, because CER is 10.5% and fuzzy interrupts make the duck
   // answer its own speaker.
-  // §5.4 barge-in. With this on the microphone stays open while the duck talks, and the
-  // only thing allowed to act on what it hears in that window is the exact stop-word
-  // whitelist. Off = the old hard half-duplex (mic cut while speaking), which is also
-  // the mode in which "暂停" cannot be heard at all -- that is the trade, stated plainly.
-  'barge.enabled': { env: 'DUCK_BARGE', def: true, kind: 'bool' },
-  // The engine re-emits a partial every frame, so one word would otherwise abort several
-  // generations. 1.5 s also covers the tail guard (D6/D9) so the echo of the word itself
-  // cannot fire twice.
-  'barge.cooldownMs': { env: 'DUCK_BARGE_COOLDOWN', def: 1500, kind: 'int' },
+  // (barge.* keys were removed with barge-in itself: a config key that selects a mode no
+  // backend can perform is a switch with no wire behind it. See loop.js for the reason and
+  // for what the duck can and cannot hear while it is talking.)
   // Echo guard on finals. A recognition request sent while the duck was still talking can
   // land after it stopped, and the speaker-busy gate cannot see it -- its content is the
   // duck's own answer. A final that replays this much of what the duck just said is the
   // microphone hearing the loudspeaker, not a person repeating a word. 0 is off.
-  'barge.echoWindowMs': { env: 'DUCK_ECHO_WINDOW_MS', def: 8000, kind: 'int' },
-  'barge.echoThreshold': { env: 'DUCK_ECHO_THRESHOLD', def: 0.75, kind: 'float' },
+  'echo.windowMs': { env: 'DUCK_ECHO_WINDOW_MS', def: 8000, kind: 'int' },
+  'echo.threshold': { env: 'DUCK_ECHO_THRESHOLD', def: 0.75, kind: 'float' },
   'steer.aliases': { env: 'DUCK_STEER_ALIASES', def: [], kind: 'list' },
 
   // Sentence-level early release (section 5.3): first cut after a boundary at
@@ -329,7 +316,7 @@ export const DEFAULTS = {
   // Root of the duck package (the directory that *contains* speak/scripts), not the
   // scripts directory itself -- findScript appends the rest. Same variable the
   // transport shim already uses.
-  'transport.pkgDir': { env: 'DUCK_PKG_DIR', def: '' },
+
   'transport.mux': { env: 'DUCK_SSH_MUX', def: true, kind: 'bool' },
   'transport.cmTtl': { env: 'DUCK_CM_TTL', def: 600, kind: 'int' },
   'transport.cmdTimeout': { env: 'DUCK_CMD_TIMEOUT', def: 8, kind: 'float' },
@@ -346,7 +333,7 @@ const ENV_ALIAS = {
   DUCK_ASKPASS: 'board.askpass',
   DUCK_CONNECT_TIMEOUT: 'transport.connectTimeout',
   HOST: 'board.host',
-  DUCK_SCRIPTS: 'transport.pkgDir', // old name for the same value, still honoured
+
 }
 
 /** Extra keys that have no default but are still read from env. */
@@ -438,25 +425,24 @@ export function loadConfig(opts = {}) {
     }
   }
 
-  // Secrets live outside this repository, by rule: the package is pushed to git, and a
-  // credential that has been pushed has to be *changed*, not deleted. Both files are read,
-  // the repo-local `.env` first so a developer can still override; the file the owner actually
-  // fills in is `env/duck.env` one directory above the repo, which is not under git. A search
-  // path rather than a required export is deliberate -- the alternative is that every tool,
-  // test and doctor run in this tree silently loses the board it was working against.
-  // The secrets file is outside git and it moved: duck/env/duck.env became
-  // duck/duck-archive/env/duck.env on 2026-12-30. Probe both, newest first, because an unread
-  // secrets file does not fail loudly -- it fails as "board.host is empty" three layers away.
+  // Secrets live outside this repository, by rule: it is pushed to git, and a credential that
+  // has been pushed has to be *changed*, not deleted. A search path rather than a required
+  // export is deliberate -- the alternative is that every tool, test and doctor run in this tree
+  // silently loses the board it was working against. The file used to be found by probing paths
+  // one level up, which made this program able to run only as a sibling of one particular other
+  // checkout -- an installation fact (where an operator keeps the secrets) encoded in source
+  // instead of in the environment.
+  // So: DUCK_ENV_FILE says where, or it is `duck-ai/.env` (gitignored), or the XDG path.
   const dotenvFiles = [
+    ...(process.env.DUCK_ENV_FILE ? [process.env.DUCK_ENV_FILE] : []),
     path.join(HERE, '..', '.env'),
-    path.join(HERE, '..', '..', 'duck-archive', 'env', 'duck.env'),
-    path.join(HERE, '..', '..', 'env', 'duck.env'),
+    path.join(os.homedir(), '.config', 'duck', 'duck.env'),
   ]
   const dotenv = {}
   const dotenvSource = {}
   for (const f of dotenvFiles) {
     if (!fs.existsSync(f)) continue
-    const source = f === dotenvFiles[0] ? '.env' : '.env:duck'
+    const source = f === path.join(HERE, '..', '.env') ? '.env' : `.env:${path.basename(f)}`
     for (const [k, v] of Object.entries(parseDotenv(fs.readFileSync(f, 'utf8')))) {
       // earlier file wins; remember which one, because "where did this value come from" is the
       // question anybody asks when the board is talking to the wrong duck
@@ -507,7 +493,7 @@ export function validate(cfg) {
     // becomes a loud problem, not a silent address someone else's LAN happens to answer.
     problems.push(v['tts.url']
       ? `tts.url ${JSON.stringify(v['tts.url'])} is not an http(s)://host[:port] URL; the duck will be mute`
-      : `tts.url is empty: set DUCK_TTS_URL (see ../duck-archive/ENVIRONMENT.md; the value belongs in ../duck-archive/env/duck.env, not in this repo). The duck will be mute.`)
+      : `tts.url is empty: set DUCK_TTS_URL (put it in duck-ai/.env, which is gitignored, or in your shell environment; never in this repo). The duck will be mute.`)
     v['tts.url'] = ''
   }
   if (v['tts.rate'] <= 0) {
@@ -517,14 +503,14 @@ export function validate(cfg) {
   // An echo threshold of 0.3 would swallow anything the person says that shares a clause with
   // the duck's answer; 1.0 would never fire. Both are worse than a clamped value with a
   // printed complaint.
-  if (v['barge.echoThreshold'] < 0.3 || v['barge.echoThreshold'] > 1) {
-    problems.push(`barge.echoThreshold ${v['barge.echoThreshold']} outside 0.3..1; using 0.75`)
-    v['barge.echoThreshold'] = 0.75
+  if (v['echo.threshold'] < 0.3 || v['echo.threshold'] > 1) {
+    problems.push(`echo.threshold ${v['echo.threshold']} outside 0.3..1; using 0.75`)
+    v['echo.threshold'] = 0.75
   }
   // 0 is a real setting here: the echo guard off. Only a negative value is nonsense.
-  if (v['barge.echoWindowMs'] < 0) {
-    problems.push(`barge.echoWindowMs ${v['barge.echoWindowMs']} negative; using 0 (guard off)`)
-    v['barge.echoWindowMs'] = 0
+  if (v['echo.windowMs'] < 0) {
+    problems.push(`echo.windowMs ${v['echo.windowMs']} negative; using 0 (guard off)`)
+    v['echo.windowMs'] = 0
   }
   // 0 means "only explicit look words grant a frame", which is a choice; negative is not.
   if (v['vision.topicMs'] < 0) {
@@ -573,10 +559,6 @@ export function validate(cfg) {
     problems.push(`camera.backend ${v['camera.backend']} invalid; using off`)
     v['camera.backend'] = 'off'
   }
-  if (!['http', 'local'].includes(String(v['asr.backend']))) {
-    problems.push(`asr.backend ${v['asr.backend']} invalid; using local (the backend that has always been here)`)
-    v['asr.backend'] = 'local'
-  }
   if (!['auto', 'zh', 'en'].includes(String(v['asr.api.language']))) {
     // Sending a language the service does not know gets a 400 on every single turn, so
     // this is corrected before anything is asked of the network.
@@ -598,21 +580,21 @@ export function validate(cfg) {
   if (!/^https?:\/\//.test(String(v['llm.base']))) {
     problems.push(String(v['llm.base'])
       ? `llm.base ${v['llm.base']} is not a URL`
-      : 'llm.base is empty: set DUCK_LLM_BASE (see ../duck-archive/ENVIRONMENT.md; the value belongs in ../duck-archive/env/duck.env). The duck cannot think.')
+      : 'llm.base is empty: set DUCK_LLM_BASE (put it in duck-ai/.env, which is gitignored, or in your shell environment; never in this repo). The duck cannot think.')
   }
   // The board address used to be a code default, which made "it works on my network" a property
   // of the source. Now it is an installation fact and an unconfigured tree says so here rather
   // than ssh failing later with `Could not resolve hostname ""`.
   if (!String(v['board.host']).trim()) {
-    problems.push('board.host is empty: set DUCK_HOST (see ../duck-archive/ENVIRONMENT.md; the value belongs in ../duck-archive/env/duck.env). Commands that touch the board will fail.')
+    problems.push('board.host is empty: set DUCK_HOST (put it in duck-ai/.env, which is gitignored, or in your shell environment; never in this repo). Commands that touch the board will fail.')
   }
   // The HTTP recogniser is the default engine, so an empty address is not "ASR off", it is
   // "duck cannot hear" -- same class of failure as the voice, reported the same way.
-  if (String(v['asr.backend']) === 'http' && !String(v['asr.api.url']).trim()) {
-    problems.push('asr.api.url is empty while asr.backend=http: set DUCK_ASR_API_URL (../duck-archive/ENVIRONMENT.md), or use asr.backend=local. The duck cannot hear.')
+  if (!String(v['asr.api.url']).trim()) {
+    problems.push('asr.api.url is empty: set DUCK_ASR_API_URL (duck-ai/.env, gitignored, or the shell environment). The duck cannot hear — there is no local recogniser to fall back to.')
   }
   if (!String(v['board.user']).trim()) {
-    problems.push('board.user is empty: set DUCK_USER (see ../duck-archive/ENVIRONMENT.md; the value belongs in ../duck-archive/env/duck.env). Commands that touch the board will fail.')
+    problems.push('board.user is empty: set DUCK_USER (put it in duck-ai/.env, which is gitignored, or in your shell environment; never in this repo). Commands that touch the board will fail.')
   }
   return problems
 }

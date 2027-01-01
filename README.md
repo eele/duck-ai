@@ -11,15 +11,18 @@ installed and usable.
 
 ## Requirements
 
-- Node >= 22 (uses `node --test`, `fetch`, top-level `AbortSignal`)
-- The duck tool package next to this repo (`speak/scripts/duckssh.sh`,
-  `speak/scripts/run_donald.sh`). Override with `DUCK_PKG_DIR` if it lives
-  elsewhere.
-- Board reachable over SSH (address in `DUCK_HOST`), LLM endpoint reachable
-  from this machine.
+- Node >= 22 (uses `node --test`, `fetch`, top-level `AbortSignal`), `npm install`.
+- Nothing else on this machine: no python, no ffmpeg on `PATH`, no second checkout. The SSH
+  transport, the WAV/FFT/DSP voice chain, the PNG encoder and the UYVY decoder are hand-rolled
+  in `src/`; the shell helpers are in `scripts/` and `src/transport/`; the one model this
+  program loads (2.3 MB Silero VAD) is in `models/`.
+- Board reachable over SSH (address in `DUCK_HOST`), and the two services reachable: the LLM
+  endpoint and the recognition service (`DUCK_ASR_API_URL`). Synthesis is a third HTTP call
+  (`DUCK_TTS_URL`). All three addresses are installation facts, so they have no defaults.
 
-No npm dependencies: SSH transport, PNG encoding and UYVY decoding are all
-hand-rolled so the package survives an offline sandbox restart.
+The npm dependencies are few and each earns its place: `sherpa-onnx-node` (runs the VAD model;
+`onnxruntime` and the `.node` binary are inside it), `@earendil-works/pi-agent-core` (the agent
+loop), and `werift` (WebRTC, used only by the camera's streaming path).
 
 ## Quick start
 
@@ -48,7 +51,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `look [问题]` | take a frame and describe what is in it | eyes are on by default (`camera.backend=grab`) |
 | `status` | config dump + mic selection + SSH mux summary | works |
 | `metrics` / `trace` | ring-buffer dump of the current process | works |
-| `asr backend` | which recogniser answers a turn: `http` (Qwen3-ASR service) or `local` (on-board dual engine) | works, `http` is the default since 2026-12-29 |
+| `doctor` | what this install can and cannot do, with the reason for each row | works; the `asr.http` row is the recogniser's health, `vad=` says which sentence-detector worker loaded its model |
 | `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> asr worker -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Since 2026-12-29 it also **connects the headset** instead of only noticing it is absent (ops-log #55) |
 | `listen [秒] [耳机] [轮数] [--wav f.wav]` | one listening window | works; `--wav` replays a recording through the live path |
 
@@ -59,9 +62,12 @@ headset plan silently degraded to `auto`, the board microphone took over, and th
 printed an ordinary startup line. A word that is not a mic name and not a number is now
 reported instead of dropped (ops-log #55).
 
-Anything the loop needs from `asr/scripts/` is **located automatically** (one rule,
-`findAsrHelper`: explicit pkg dir -> `DUCK_PKG_DIR` -> cwd -> package parent -> `~/.duck`)
-and pushed to the board when the board does not have it. That includes the SCO keepalive:
+Anything the loop needs from `scripts/` is found by one rule — `findScript()` in
+`src/transport/scripts.js`: this repository's `scripts/`, then `src/transport/` for the shell
+library the SSH shim sources — and pushed to the board when the board does not have it. The
+rule used to be a list of candidate roots (an env var, the cwd, the package parent, a sibling
+checkout), whose failure mode was finding the *wrong* copy and working normally until the day
+it was deleted. That includes the SCO keepalive:
 `DUCK_KEEPALIVE_SCRIPT` is an override, not a requirement -- its default is empty, and an
 early build gated the push on it being set, so a shipped script looked like a missing
 dependency (`why="not on board and asr.keepaliveScript is unset"`, ops-log #57). When it
@@ -70,12 +76,16 @@ cannot find a file it now names the **file and the paths it searched**, never a 
 ### Listening
 
 ```bash
-export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck/duck-archive          # where asr/ lives
-export DUCK_KEEPALIVE_SCRIPT=$DUCK_PKG_DIR/asr/scripts/bt_keepalive.sh
+node src/index.js doctor               # first: says what is missing and where it looked
 node src/index.js listen 30            # 30 s window, headset first
 node src/index.js start 20             # keep talking until 20 turns are done
-node src/index.js listen 0 --wav ../duck-archive/asr/samples/human_take_1455.wav
+node src/index.js listen 0 --wav test/fixtures/audio/human_take_1455.wav
 ```
+
+Nothing here needs a second checkout. The shell helpers live in `scripts/` and
+`src/transport/`, the sentence-detection model in `models/`, and everything is found relative
+to this repository; `DUCK_KEEPALIVE_SCRIPT` and friends are overrides for an operator who
+means a different file, not settings required to boot.
 
 `auto` input order is headset, then the board's own microphone, and it is a
 measurement rather than a preference: worn AirPods give a 2229x dynamic range while
@@ -145,51 +155,75 @@ PipeWire 一有节点增减就动。默认 `listen.inputEvents=true`；事件活
 同一只耳机的第二次拒绝有 `listen.refuseCooldownS` 静默期，不每 5 秒重复刷屏。
 关掉整套：`DUCK_LISTEN_INPUT_WATCH=false`。
 
-### Recogniser backend
+### Recogniser
 
-Two engines are available and one config key picks between them.
+One backend: the HTTP recognition service. `asr.backend` no longer exists — the only
+alternative was a 1.4 GB local dual-engine pipeline (X-ASR streaming + SenseVoice refine) in a
+python child process, and a second implementation that nobody runs is a second implementation
+that is quietly wrong. The service also measured better on the same reference corpus:
+**3.9 % CER against the local pipeline's 10.0 %**, while costing the duck's board no compute.
 
-| | `asr.backend=http` (default) | `asr.backend=local` |
-| --- | --- | --- |
-| recogniser | `POST $DUCK_ASR_API_URL` | X-ASR streaming + SenseVoice refine, in this process |
-| CER on the 10-sentence reference corpus | **3.9 %** | 10.0 % |
-| load on this machine | one 2 MB Silero VAD | 1.4 GB of models |
-| partial results while you talk | none (one-shot endpoint) | yes |
-| barge-in on a stop word | **not available** | yes |
-| who decides the sentence ended | `asr/scripts/vad_worker.py`, here | `asr_live.py`, here |
+What that removes, said plainly rather than discovered later:
 
-The service is stateless per request: it is never told where a sentence started or ended,
-so the endpoint detector stays on this side either way. What HTTP mode changes is
-everything after that decision:
+- **no recognition while the network is down.** There is no local model to fall back to, and
+  no code path that pretends there is one.
+- **no barge-in.** Interrupting the duck mid-sentence needs *partial* recognition results to
+  act on; a one-shot HTTP call produces a final or nothing. The feature was removed together
+  with its config keys, its latency harness and its `stats().barges` counter — leaving a
+  switch that selected a mode no backend could perform is a way for an operator to change
+  nothing and believe they changed something.
+
+What you get instead, and what still runs locally: the Silero VAD worker
+(`src/listen/vad.worker.mjs`, a 2.3 MB model in `models/`) decides **where a sentence ends**.
+It has to stay on this side, because the service is stateless per request and is never told
+anything about time. Everything after that decision is unchanged:
 
 - **the audio is raw.** No gain, no denoise, no resample, no filter, no correction of the
   returned text. What leaves is the capture buffer sliced at the VAD's boundaries plus
   `asr.api.prerollMs` / `asr.api.tailMs`, wrapped in a 44-byte WAV header (the service
   answers HTTP 400 to headerless PCM).
 - **the margins are load-bearing.** Measured on the reference corpus, the VAD reports
-  6.27-8.93 s for a sentence that actually ran 5.67-9.53 s. Cutting at the VAD's own
-  numbers loses the first and last syllable, so the default margins are 500 ms each side
-  and unit tests assert the padded bytes are in the request, not that the config exists.
-- **one utterance can arrive as several requests.** `asr.api.mergeMs` (default 700 ms)
-  decides how far apart two VAD marks may be and still count as one sentence. Measured at
-  1x over the reference corpus: 700 ms -> 17 finals for 10 sentences, which stitches fine
-  for prose but destroys a digit string; 2600 ms -> 5 finals and the digit string comes
-  back whole, at the cost of 2.7 s of endpoint waiting per turn. Prose: leave the default.
-  Dictating numbers: `DUCK_ASR_MERGE=2600`.
+  6.27-8.93 s for a sentence that actually ran 5.67-9.53 s. Cutting at the VAD's own numbers
+  loses the first and last syllable, so the defaults are 500 ms each side, and unit tests
+  assert the padded bytes are in the request — not that the config key exists.
+- **one utterance can arrive as several requests.** `asr.api.mergeMs` (default 700 ms) decides
+  how far apart two VAD marks may be and still count as one sentence. Measured 1x over the
+  reference corpus: 700 ms → 17 finals for 10 sentences, which stitches fine for prose but
+  destroys a digit string; 2600 ms → 5 finals and the digit string arrives whole, at the cost
+  of 2.7 s of endpoint waiting per turn. Prose: leave the default. Dictating numbers:
+  `DUCK_ASR_MERGE=2600`.
 
 ```bash
-export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck/duck-archive     # where asr/ and vad_worker.py live
-node src/index.js listen --wav /tmp/take.wav        # recording -> ASR -> LLM -> duck voice
-node src/index.js start                             # the live loop, same backend
-DUCK_ASR_BACKEND=local node src/index.js start      # fall back to the local engine
+node src/index.js listen --wav test/fixtures/audio/human_take_1455.wav   # recording -> ASR -> LLM -> duck voice
+node src/index.js start                                                  # the live loop, same path
 ```
 
 `node latency/http_asr_run.mjs <wav> [--truth f.json] [--limit 63.5] [--realtime|--fast]`
-drives the whole HTTP path over a recording with no mocks (real VAD worker, real service)
-and scores it. Two things it will tell you about itself: `--fast` is unpaced, which makes
-every `mergeMs` look merged and every latency number optimistic, and the reference
-recording contains a second take that the truth file does not annotate, so scoring
-everything against a 62 s truth would score one transcription twice.
+drives the whole recogniser path over a recording with no mocks (real VAD worker, real service)
+and scores it. Two things it will tell you about itself: `--fast` is unpaced, which makes every
+`mergeMs` look merged and every latency number optimistic, and the reference recording contains
+a second take that the truth file does not annotate, so scoring everything against a 62 s truth
+would score one transcription twice.
+
+`node latency/turns.mjs [turns]` measures the thing the plan has targets for — hear → think →
+first sound — over a directory of short utterances (`DUCK_TURNS_DIR`) through the real loop and
+the real speaker.
+
+### Half-duplex, and what you can interrupt
+
+The microphone is not fed while the duck is talking; the refused bytes are counted
+(`capture.dropped`) rather than hidden. So:
+
+| you want to | does it work |
+| --- | --- |
+| stop the duck while it is still **generating** text | yes — say the stop word; it arrives as a final and the answer is aborted |
+| stop it **after** it finished speaking | yes, same way |
+| stop it **while audio is playing** | no. That was barge-in, and it needed partials |
+
+The gate is the speaker's busy state, not a backend capability flag, so this table cannot be
+changed by configuration any more. What the echo guard (`echo.windowMs` / `echo.threshold`) is
+for is the opposite problem: the duck's own answer arriving back through its own microphone
+after it stopped, which without a guard reads as a new question.
 
 ### Speech backend
 
@@ -250,7 +284,7 @@ Manual run, from a shell in the repo:
 
 ```bash
 cd /c/Users/ele/Tea/home/duck/duck-ai
-export DUCK_PKG_DIR=/c/Users/ele/Tea/home/duck/duck-archive       # where asr/ and speak/ live
+# nothing to point at: scripts, the VAD model and the SSH library are all in this directory
 # no need to set DUCK_CAMERA_BACKEND: eyes are on by default; set it to `off` to blind the duck
 
 node src/index.js doctor                             # check SSH, LLM, camera

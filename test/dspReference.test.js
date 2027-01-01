@@ -40,16 +40,17 @@ import { fileURLToPath } from 'node:url'
 import { donald } from '../src/speak/dsp.js'
 import { applyGain } from '../src/speak/gain.js'
 import { readWav, writeWav, floatToInt16, peakOf } from '../src/audio/wav.js'
-import { pkgRoots } from '../src/transport/pkgroots.js'
+import { dspOracle } from './fixtures/oracle.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
+// Python is an ORACLE here, never a runtime dependency: these tests ask "does the node port
+// still produce donald.py's numbers". The oracle's location is asked for by name (DUCK_ARCHIVE
+// / DUCK_DSP_ORACLE) instead of found by probing parent directories, and when it is absent the
+// tests skip with the reason printed -- which is a real cost, so it is stated rather than hidden.
+const ORACLE = dspOracle()
 function pythonScript(name) {
-  for (const r of pkgRoots(process.env.DUCK_PKG_DIR || path.join(HERE, '..', '..'))) {
-    const p = path.join(r, 'speak', 'scripts', name)
-    if (fs.existsSync(p)) return p
-  }
-  return ''
+  return ORACLE.root ? path.join(ORACLE.root, 'speak', 'scripts', name) : ''
 }
 
 /** Deterministic input both sides can rebuild exactly: two tones plus a gated burst. */
@@ -112,7 +113,9 @@ const py = pythonScript('donald.py')
 const have =
   py &&
   spawnSync('python3', ['-c', 'import numpy'], { encoding: 'utf8' }).status === 0 ? true : false
-const skip = have ? false : 'python3 + numpy + the archived speak/scripts are not available'
+const skip = have
+  ? false
+  : `needs python3 + numpy as the numeric oracle (looked for speak/scripts in: ${ORACLE.missing || 'no oracle root'}) -- duck-ai itself runs neither`
 
 test('the gain stage is byte-identical to gain.py', { skip }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duck-ref-gain-'))

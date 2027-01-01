@@ -27,7 +27,6 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pkgRoots } from '../transport/pkgroots.js'
 
 /**
  * Locate the resident worker. Defaults to the one shipped next to this module, which is the

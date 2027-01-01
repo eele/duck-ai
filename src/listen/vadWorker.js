@@ -12,17 +12,44 @@
  * its own raw capture buffer by those numbers.
  *
  * The child is src/listen/vad.worker.mjs, a node program. It used to be
- * duck-archive/asr/scripts/vad_worker.py; the port was verified by feeding both the same
+ * the archive's asr/scripts/vad_worker.py; the port was verified by feeding both the same
  * 55 s board-mic capture (human_take_1455.wav) and comparing the reported segments --
  * three each, same t0/t1/dur/samples. The python file stays in the archive as the
  * oracle for that comparison, not as something this program runs.
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/**
+ * Where `vad/silero_vad.onnx` lives: DUCK_ASR_DIR (the name the pipeline has always used) if
+ * set, otherwise this repository's own `models/`.
+ *
+ * The candidate list used to include a search of sibling checkouts, which is how "the model is
+ * somewhere near the code" turned into a coupling between two repositories: duck-ai could not
+ * be moved, renamed or shipped without a second directory appearing next to it. One default
+ * inside the repo plus one explicit override is enough for both a fresh clone and the machine
+ * that already has a models tree.
+ *
+ * @returns {string} directory that should contain `vad/silero_vad.onnx`
+ */
+export function defaultModelDir() {
+  if (String(process.env.DUCK_ASR_DIR ?? '').trim()) return String(process.env.DUCK_ASR_DIR).trim()
+  return path.resolve(HERE, '..', '..', 'models')
+}
+
+/** True when `dir/vad/silero_vad.onnx` is a readable file. */
+export function vadModelPresent(dir) {
+  try {
+    return fs.statSync(path.join(String(dir), 'vad', 'silero_vad.onnx')).isFile()
+  } catch {
+    return false
+  }
+}
 
 /**
  * The worker script. It is part of this repo, so unlike the python helpers there is no

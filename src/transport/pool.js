@@ -36,6 +36,11 @@ export class Board {
       DUCKVOL: String(values['audio.volume']),
     }
     if (values['board.askpass']) this.env.DUCK_ASKPASS = String(values['board.askpass'])
+    // The bundled askpass helper prints this variable instead of containing a password, which
+    // is the only reason the helper can live in a git repository. Set here rather than left to
+    // the ambient environment because a child of a test runner or a cron job inherits whatever
+    // happens to be exported, and "ssh asked for a password" is a miserable thing to debug.
+    if (values['board.sudoPassword']) this.env.DUCK_SUDO_PASSWORD = String(values['board.sudoPassword'])
   }
 
   _wait(slot) {

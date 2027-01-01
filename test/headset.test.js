@@ -11,7 +11,8 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from '../src/audio/headset.js'
-import { Keepalive, findAsrHelper } from '../src/listen/asr.js'
+import { Keepalive } from '../src/listen/audioSource.js'
+import { findScript } from '../src/transport/scripts.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
@@ -45,15 +46,16 @@ const FAKE = path.join(HERE, 'fixtures', 'fake_bt_ensure.sh')
 
 // ---- script discovery ------------------------------------------------------------------
 {
-  const found = findBtEnsureScript(process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck/duck-archive')
-  assert.ok(found.script.endsWith('bt_ensure.sh'), 'the package script must be locatable: ' + found.script)
-  assert.ok(findBtEnsureScript('/nonexistent-package-root').script.endsWith('bt_ensure.sh'), 'a wrong pkgDir must still resolve via the other roots')
-  const miss = findBtEnsureScript('/nonexistent', '/nonexistent/bt_ensure.sh')
+  // One place to look: this repository's scripts/. The discovery rule used to be a list of
+  // candidate roots (an env var, the cwd, the package parent, a sibling checkout), whose
+  // failure mode was finding the WRONG copy and working fine until it was deleted.
+  const found = findBtEnsureScript()
+  assert.ok(found.script.endsWith('bt_ensure.sh'), 'the shipped script must be locatable: ' + found.script)
+  assert.ok(/duck-ai[\\/]scripts[\\/]bt_ensure\.sh$/.test(found.script.replace(/\\/g, '/')), 'it must come from this repo: ' + found.script)
+  const miss = findBtEnsureScript('', '/nonexistent/bt_ensure.sh')
   assert.equal(miss.override, '/nonexistent/bt_ensure.sh', 'a bad override has to be reportable')
-  assert.ok(!String(miss.script).startsWith('/nonexistent'), 'a non-existent override must not be used as the script')
-  // A wrong pkgDir is survivable, because the roots also include DUCK_PKG_DIR, the cwd and
-  // the package parent. That is the point of one shared rule: Keepalive gets the same
-  // recovery instead of demanding an explicit path.
+  assert.ok(!String(miss.script).startsWith('/nonexistent'), 'a non-existent override must fall back to the shipped one')
+  assert.ok(miss.script.endsWith('bt_ensure.sh'), JSON.stringify(miss))
 }
 
 // ---- running it ------------------------------------------------------------------------
@@ -118,11 +120,11 @@ function fakeBoard({ onBoard = false, startExit = 0, startText = 'keepalive star
 
 {
   const board = fakeBoard()
-  const ka = new Keepalive({ board, pkgDir: process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck/duck-archive' })
+  const ka = new Keepalive({ board })
   const r = await ka.start()
   const put = board.calls.find((c) => c.put)
   assert.ok(put, 'an empty asr.keepaliveScript must not block the push: ' + JSON.stringify(r))
-  assert.match(put.put, /asr\/scripts\/bt_keepalive\.sh$/)
+  assert.match(put.put, /scripts[\\/]bt_keepalive\.sh$/)
   assert.equal(r.ok, true, JSON.stringify(r))
 }
 
@@ -134,12 +136,21 @@ function fakeBoard({ onBoard = false, startExit = 0, startText = 'keepalive star
   const r = await ka.start()
   assert.equal(r.ok, false)
   assert.match(r.why, /nope_keepalive\.sh/)
-  assert.ok(r.tried?.length >= 2, 'the failure should show where it looked: ' + JSON.stringify(r))
+  // The failure must name where it looked and what to set. The old assertion demanded two or
+  // more candidate roots, which was only true because the search spanned other checkouts; with
+  // one place to look, demanding a long list would push the code back toward searching.
+  assert.ok(r.tried?.length >= 1, 'the failure should show where it looked: ' + JSON.stringify(r))
+  assert.ok(r.tried.every((t) => typeof t === 'string' && t.length > 0), JSON.stringify(r.tried))
+  assert.match(r.why, /asr\.keepaliveScript|DUCK_KEEPALIVE_SCRIPT/, 'and say what to set instead')
 }
 
 {
-  assert.match(findAsrHelper('bt_ensure.sh', process.env.DUCK_PKG_DIR || '/c/Users/ele/Tea/home/duck/duck-archive').script, /bt_ensure\.sh$/)
-  assert.equal(findAsrHelper('definitely_not_shipped.sh', '/nonexistent').script, '')
+  // Both shell helpers ship in this repository's scripts/ now; the failure mode this guards is
+  // a silent empty path, which on the board means the Bluetooth helper never ran.
+  assert.match(findScript('bt_ensure.sh').script, /scripts[\\/]bt_ensure\.sh$/)
+  assert.match(findScript('bt_keepalive.sh').script, /scripts[\\/]bt_keepalive\.sh$/)
+  assert.match(findScript('duckssh.sh').script, /src[\\/]transport[\\/]duckssh\.sh$/)
+  assert.equal(findScript('definitely_not_shipped.sh').script, '')
 }
 
 console.log('headset ok')

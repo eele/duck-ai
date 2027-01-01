@@ -9,20 +9,15 @@ import assert from 'node:assert/strict'
 import { VoiceLoop, turnDecision, percentile, echoCoverage } from '../src/listen/loop.js'
 
 class FakeAsr {
-  constructor({ partials = true } = {}) {
-    // The capability the loop reads to decide whether barge-in can act. A one-shot HTTP
-    // backend sets it false, and that has to be visible here or this fake would silently
-    // stand in for a backend that cannot exist.
+  constructor({ partials = false } = {}) {
+    // What a one-shot HTTP recogniser offers: finals only. `partials` stays a constructor
+    // option because one harness test asserts the loop never reads the flag any more.
     this.partials = partials
-    this.backend = partials ? 'local' : 'http'
     this.gateOpen = () => true
     this.onFinal = null
     this.onPartial = null
     this.bytes = 0
     this.dropped = 0
-  }
-  partial(text) {
-    return this.onPartial?.({ text })
   }
   feed(b) {
     if (!this.gateOpen()) {
@@ -98,8 +93,6 @@ function harness(opts = {}) {
     brain,
     aliases: opts.aliases ?? [],
     maxTurns: opts.maxTurns ?? 0,
-    barge: opts.barge ?? true,
-    bargeCooldownMs: opts.bargeCooldownMs ?? 1500,
     now,
   })
   return { asr, speaker, brain, loop }
@@ -119,36 +112,24 @@ function harness(opts = {}) {
   assert.ok(loop, 'loop constructed')
 }
 
-// §5.4: with barge-in the microphone stays open during playback, because a closed
-// microphone cannot hear "暂停" either. What closes is the *decision*, not the audio.
+// Half-duplex, unconditionally: while the duck talks the capture gate is shut and the bytes
+// dropped are counted. Barge-in used to keep that gate open so a spoken "暂停" could cut the
+// duck off mid-sentence, and the tests here asserted the gate stayed open -- but acting on what
+// is heard during playback requires partial recognition results, the HTTP service has none, and
+// what the open gate actually produced in the field was the duck's own answer, played into the
+// earphones whose microphone was recording, transcribed back and answered again. See loop.js.
 {
   const { asr, loop, speaker, brain } = harness()
   speaker._busy = true
-  assert.equal(asr.gateOpen(), true, 'barge keeps capture open while the duck talks')
-  assert.equal(asr.feed(Buffer.alloc(1920)), true)
+  assert.equal(asr.gateOpen(), false, 'the duck speaking closes the capture gate')
+  assert.equal(asr.feed(Buffer.alloc(1920)), false)
+  assert.equal(asr.stats().bytes_dropped, 1920, 'a refused feed is counted, not hidden')
+  // A final that arrives anyway (a segment that ended a moment before) is still gated: a
+  // question shouted over an answer is not answered.
   const turn = await loop.handleFinal({ text: '今天天气怎么样' })
   assert.equal(turn.kind, 'gated')
   assert.equal(brain.asks.length, 0, 'a question shouted over an answer is not answered')
   assert.equal(loop.stats().gated, 1)
-}
-
-// ...but only when a partial can actually act on it. On the one-shot backend the gate stayed
-// open for a benefit that does not exist there, and the duck transcribed its own answer out
-// of the listener's own earphones and answered it -- which the user saw as "it keeps answering
-// the first question".
-{
-  const warns = []
-  const log = { warn: (k, o) => warns.push([k, o]), info() {}, debug() {}, error() {}, req() {}, res() {} }
-  const { asr, speaker } = harness({ partials: false })
-  const loop2 = new VoiceLoop({ asr, speaker, brain: new FakeBrain({ speaker }), log, barge: true, now })
-  speaker._busy = true
-  assert.equal(asr.gateOpen(), false, 'no partials -> the mic is gated while the duck speaks')
-  assert.equal(asr.feed(Buffer.alloc(1920)), false)
-  assert.equal(loop2.canBarge, false)
-  assert.deepEqual(warns.map((w) => w[0]), ['loop.barge.disabled'], 'the lost feature is announced, not silently dropped')
-  assert.match(warns[0][1].hint, /local/)
-  speaker._busy = false
-  assert.equal(asr.gateOpen(), true, 'idle again -> listening again')
 }
 
 // The echo that arrives *after* the duck stopped: the request went out while it was still
@@ -198,86 +179,32 @@ function harness(opts = {}) {
   assert.equal(echoCoverage('任何句子', []), 0, 'nothing spoken -> nothing echoed')
 }
 
-// One outburst is one interrupt: the engine re-emits the partial every frame.
+// The partial path is gone, and the point of this block is that nothing pretends otherwise.
+// Barge-in used to be tested here: one outburst = one interrupt, "请暂停一下" barges, a
+// lookalike of the duck's own sentence does not, cooldown expiry lets a second one through.
+// All of it required a recogniser that emits partial results, which the HTTP service does not
+// have -- so the code was measuring a path that could only run on the local pipeline, and the
+// local pipeline is gone. What replaces the tests is the absence itself, asserted: a loop with
+// no way to be interrupted mid-sentence must not report barges it did not have.
 {
-  const { loop, brain, speaker } = harness()
-  speaker._busy = true
-  clock = 5000
-  await loop.handlePartial({ text: '谔' })
-  await loop.handlePartial({ text: '暂停' })
-  await loop.handlePartial({ text: '暂停' })
-  await loop.handlePartial({ text: '暂停' })
-  assert.equal(brain.interrupts, 1, 'cooldown, not one abort per frame')
-  assert.equal(speaker.halts, 1)
-  assert.equal(loop.stats().barges, 1)
+  const { loop, asr } = harness()
+  assert.equal(loop.handlePartial, undefined, 'there is no partial entry point left to feed')
+  assert.equal('canBarge' in loop, false, 'no half-enabled barge flag to misread')
+  assert.equal('barges' in loop.stats(), false, 'stats must not report an event that cannot occur')
+  assert.equal(asr.onPartial, null, 'the loop subscribes to finals only')
 }
 
-// The word does not have to be all of it, or the last of it: "请暂停一下" interrupts.
-// This is why the match runs on the delta of a partial instead of the whole segment.
+// Half-duplex is the loop's own doing, not the backend's: the gate is the speaker's busy state.
+// The consequence is stated in loop.js -- you cannot interrupt the duck while it is talking, you
+// can while it is thinking -- and this is where that trade is pinned.
 {
-  const { loop, brain, speaker } = harness()
+  const { loop, asr, speaker } = harness()
   speaker._busy = true
-  clock = 60000
-  await loop.handlePartial({ text: '请' })
-  await loop.handlePartial({ text: '请暂停' })
-  assert.equal(brain.interrupts, 1, 'the sentence need not end on the word')
-  await loop.handlePartial({ text: '请暂停一下' })
-  assert.equal(brain.interrupts, 1, 'the cooldown still applies')
-}
-
-// Character-by-character partials: the streaming engine emits one character per frame,
-// so a window that only looked at the new characters would see 「暂」 then 「停」 and match
-// neither. Measured on a real worker before it was written down here.
-{
-  const { loop, brain, speaker } = harness()
-  speaker._busy = true
-  clock = 70000
-  for (const t of ['环', '环境', '环境静', '环境静默', '环境静默以']) await loop.handlePartial({ text: t })
-  await loop.handlePartial({ text: '环境静默以暂' })
-  await loop.handlePartial({ text: '环境静默以暂停' })
-  assert.equal(brain.interrupts, 1, 'a word split across two partials still interrupts')
-}
-
-// Partials while idle are ordinary in-flight speech, not interrupts.
-{
-  const { loop, brain } = harness()
-  clock = 9000
-  await loop.handlePartial({ text: '暂停' })
-  assert.equal(brain.interrupts, 0, 'the word belongs to a normal sentence when nothing is playing')
-}
-
-// Echo guard: the whitelist matches the tail of what was heard, so a sentence the duck
-// is itself playing that ends with the word must not count as the person saying it.
-{
-  const { loop, speaker, brain } = harness()
-  speaker._busy = true
-  speaker.current = '你先等一下，暂停'
-  clock = 20000
-  await loop.handlePartial({ text: '你先等一下暂停' })
-  assert.equal(brain.interrupts, 0, 'the duck silencing itself mid-sentence is the worse failure')
-}
-
-// Echo guard is per word: the duck saying 安静 must not make 暂停 unhearable.
-{
-  const { loop, speaker, brain } = harness()
-  speaker._busy = true
-  speaker.current = '这里很安静'
-  clock = 30000
-  await loop.handlePartial({ text: '有人说话暂停' })
-  assert.equal(brain.interrupts, 1)
-}
-
-// Cooldown expiry: a second, later outburst barges again.
-{
-  const { loop, brain } = harness({ bargeCooldownMs: 1500 })
-  clock = 40000
-  const { speaker } = loop
-  speaker._busy = true
-  await loop.handlePartial({ text: 'wait' })
-  speaker._busy = true
-  clock = 42000
-  await loop.handlePartial({ text: 'wait' })
-  assert.equal(brain.interrupts, 2)
+  assert.equal(asr.gateOpen(), false, 'the duck talking closes the gate')
+  assert.equal(asr.feed(Buffer.alloc(1920)), false)
+  speaker._busy = false
+  assert.equal(asr.gateOpen(), true, 'quiet again -> listening again')
+  assert.equal(loop.stats().barges === undefined, true)
 }
 
 // stop word interrupts and does not answer

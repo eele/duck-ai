@@ -320,8 +320,11 @@ test('the HTTP backend has no partials and says so at startup', async () => {
   const a2 = new HttpAsr({ vad, url: 'x', log: { info: (ev, f) => infos.push([ev, f]) } })
   a2.start()
   const line = infos.find((i) => i[0] === 'asr.http')
+  // The flag is what loop.js gates the microphone on; it being true would mean the duck hears
+  // its own answer and acts on it. (Barge-in itself was removed, so nothing reads it to decide
+  // whether an interruption is possible any more.)
   assert.equal(line[1].partials, false)
-  assert.match(line[1].barge_in, /asr.backend=local/)
+  assert.equal(line[1].barge_in, undefined, 'the startup line must not advertise a mode that no longer exists')
 })
 
 test('a window that fell out of the ring is an error, never a stale sentence', async () => {

@@ -1,43 +1,28 @@
 /**
- * Which recogniser answers a turn, chosen by config.
+ * The recogniser, from config.
  *
- * Both backends expose the same surface -- start/feed/ready/stats/stop and onFinal --
- * so `VoiceLoop` and the replay path do not know which one they are talking to. The
- * differences that cannot be hidden (no partial results from an HTTP one-shot endpoint)
- * are logged at startup instead of leaking into the loop as special cases.
+ * There is one backend. `makeAsr` used to choose between a local two-engine pipeline (a
+ * python child process holding 1.4 GB of models) and the HTTP service, and the loop was
+ * written so it did not have to know which one it got. That generality cost two things: a
+ * second full implementation of recognition, and a per-backend capability flag
+ * (`asr.partials`) whose only consumer decided whether barge-in could work. Both are gone.
+ *
+ * What remains is the part that was never backend-specific: the VAD worker that tells the
+ * HTTP service where a sentence began and ended. It stays a separate process because the
+ * service is stateless per request -- nobody on the other side of that call knows anything
+ * about time.
  */
-import { AsrWorker, findAsrScript } from './asr.js'
 import { HttpAsr } from './asrHttp.js'
 import { VadWorker, findVadWorker } from './vadWorker.js'
 
 /**
- * @param {{cfg: object, log?: object, onFinal?: Function, pkgDir?: string, vad?: object,
- *   fetchFn?: Function}} opts
- * @returns {AsrWorker|HttpAsr}
+ * @param {{cfg: object, log?: object, onFinal?: Function, vad?: object, fetchFn?: Function}} opts
+ * @returns {HttpAsr}
  */
-export function makeAsr({ cfg, log, onFinal, pkgDir, vad, fetchFn } = {}) {
+export function makeAsr({ cfg, log, onFinal, vad, fetchFn } = {}) {
   const v = cfg.values ?? cfg
-  const dir = pkgDir ?? v['transport.pkgDir'] ?? ''
-  const backend = String(v['asr.backend'] ?? 'local')
-  if (backend !== 'http') {
-    const script = findAsrScript(dir).script
-    return new AsrWorker({
-      script,
-      python: v['asr.python'],
-      lang: v['asr.lang'],
-      chunkMs: v['asr.chunkMs'],
-      frameMs: v['asr.frameMs'],
-      latencyMs: v['asr.latencyMs'],
-      minSilence: v['asr.minSilence'],
-      maxSpeech: v['asr.maxSpeech'],
-      refine: v['asr.refine'],
-      extraArgs: v['asr.extraArgs'],
-      log,
-      onFinal,
-    })
-  }
-  const vadWorkerPath = vad?.worker ?? findVadWorker(dir).worker
-  if (!vadWorkerPath) throw new Error(`asr.backend=http but vad.worker.mjs was not found next to src/listen/; the HTTP service cannot be told where a sentence ends`)
+  const vadWorkerPath = vad?.worker ?? findVadWorker().worker
+  if (!vadWorkerPath) throw new Error('vad.worker.mjs was not found next to src/listen/; the HTTP service cannot be told where a sentence ends')
   const vadWorker = vad?.feed ? vad : new VadWorker({
     worker: vadWorkerPath,
     node: String(v['asr.node'] || process.execPath),

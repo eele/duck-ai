@@ -1,66 +1,23 @@
 /**
- * Listening: the board's microphone pushed over SSH into the sandbox ASR worker.
+ * The listening side of the audio: what to record on the board, how to find the node, how
+ * loud it is, and how to keep a headset microphone from going dead.
  *
  * Division of labour (it stays this way on purpose):
  *
- *   board    capture only -- pw-record of one named PipeWire node, raw s16le mono
- *            16 kHz on stdout. Nothing is recognised up there, nothing is stored.
- *   sandbox  asr_live.py: Silero VAD, the streaming X-ASR engine for partials and
- *            SenseVoice for the final text. That is where the models live.
+ *   board    capture only -- pw-record of one named PipeWire node, raw s16le mono 16 kHz on
+ *            stdout. Nothing is recognised up there, nothing is stored up there.
+ *   sandbox  the bytes go to src/listen/asrHttp.js, which slices them at the VAD's boundaries
+ *            and asks the ASR service over HTTP. There is no local recogniser.
  *
- * The worker is spawned once and kept alive; per-utterance process starts would
- * reload 1.4 GB of models every time. Two line shapes come back out (asr_live.py
- * is the authority, these patterns mirror it):
+ * This file used to also hold `AsrWorker`, the child process that ran the local two-engine
+ * pipeline. It is gone, and what is left here is the part that the HTTP backend needs exactly
+ * as much as the local one did: the capture stream, the source-name rules (which were each
+ * paid for by an incident), the level meter, and the SCO keepalive.
  *
- *   \r[partial    1.2s] 已经识别的话     <- rewritten in place, no newline
- *   [FINAL vad_end] ... (1.83s / 精修 214ms) 完整一句话
- *
- * Half-duplex: while the duck is talking, and for the guard window after it, the
- * microphone is not fed at all. Without that gate the duck answers itself -- the
- * measured self-hearing problem, not a theoretical one.
+ * Half-duplex: while the duck is talking, the microphone is not fed at all. Without that gate
+ * the duck answers itself -- the measured self-hearing problem, not a theoretical one.
  */
-import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import path from 'node:path'
-import { pkgRoots } from '../transport/pkgroots.js'
-
-/**
- * Locate asr_live.py. DUCK_PKG_DIR names the package root; the fallback is the
- * sibling of this repo, which is how the package is laid out.
- * @param {string} [pkgDir]
- */
-export function findAsrScript(pkgDir) {
-  return findAsrHelper('asr_live.py', pkgDir)
-}
-
-/**
- * Locate one of the scripts the package keeps in asr/scripts/ and that have to end up on
- * the board. One rule on purpose: `Keepalive` used to require `asr.keepaliveScript`, whose
- * default is empty, so the push path could never run unless an operator happened to know an
- * undocumented env var existed -- it reported "not on board" as if the package were broken.
- * The file name is the only input; everything else is this function's business.
- *
- * @param {string} name basename inside asr/scripts/
- * @param {string} [pkgDir] package root (the folder containing asr/)
- */
-export function findAsrHelper(name, pkgDir) {
-  const roots = pkgRoots(pkgDir)
-  const tried = []
-  for (const r of [...new Set(roots)]) {
-    // The repo itself lives inside the package, so a root may already be duck-ai.
-    for (const dir of [path.join(r, 'asr', 'scripts'), path.join(r, 'scripts')]) {
-      const p = path.join(dir, name)
-      tried.push(p)
-      if (fs.existsSync(p)) return { script: p, dir, tried }
-    }
-  }
-  return { script: '', dir: '', tried }
-}
-
-/** The SCO keepalive, the one thing that keeps a headset microphone from delivering zeros. */
-export function findKeepaliveScript(pkgDir) {
-  return findAsrHelper('bt_keepalive.sh', pkgDir)
-}
+import { findScript } from '../transport/scripts.js'
 
 /**
  * Headset microphone: pactl needs XDG_RUNTIME_DIR or it claims there is no server.
@@ -88,206 +45,6 @@ export function recordCommand(src, { latencyMs = 160, lifeS = 0 } = {}) {
   // reaps them on its own clock, so a probe cannot age into a leak.
   return lifeS > 0 ? `timeout --kill-after=2 ${Math.ceil(lifeS)} ${rec}` : rec
 }
-
-
-/**
- * One line of asr_live.py output, classified. Pure so the protocol is testable
- * without models, a board or a microphone.
- * @param {string} line
- * @returns {{kind: 'final'|'partial'|'summary'|'other', text: string, raw: string, ms?: number}}
- */
-export function parseAsrLine(line) {
-  const raw = String(line ?? '')
-  const trimmed = raw.replace(/^\r+/, '').trim()
-  if (!trimmed) return { kind: 'other', text: '', raw }
-  let m = /^\[FINAL([^\]]*)\]\s*(.*)$/.exec(trimmed)
-  if (m) {
-    // The real line carries two machine-only fields before the sentence:
-    //   [FINAL vad_end] t=3.56~6.17 (2.61s / 精修 34ms) 请再说两次。
-    // Strip both. Leaving `t=...` in the text is the kind of bug that looks fine:
-    // the duck repeats a timestamp back at you and no assertion fails anywhere.
-    const paren = /\(([\d.]+)s\s*\/\s*(?:精修\s*(\d+)ms|无精修)\)/.exec(trimmed)
-    const span = /(?:^|\s)t=([\d.]+)~([\d.]+)/.exec(trimmed)
-    const text = (m[2] ?? '')
-      .replace(/(?:^|\s)t=[\d.]+~[\d.]+/g, ' ')
-      .replace(/\((?:[\d.]+s\s*\/\s*(?:精修\s*\d+ms|无精修))\)/g, ' ')
-      .trim()
-    return {
-      kind: 'final',
-      text,
-      raw: trimmed,
-      audioS: paren ? Number(paren[1]) : -1,
-      refineMs: paren && paren[2] ? Number(paren[2]) : -1,
-      startS: span ? Number(span[1]) : -1,
-      endS: span ? Number(span[2]) : -1,
-      why: (m[1] ?? '').trim(),
-    }
-  }
-  m = /^\[partial\s+([\d.]+)s\]\s*(.*)$/.exec(trimmed)
-  if (m) return { kind: 'partial', text: (m[2] ?? '').trim(), raw: trimmed, atS: Number(m[1]) }
-  if (/^\[TEXT\]/.test(trimmed)) return { kind: 'summary', text: trimmed.replace(/^\[TEXT\]\s*/, ''), raw: trimmed }
-  return { kind: 'other', text: '', raw: trimmed }
-}
-
-/** Split a worker stdout chunk into lines, honouring the \r-rewritten partials. */
-export function splitAsrChunks(buf, carry = '') {
-  const text = carry + (Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf ?? ''))
-  const parts = text.split(/[\r\n]/)
-  return { lines: parts.slice(0, -1).filter((x) => x.trim()), carry: parts[parts.length - 1] ?? '' }
-}
-
-/**
- * Persistent ASR worker. Feed it PCM bytes, listen for finals.
- */
-export class AsrWorker {
-  constructor({ script, python = 'python3', chunkMs = 160, frameMs = 60, extraArgs = [], log, onFinal, onPartial } = {}) {
-    if (!script) throw new Error('AsrWorker needs asr_live.py (set DUCK_PKG_DIR)')
-    this.script = script
-    this.python = python
-    this.args = [script, '--pcm-stdin', '--chunk', String(chunkMs), '--frame-ms', String(frameMs), ...extraArgs]
-    this.log = log
-    this.onFinal = onFinal
-    this.onPartial = onPartial
-    this.child = null
-    this.carry = ''
-    this._finals = []
-    this._partials = 0
-    this.bytes = 0
-    this.startedAt = 0
-    this.droppedWhileSpeaking = 0
-    /** Gate closed while the duck talks or the tail guard runs (half-duplex). */
-    this.gateOpen = () => true
-    /**
-     * Capability flags the voice loop reads. `partials` is what decides whether barge-in can
-     * act at all (see VoiceLoop.canBarge), so it has to be declared here rather than inferred
-     * from whether onPartial happens to be assigned -- the loop assigns it unconditionally.
-     */
-    this.partials = true
-    this.backend = 'local'
-  }
-
-  start() {
-    if (this.child) return this
-    const t0 = Date.now()
-    // PYTHONUNBUFFERED is not a nicety: python block-buffers stdout when it is a
-    // pipe, so a whole sentence of partials and the final sit in an 8 KB buffer and
-    // the duck never answers. duck_asr.sh got away with it because its child was
-    // attached to a terminal, where stdout is line-buffered.
-    this.child = spawn(this.python, this.args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
-    })
-    this.startedAt = t0
-    this.log?.req?.('asr.spawn', { script: this.script, args: this.args.slice(1).join(' ') })
-    let modelReady = false
-    // Line handling is async (a final may take seconds: LLM plus speech), and data
-    // events do not wait for each other. Serialise them through a promise chain --
-    // otherwise two utterances answer each other out of order and the carry buffer
-    // races, which is the sort of corruption that shows up once every fifty turns.
-    let tail = Promise.resolve()
-    this.child.stdout.on('data', (b) => {
-      const { lines, carry } = splitAsrChunks(b, this.carry)
-      this.carry = carry
-      tail = tail.then(async () => {
-        for (const line of lines) await this._line(line, (m) => (modelReady = m))
-      })
-    })
-    this.child.stderr.on('data', (b) => {
-      // Model loading and VAD warnings land here; only the last few lines matter.
-      this.lastErr = ((this.lastErr ?? '') + b.toString()).slice(-500)
-    })
-    this.child.on('close', (code) => {
-      this.log?.res?.('asr.worker', { exit: code ?? -1, ms: Date.now() - t0, finals: this._finals.length, partials: this._partials })
-      this.child = null
-      if (code !== 0 && this.lastErr) this.log?.warn?.('asr.worker_stderr', { tail: this.lastErr.slice(-240) })
-    })
-    this.child.on('error', (e) => this.log?.error?.('asr.spawn_failed', { err: String(e?.message ?? e) }))
-    return this
-  }
-
-  async _line(line, markReady) {
-    const p = parseAsrLine(line)
-    if (p.kind === 'final') {
-      this._finals.push(p)
-      this.log?.res?.('asr.final', { chars: p.text.length, audio_s: p.audioS, refine_ms: p.refineMs, since_spawn_ms: Date.now() - this.startedAt })
-      // The handler is awaited nowhere: nothing up the stack can see it throw, so an
-      // error here would silently eat the turn -- the duck hears a sentence and says
-      // nothing, and the log looks clean. Log it loudly instead.
-      try {
-        await this.onFinal?.(p)
-      } catch (e) {
-        this.log?.error?.('asr.final_handler', { err: String(e?.stack ?? e).slice(0, 400), text: p.text })
-      }
-      markReady(true)
-    } else if (p.kind === 'partial') {
-      this._partials++
-      this.log?.debug?.('asr.partial', { chars: p.text.length, at_s: p.atS })
-      try {
-        await this.onPartial?.(p)
-      } catch (e) {
-        this.log?.warn?.('asr.partial_handler', { err: String(e?.message ?? e).slice(0, 200) })
-      }
-    } else if (p.kind === 'summary') {
-      this.log?.info?.('asr.summary', { line: p.text })
-    } else if (line) {
-      this.log?.debug?.('asr.line', { line: line.slice(0, 120) })
-    }
-  }
-
-  /**
-   * Hand PCM bytes to the worker. Refuses while the gate is shut and says how much
-   * was discarded: a duck that answers itself must be visible in the numbers.
-   * @returns {boolean} whether the bytes went through
-   */
-  feed(chunk) {
-    if (!this.child?.stdin?.writable) return false
-    if (!this.gateOpen()) {
-      this.droppedWhileSpeaking += chunk.length
-      return false
-    }
-    this.bytes += chunk.length
-    return this.child.stdin.write(chunk)
-  }
-
-  finals() {
-    return this._finals.slice()
-  }
-
-  stats() {
-    return {
-      bytes_in: this.bytes,
-      bytes_dropped: this.droppedWhileSpeaking,
-      finals: this._finals.length,
-      partials: this._partials,
-      running: Boolean(this.child),
-    }
-  }
-
-  async stop() {
-    const child = this.child
-    if (!child) return
-    this.child = null
-    try {
-      child.stdin?.end()
-    } catch {}
-    child.kill('SIGTERM')
-    // Model teardown on a 2 GB machine is not instant; give it a moment, then stop
-    // waiting rather than hanging the CLI on exit.
-    await new Promise((r) => {
-      const t = setTimeout(() => {
-        try {
-          child.kill('SIGKILL')
-        } catch {}
-        r()
-      }, 2500)
-      child.on('close', () => {
-        clearTimeout(t)
-        r()
-      })
-    })
-  }
-}
-
 /**
  * Capture on the board, streamed into the worker. Uses the raw SSH channel: the
  * text channel pipes through `tr`, whose block buffering would deliver audio in
@@ -525,11 +282,11 @@ export class Keepalive {
       // explicit path bought an error message instead of a working microphone.
       if (!this.local) {
         const base = String(this.remote).split('/').pop()
-        const found = findAsrHelper(base, this.pkgDir)
+        const found = findScript(base)
         if (!found.script) {
           return {
             ok: false,
-            why: `板上没有 ${this.remote}，包里也找不到 ${base}（设 DUCK_KEEPALIVE_SCRIPT 或 DUCK_PKG_DIR）`,
+            why: `not on the board and not in this repo either: ${base} (set asr.keepaliveScript / DUCK_KEEPALIVE_SCRIPT)`,
             tried: found.tried,
           }
         }

@@ -21,16 +21,17 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
-import { findAsrHelper } from '../listen/asr.js'
+import { findScript } from '../transport/scripts.js'
 
 /**
- * Locate bt_ensure.sh the way every other package script is located -- through
- * findAsrHelper, so there is one answer to "where do the package scripts live". Its own
- * list of candidate directories is how this file and listen/asr.js would drift.
+ * Locate bt_ensure.sh. `pkgDir` stays in the signature because callers pass it, and is
+ * deliberately ignored: the script lives in this repository's scripts/ now, so a
+ * caller-supplied root is a second opinion nobody asked for. An explicit override still wins --
+ * an operator testing a modified copy has to be able to point at it.
  */
-export function findBtEnsureScript(pkgDir, override = '') {
+export function findBtEnsureScript(pkgDir, override = '') { // eslint-disable-line no-unused-vars
   if (override && existsSync(override)) return { script: override, dir: path.dirname(override), tried: [override] }
-  const found = findAsrHelper('bt_ensure.sh', pkgDir)
+  const found = findScript('bt_ensure.sh')
   return { ...found, override: override || '' }
 }
 

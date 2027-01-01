@@ -243,7 +243,10 @@ export class HttpAsr {
       margin_ms: [this.o.prerollMs ?? 500, this.o.tailMs ?? 500], merge_ms: this.o.mergeMs ?? 700,
       // Say the degraded thing out loud at startup rather than letting the operator
       // discover it during the first interruption.
-      partials: false, barge_in: 'partial 停词在本后端不生效（需要时用 asr.backend=local）',
+      // Nothing on this side acts on hearing-while-the-duck-speaks any more: barge-in was
+      // removed with the backend that could produce partials. The flag stays because loop.js
+      // writes its microphone gate against it.
+      partials: false,
     })
     return this
   }

@@ -23,12 +23,12 @@ import { makeSpeaker } from './speak/player.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
-import { AsrWorker, Capture, Keepalive, findAsrScript, resolveSource, SOURCE_COMMANDS, probeSource } from './listen/asr.js'
+import { Capture, Keepalive, resolveSource, SOURCE_COMMANDS, probeSource } from './listen/audioSource.js'
 import { MicRouter } from './listen/micRouter.js'
 import { InputNodeWatcher } from './listen/nodeEvents.js'
 import { ensureHeadset, findBtEnsureScript, planBtEnsure } from './audio/headset.js'
 import { makeAsr } from './listen/factory.js'
-import { findVadWorker } from './listen/vadWorker.js'
+import { findVadWorker, defaultModelDir, vadModelPresent } from './listen/vadWorker.js'
 import { replayWav } from './listen/replay.js'
 import { parseListenTokens } from './listen/args.js'
 
@@ -235,19 +235,21 @@ async function main(argv) {
         },
       })
       const secs = Number(listenArgs.windowSec)
-      // Which recogniser runs decides which script has to exist: `local` needs the 1.4 GB
-      // dual engine, `http` needs only the 2 MB VAD (the endpoint detector lives on this
-      // side because the service is never told where a sentence ends).
-      const http = String(cfg.values['asr.backend']) === 'http'
-      // Two different searches, and the thing that must exist is a field of the result:
-      // the VAD worker now ships inside this repo, the local recogniser still lives in the
-      // package. Reading `.script` off both was safe when both were scripts.
-      const found = http
-        ? findVadWorker(cfg.values['transport.pkgDir'])
-        : findAsrScript(cfg.values['transport.pkgDir'])
-      const needed = http ? found.worker : found.script
-      if (!needed) {
-        log.error('asr.missing', { backend: cfg.values['asr.backend'], need: http ? 'vad.worker.mjs' : 'asr_live.py', tried: found.dir, hint: http ? 'vad.worker.mjs belongs in src/listen/ (DUCK_VAD_WORKER points at another copy)' : 'set DUCK_PKG_DIR to the duck package root (the folder containing asr/)' })
+      // The one thing that has to exist on disk for listening to work. Recognition itself is
+      // an HTTP call -- its absence shows up as a request error and is reported there -- but
+      // "when did this sentence end" is answered locally, because the service is never told
+      // anything about time, and that answer needs the VAD worker and its model.
+      const found = findVadWorker()
+      if (!found.worker) {
+        log.error('asr.missing', { need: 'vad.worker.mjs', tried: found.dir, hint: 'vad.worker.mjs belongs in src/listen/ (DUCK_VAD_WORKER points at another copy)' })
+        return 4
+      }
+      if (!vadModelPresent(cfg.values['asr.modelDir'] || defaultModelDir())) {
+        log.error('vad.model.missing', {
+          need: 'vad/silero_vad.onnx',
+          looked_in: String(cfg.values['asr.modelDir'] || defaultModelDir()),
+          hint: 'put the Silero VAD model in models/ (see models/README.md) or set DUCK_ASR_DIR; without it nobody decides when a sentence ends, so the duck cannot hear',
+        })
         return 4
       }
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
@@ -265,13 +267,10 @@ async function main(argv) {
           brain,
           log,
           aliases: cfg.values['steer.aliases'],
-          barge: cfg.values['barge.enabled'],
-          bargeCooldownMs: cfg.values['barge.cooldownMs'],
-          echoWindowMs: cfg.values['barge.echoWindowMs'],
-          echoThreshold: cfg.values['barge.echoThreshold'],
+          echoWindowMs: cfg.values['echo.windowMs'],
+          echoThreshold: cfg.values['echo.threshold'],
           onTurn: (t) => {
             if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
-            else if (t.kind === 'barge') process.stdout.write('🤫 闭嘴了（打断词）\n')
           },
         })
         let heard = ''
@@ -319,7 +318,7 @@ async function main(argv) {
           process.stdout.write('🎧 耳机麦不在板上，开始强制连接（这期间请戴上耳机 / 在手机上断开它）\n')
           btAttempt = await ensureHeadset({
             script: findBtEnsureScript(
-              cfg.values['transport.pkgDir'],
+              '',
               String(cfg.values['listen.btScript'] || ''),
             ).script,
             rounds: btPlan.rounds,
@@ -423,13 +422,10 @@ async function main(argv) {
         log,
         aliases: cfg.values['steer.aliases'],
         maxTurns: Number(listenArgs.turns),
-        barge: cfg.values['barge.enabled'],
-        bargeCooldownMs: cfg.values['barge.cooldownMs'],
-        echoWindowMs: cfg.values['barge.echoWindowMs'],
-        echoThreshold: cfg.values['barge.echoThreshold'],
+        echoWindowMs: cfg.values['echo.windowMs'],
+        echoThreshold: cfg.values['echo.threshold'],
         onTurn: (t) => {
           if (t.kind === 'stop') process.stdout.write(`🤫 闭嘴了（${t.text}）\n`)
-          else if (t.kind === 'barge') process.stdout.write('🤫 闭嘴了（打断词）\n')
           else if (t.kind === 'answer') process.stdout.write(`\n👂 ${t.text}  → 首声 ${t.ttfaMs}ms\n`)
         },
       })

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Thin transport shim: reuse speak/scripts/duckssh.sh verbatim and only *append*
-# control-master + keepalive options to _DUCK_SSH_OPTS.
+# Thin transport shim: the real logic is in ./duckssh.sh (same directory), and this file only
+# *appends* control-master + keepalive options to _DUCK_SSH_OPTS.
 #
-# Why not reimplement: duckssh.sh already solves the three things that repeatedly
-# bit us by hand -- askpass must live on native FS (never on a /c mount), scp
-# prints only a Warning line on success (grep would make `set -e` scripts die
-# silently), and duckssh() runs `tr -d '\r'` + `2>&1` which is fatal for binary
-# streams. Binary goes through duckbin(), always.
+# Why a shim at all: duckssh.sh already solves the things that repeatedly bit us by hand --
+# askpass must live on native FS (never on a /c mount), scp prints only a Warning line on
+# success (grep would make `set -e` scripts die silently), and duckssh() runs `tr -d '\r'` +
+# `2>&1` which is fatal for binary streams. Binary goes through duckbin(), always.
+#
+# It used to be found outside this repository, and ssh.sh probed two possible locations for
+# it. That is gone: the library is in this directory, so there is one place it can be and a
+# missing file is a broken checkout, not a search-path problem.
 #
 # Usage (called by src/transport/pool.js, usable by hand):
 #   bash ssh.sh probe                     # print resolved host + mux state
@@ -17,18 +20,10 @@
 #   bash ssh.sh ctl                       # ensure the multiplexed master exists
 set -euo pipefail
 
-# --- locate the duck package ------------------------------------------------
-DUCK_PKG_DIR="${DUCK_PKG_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
-# Every duck command goes through this file, and duckssh.sh moved with the rest of the
-# package under duck-archive/ on 2026-12-30. Probe both layouts: an exported DUCK_PKG_DIR can
-# predate the move, and a hard-coded single path turns tidying into "every board command
-# exits 3".
-DUCKSSH_LIB=""
-for cand in "$DUCK_PKG_DIR/duck-archive/speak/scripts/duckssh.sh" "$DUCK_PKG_DIR/speak/scripts/duckssh.sh"; do
-  if [ -r "$cand" ]; then DUCKSSH_LIB="$cand"; break; fi
-done
-if [ -z "$DUCKSSH_LIB" ]; then
-  echo "ssh.sh: cannot read duckssh.sh under $DUCK_PKG_DIR (set DUCK_PKG_DIR to the folder containing speak/)" >&2
+# --- locate the transport library -----------------------------------------------------
+DUCKSSH_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/duckssh.sh"
+if [ ! -r "$DUCKSSH_LIB" ]; then
+  echo "ssh.sh: cannot read $DUCKSSH_LIB -- the transport library belongs in src/transport/ next to this file" >&2
   exit 3
 fi
 

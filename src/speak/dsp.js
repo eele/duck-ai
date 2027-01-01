@@ -13,7 +13,8 @@ import { readWav, writeWav, floatToInt16, peakOf } from '../audio/wav.js'
  *
  * The recipe itself is not a judgement made here. Every default in DSP_DEFAULTS was
  * measured with speak/scripts/tts_clarity.py (synthesis -> ASR -> CER against known text),
- * and the numbers and the rejected alternatives are in duck-archive/speak/README.md. vibrato
+ * and the rejected alternatives are in the archive's speak/README (documentation only: this
+ * program reads nothing from there at runtime). vibrato
  * is a moving formant and rasp is added noise, so both buy "duck-like" with intelligibility;
  * that trade belongs to a human with a measurement, which is why every parameter stays a
  * parameter.

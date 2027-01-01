@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { planSwitch, MicRouter } from '../src/listen/micRouter.js'
-import { SOURCE_COMMANDS, pcmLevel, Keepalive, BT_SOURCE_QUERY, pickBluezSource, resolveSource } from '../src/listen/asr.js'
+import { SOURCE_COMMANDS, pcmLevel, Keepalive, BT_SOURCE_QUERY, pickBluezSource, resolveSource } from '../src/listen/audioSource.js'
 // WATCH_DEBUG=1 prints every router log line, for when a decision silently comes back 'none'.
 if (process.env.WATCH_DEBUG) {
   const orig = globalThis.console
