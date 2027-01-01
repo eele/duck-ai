@@ -717,6 +717,20 @@ test('"the node is gone" is not reported as "the microphone is deaf"', async () 
   assert.ok(!events.some(([, ev]) => ev === 'mic.deaf'), 'a removed node is not evidence about a microphone')
   assert.equal(router._deafStreak, 0)
 
+  // ...and it says it again the next time the same thing happens. The latch that keeps this report
+  // off every window used to be keyed per-src forever, so after one disconnect/reconnect cycle the
+  // second disconnect produced no mic.gone, no console line and no prompt sound - reported as
+  // 只有第一次耳机连接和断开有提示音. A latch keyed to a state is reset by the state.
+  router.onNodes({ added: [BT_NODE], removed: [], known: [BT_NODE, ONBOARD_NODE] })
+  await router.refresh('headset_appeared')
+  router.tap(ZEROS)
+  await router._lastRefresh
+  await router.refresh('deaf-check')
+  router.onNodes({ added: [], removed: [BT_NODE], known: [ONBOARD_NODE] })
+  await router.refresh('deaf-check')
+  assert.equal(seen.filter((e) => e.kind === 'gone').length, 2,
+    'back online voids the latch, so the next disappearance is news again')
+
   // Same zeros, but the node IS in PipeWire: now it is a real accusation, with the fields that
   // make it checkable (node present, keepalive state) instead of a mood.
   const board2 = fakeBoard({ bt: true, btBuf: ZEROS, onboardAmplitude: 1900 })

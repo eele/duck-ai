@@ -341,8 +341,19 @@ export class MicRouter {
             note: '正在收音的节点已经不在 PipeWire 里了（不是"聋"，是"不在了"）' +
               (this.exclusive ? '；独占模式保持这条路由，耳机回来会自动接上' : '；下一轮按计划书换麦'),
           })
+          // The arrival latch is void too: the node leaving is what makes "it came back"
+          // worth saying again next time.
+          this._announcedSrc = ''
           this.onEvent?.({ kind: 'gone', current: { ...this.current }, exclusive: this.exclusive, live_inputs: known.length })
         }
+      } else if (this._announcedGone && known?.length && this.current.src && known.includes(this.current.src)) {
+        // The node reported missing is online again, so the latch that kept that message off every
+        // tick must not outlive the fact it was about. It was `once per src, forever`: the second
+        // disconnect produced no mic.gone, no console line and no prompt sound at all, which is how
+        // 「只有第一次耳机连接和断开有提示音」 was reported. A latch keyed to a state is reset by
+        // the state, not by a counter.
+        this._announcedGone = ''
+        this._announcedSrc = ''
       }
       let mode = this.mode
       let reopenForArrival = ''
@@ -676,6 +687,10 @@ export class MicRouter {
     this._deafStreak = 0
     this._deafAnnounced = false
     this._deafLadder = 0
+    // Same reason as the deaf latches above: this node went away and came back, so everything the
+    // router already told the operator about it is a statement about a node that no longer exists.
+    this._announcedGone = ''
+    this._announcedSrc = ''
     this.recaptures++
     this._lastRecapture = Date.now()
     settled(() => this.capture.start())

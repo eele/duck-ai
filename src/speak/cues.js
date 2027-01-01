@@ -303,12 +303,16 @@ export function makeBtCues(deps) {
    */
   const onRouterEvent = (evt) => {
     if (!enabled || !evt) return Promise.resolve('off')
-    if (evt.kind === 'switch' || evt.kind === 'gone') said.clear()
     const id = cueForRouterEvent(evt)
+    // One failure episode ends when the link goes away - by the node disappearing, or by the router
+    // committing away from it. That is when the next appearance becomes a new fact.
+    if (evt.kind === 'gone' || (evt.kind === 'switch' && id === 'bt_gone')) said.clear()
     if (!id) return Promise.resolve('ignored')
-    // Only a refusal is per-episode: it repeats by design. A commit edge is a real transition and
-    // is governed by the time-debounce alone.
-    const once = evt.kind === 'refuse' ? `refuse:${evt.decision?.to || evt.to || ''}` : ''
+    // One sentence per appearance, from whichever edge reaches it first. A refusal and the commit
+    // that follows it half a minute later are ONE event to the person wearing them; the log showed
+    // two identical 娃哦，蓝牙连上了 26 s apart because the commit cleared the gate.
+    const src = evt.decision?.to || evt.to || evt.current?.src || ''
+    const once = id === 'bt_arrived' && src ? `bt:${src}` : ''
     return play(id, `${evt.kind}:${id}`, once)
   }
 
@@ -351,7 +355,7 @@ export function makeBtCues(deps) {
  *  - `arrived` (a probe is starting) and `defer` stay silent: the former is not yet a fact, and
  *    the latter would repeat what the switch is about to say.
  */
-export function cueForRouterEvent({ kind, decision, to = '', prevKind = '' }) {
+export function cueForRouterEvent({ kind, decision, to = '', current, prevKind = '' }) {
   if (kind === 'gone') return 'bt_gone'
   if (kind === 'switch') {
     if (decision?.kind === 'bt') return 'bt_arrived'
@@ -363,6 +367,11 @@ export function cueForRouterEvent({ kind, decision, to = '', prevKind = '' }) {
     return left ? 'bt_gone' : ''
   }
   if (kind === 'refuse' && /^bluez/i.test(String(decision?.to || to))) return 'bt_arrived'
+  // The capture stream was re-hung on an earbud node that had gone away and come back (same name,
+  // destroyed and recreated underneath us). That is the link coming back, measured by reopening
+  // the stream on it - and it is the path every reconnect after the first takes, because the route
+  // never changed. Leaving it unmapped is what made 只有第一次有提示音.
+  if (kind === 'recaptured' && /^bluez/i.test(String(current?.src || to))) return 'bt_arrived'
   // Emitted when the earbud route this session requires has no mic to route to - which is
   // what the operator needs to hear as: the link we depended on is not carrying us.
   if (kind === 'exclusive_conflict') return 'bt_gone'

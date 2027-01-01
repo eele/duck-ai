@@ -360,7 +360,11 @@ test('the mapping from router event to prompt is a table, and the table is argue
     [{ kind: 'arrived', to: bt }, ''],
     [{ kind: 'defer', to: bt }, ''],
     [{ kind: 'deaf', current: { kind: 'bt' } }, ''],
-    [{ kind: 'recaptured', current: { src: bt } }, ''],
+    // The reconnect path after the first one: the route never changed, so the only event is that
+    // the stream was re-hung on a node with the same name that had been destroyed and rebuilt.
+    // Unmapped, every reconnect after the first was silent (只有第一次有提示音).
+    [{ kind: 'recaptured', current: { src: bt }, reason: 'headset_reappeared' }, 'bt_arrived'],
+    [{ kind: 'recaptured', current: { src: 'alsa_input.onboard' } }, ''],
     [{ kind: 'waiting', mode: 'airpods' }, ''],
   ]
   for (const [ev, want] of cases) {
@@ -416,16 +420,26 @@ test('one refusal gets one sentence, no matter how often the router re-plans', a
   assert.equal(spoken(), 1, 'the second, third and fourth do not')
   assert.equal(suppressedByEpisode(), 3)
 
-  // The route itself changed (a commit, then the node went away): the next refusal is a new
-  // episode and gets its sentence again - same node, same reason.
+  // The commit that follows the refusal half a minute later is the SAME appearance to the person
+  // wearing them: one sentence, not two. (The log had 娃哦，蓝牙连上了 twice, 26 s apart.)
   await h.cues.onRouterEvent({ kind: 'switch', decision: { kind: 'bt', from: 'alsa_input.aic3104', to: src } })
-  const afterCommit = spoken()
-  await h.cues.onRouterEvent({ kind: 'gone', current: { kind: 'bt' } })
-  await refuse()
-  assert.equal(spoken(), afterCommit + 2, 'the commit cue, the gone cue, then a fresh refusal cue')
+  assert.equal(spoken(), 1, 'the commit edge belongs to the same appearance')
+
+  // A rebuild on that same node is also the same appearance, not a new one.
+  await h.cues.onRouterEvent({ kind: 'recaptured', current: { src }, reason: 'headset_reappeared' })
+  assert.equal(spoken(), 1, 'and so is a stream reopened on it')
+
+  // The link went away: every later appearance is news again, which is exactly the case the user
+  // reported as 只有第一次耳机连接和断开有提示音.
+  await h.cues.onRouterEvent({ kind: 'gone', current: { kind: 'bt', src } })
+  assert.equal(spoken(), 2, 'leaving gets its own sentence')
+  await h.cues.onRouterEvent({ kind: 'recaptured', current: { src }, reason: 'headset_reappeared' })
+  assert.equal(spoken(), 3, 'coming back gets its own sentence again')
+  await h.cues.onRouterEvent({ kind: 'gone', current: { kind: 'bt', src } })
+  assert.equal(spoken(), 4, 'and leaving again is not swallowed by a latch that never reset')
 
   // A different node is a different fault inside the same episode.
   await h.cues.onRouterEvent({ kind: 'refuse', decision: { to: 'bluez_input.OTHER.0', reason: 'no_audio' } })
-  assert.equal(spoken(), afterCommit + 3)
+  assert.equal(spoken(), 5)
   fs.rmSync(h.dir, { recursive: true, force: true })
 })
