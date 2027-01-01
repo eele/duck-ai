@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process'
 import { loadConfig } from '../src/config.js'
 import { Logger } from '../src/log.js'
 import { Board } from '../src/transport/pool.js'
-import { resolveSource, recordCommand, pcmLevel, Keepalive } from '../src/listen/asr.js'
+import { resolveSource, recordCommand, pcmLevel, Keepalive } from '../src/listen/audioSource.js'
 import { pcmToWav } from '../src/listen/asrHttp.js'
 
 const argv = process.argv.slice(2)
