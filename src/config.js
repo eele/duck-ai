@@ -137,14 +137,27 @@ export const DEFAULTS = {
   // Mid-session microphone routing. The headset is a shared device that connects and leaves
   // on its own, so picking once at startup is wrong in both directions; see micRouter.js.
   'listen.inputWatch': { env: 'DUCK_LISTEN_INPUT_WATCH', def: true, kind: 'bool' },
-  // How long an exclusive headset session may sit, deaf, waiting for the earbuds to appear,
+  // How long an exclusive headset session may sit, deaf, waiting for the earbuds to appear
   // instead of exiting the moment the startup probe finds nothing. Waiting is not falling
   // back: the onboard mic stays gated off and the router opens the capture the instant a
-  // headset node shows up and measures well. Bounded because an unbounded wait is a server
-  // that looks alive and answers nobody -- the fast failure this replaces was at least one
-  // honest measurement. 0 restores fail-fast. Needs listen.inputWatch: with the router off
-  // nothing would ever open the capture, so the wait would be a guaranteed timeout.
-  'listen.waitSourceS': { env: 'DUCK_LISTEN_WAIT_SOURCE_S', def: 90, kind: 'float' },
+  // headset node shows up and measures well.
+  //
+  // Default is -1: WAIT FOREVER. The 90 s window that shipped first was still a program
+  // quitting on its own, and the operator's constraint is the opposite one -- the duck is
+  // standing in a room and is supposed to still be there when the earbuds come back. An
+  // unbounded wait is only dangerous when it is also SILENT, so the bound was replaced by
+  // a heartbeat (listen.waitBeatS) that says which of the two waiting states we are in:
+  // no headset node at all, or a node that exists and cannot be measured through (a link
+  // parked on a2dp-sink). The second one is the real fault in this area and it now waits
+  // OUT LOUD. 0 restores the fast failure; a positive number bounds it.
+  // Needs listen.inputWatch: with the router off nothing would ever open the capture, so
+  // waiting would be a guaranteed nothing.
+  'listen.waitSourceS': { env: 'DUCK_LISTEN_WAIT_SOURCE_S', def: -1, kind: 'float' },
+  // How often the wait proves it is alive: one line naming the state, how long so far, and
+  // that the onboard mic is still muted by us. Silence is what made the bounded version
+  // feel safe, and silence is also what makes a live process indistinguishable from a dead
+  // one on a console-only log (F14).
+  'listen.waitBeatS': { env: 'DUCK_LISTEN_WAIT_BEAT_S', def: 30, kind: 'float' },
   'listen.inputPollS': { env: 'DUCK_LISTEN_INPUT_POLL_S', def: 5, kind: 'float' },
   'listen.switchProbeS': { env: 'DUCK_LISTEN_SWITCH_PROBE_S', def: 1.5, kind: 'float' },
   // Below this peak a probe window is digital zero, not a quiet room.
@@ -168,6 +181,17 @@ export const DEFAULTS = {
   // `start airpods` additionally mutes the onboard source on the board, so nothing else on the
   // machine can hear through it while the duck believes it is listening through the earbuds.
   'listen.exclusiveGate': { env: 'DUCK_LISTEN_EXCLUSIVE_GATE', def: true, kind: 'bool' },
+  // Say out loud when the ears change. The cues are pre-baked clips (assets/cues, baked by
+  // tools/bake_cues.mjs with the same Donald recipe), NOT live synthesis: a status cue that
+  // depends on a network service cannot report the network, and a cue that takes 1.3 s to
+  // start has already been noticed by the person. They fire on the router's COMMIT edges, not
+  // on a raw BlueZ "connected" -- see src/speak/cues.js.
+  'speak.btCues': { env: 'DUCK_SPEAK_BT_CUES', def: true, kind: 'bool' },
+  // A link that flaps must not turn the duck into a broken record: one cue per id per window.
+  'speak.cueDebounceS': { env: 'DUCK_SPEAK_CUE_DEBOUNCE_S', def: 5, kind: 'float' },
+  // The duck does not talk over itself, but it also does not queue forever: a cue that lands
+  // after this is dropped and logged, because a late "蓝牙连上了" is misinformation about now.
+  'speak.cueWaitS': { env: 'DUCK_SPEAK_CUE_WAIT_S', def: 8, kind: 'float' },
   // Override only. Empty means "the bt_keepalive.sh shipped in this repository's scripts/",
   // which is what almost everyone wants; a required-but-undocumented path is how a shipped
   // script ends up looking like a missing dependency.

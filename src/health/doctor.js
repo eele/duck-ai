@@ -8,12 +8,15 @@
  * which is why it is console-only and prints why each item failed.
  */
 import path from 'node:path'
+import fs from 'node:fs'
+import crypto from 'node:crypto'
 import { detectMic } from '../audio/mic.js'
 import { findBtEnsureScript } from '../audio/headset.js'
 import { findScript } from '../transport/scripts.js'
 import { findVadWorker, defaultModelDir, vadModelPresent } from '../listen/vadWorker.js'
 import { rubberbandVersion } from '../speak/dsp.js'
-import { findWorker } from '../speak/ttsDaemon.js'
+import { findWorker, dspRequestFor } from '../speak/ttsDaemon.js'
+import { cueIds, defaultCueDir, readCueManifest } from '../speak/cues.js'
 import { ARROW } from '../log.js'
 
 const OK = 'ok'
@@ -116,6 +119,64 @@ export async function runDoctor(board, camera, cfg, log) {
   )
   const sinkId = /\*\s+(\d+)/.exec(sink.text.replace(/\r/g, ''))?.[1] ?? ''
   push('audio.sink', sinkId ? OK : FAIL, `default_sink_node=${sinkId || 'none'} :: ${sink.text.replace(/\s+/g, ' ').trim().slice(0, 90)}`)
+
+  // 4b. The two Bluetooth prompts: local files only, no service touched.
+  //
+  // They are checked here because they fail in the one moment nobody is watching: the headset
+  // link dropping during a conversation, when the duck either says nothing or repeats a line
+  // recorded under a voice the duck no longer has. Neither is a runtime error, so nothing else
+  // would ever mention it.
+  //
+  // The voice lag is reported and not fixed. A baked clip is a snapshot of the config at bake
+  // time, so after a voice change the prompts keep the old voice until somebody re-bakes; and a
+  // health check that synthesised to repair it would make `doctor` depend on the very service it
+  // exists to test.
+  const cueDir = defaultCueDir()
+  const cueManifest = await readCueManifest(cueDir)
+  const baked = cueManifest?.cues || {}
+  const missing = []
+  const stale = []
+  for (const id of cueIds()) {
+    const file = path.join(cueDir, `${id}.wav`)
+    if (!fs.existsSync(file)) {
+      missing.push(id)
+      continue
+    }
+    const want = baked[id]?.md5 || ''
+    const have = crypto.createHash('md5').update(fs.readFileSync(file)).digest('hex')
+    if (want && want !== have) stale.push(`${id}(md5≠manifest)`)
+  }
+  const live = dspRequestFor(v)
+  const drift = []
+  if (cueManifest?.request) {
+    for (const [k, val] of Object.entries(live)) {
+      if (k === 'url') continue // which service answers is not part of the voice
+      if (cueManifest.request[k] !== val) drift.push(`${k}=${cueManifest.request[k]}→${val}`)
+    }
+  }
+  const cuesOn = v['speak.btCues'] !== false && v['speak.btCues'] !== 'false'
+  push(
+    'speak.bt_cues',
+    !cuesOn
+      ? WARN
+      : missing.length || stale.length
+        ? FAIL
+        : drift.length
+          ? WARN
+          : OK,
+    !cuesOn
+      ? '提示音已关闭（speak.btCues=false）：蓝牙断开/连上不会出声，事件本身仍会报在控制台'
+      : !cueManifest
+        ? `缺 assets/cues/manifest.json：文件在，但无法确认音色、时长与文本是否对应 → node tools/bake_cues.mjs`
+        : missing.length
+          ? `缺提示音 ${missing.join(', ')} → node tools/bake_cues.mjs`
+          : stale.length
+            ? `磁盘上的 wav 与 manifest 不一致 ${stale.join(', ')}（手改过文件？重烤以对齐）`
+            : drift.length
+              ? `音色已改但提示音未重烤：${drift.join(' ')}（现用 ${cueIds().map((i) => baked[i]?.dur).join('/')}s 的旧声）→ node tools/bake_cues.mjs`
+              : `${cueIds().length} 条已烤：${cueIds().map((i) => `${baked[i]?.file}=${baked[i]?.dur}s`).join(' ')}，音色跟随配置`,
+    { enabled: cuesOn, dir: cueDir },
+  )
 
   // 5. LLM endpoint
   let llm = { status: WARN, note: '' }

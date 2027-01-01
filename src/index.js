@@ -20,6 +20,7 @@ import { runDoctor } from './health/doctor.js'
 import { LlmClient, SYSTEM_PROMPT } from './llm/client.js'
 import { detectMic, gateOnboardMic, ensureOnboardUnmuted } from './audio/mic.js'
 import { makeSpeaker } from './speak/player.js'
+import { makeBtCues } from './speak/cues.js'
 import { DuckBrain } from './agent/brain.js'
 import { isStopWord } from './agent/persona.js'
 import { VoiceLoop } from './listen/loop.js'
@@ -31,6 +32,7 @@ import { makeAsr } from './listen/factory.js'
 import { findVadWorker, defaultModelDir, vadModelPresent } from './listen/vadWorker.js'
 import { replayWav } from './listen/replay.js'
 import { parseListenTokens } from './listen/args.js'
+import { startDeafWait } from './listen/deafWait.js'
 
 /** Silence is a stream event: it is what tells the VAD a sentence has finished. */
 async function replaySilence(worker, seconds) {
@@ -357,9 +359,12 @@ async function main(argv) {
       // the person asked for the headset only, the router exists to notice it, and somebody
       // set a budget. An incoming connection needs no help from us (earbuds page their last
       // device when they go in), so waiting is not the same thing as paging for a link.
-      const waitS = Number(cfg.values['listen.waitSourceS']) || 0
+      // -1 (the default) means wait forever; 0 means fail fast. NOT `|| 0`, which would
+      // turn the shipped default into the fast failure, and NOT `> 0` in the condition,
+      // which would turn it into 'never wait' as well.
+      const waitS = cfg.values['listen.waitSourceS']
       const waitSource = !foundSrc.src && exclusive && wantsHeadset(want)
-        && waitS > 0 && !!cfg.values['listen.inputWatch']
+        && waitS !== 0 && !!cfg.values['listen.inputWatch']
       if (!foundSrc.src && !waitSource) {
         // The hint has to distinguish "we never tried" from "we tried and it lied" -- the
         // script exits 0 when bluetoothctl accepted the link, which is not the same as the
@@ -449,6 +454,10 @@ async function main(argv) {
       }
 
       const speaker = makeSpeaker(cfg, board, log)
+      // Spoken cues for the ears. Fed from the SAME branches that print the human line, so the
+      // sentence the console shows and the sound the room hears are one fact with two
+      // renderings -- they cannot drift into disagreeing with each other.
+      const cues = makeBtCues({ board, log, values: cfg.values, speaker })
       const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
       const asr = makeAsr({ cfg, log })
       const loop = new VoiceLoop({
@@ -527,6 +536,10 @@ async function main(argv) {
           utteranceOpen: () => loop.open,
           onEvent: ({ kind, decision, probe, ref, keepalive, to, current, exclusive }) => {
             const nm = (k) => (k === 'bt' ? '耳机麦' : '板载麦')
+            // Captured before any branch rewrites it: "we left a headset" is a fact about the
+            // moment before this event, and by the time the cue has been awaited the ref holds
+            // the new kind.
+            const prevKind = currentKindRef.v
             const nums = probe && probe.samples
               ? `（rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
                 (ref && ref.samples ? `，现在的${nm(currentKindRef.v)}：rms=${ref.rms.toFixed(0)} 有声=${ref.voicedPct.toFixed(1)}%` : '') +
@@ -534,9 +547,11 @@ async function main(argv) {
               : ''
             if (kind === 'switch' && decision.kind === 'bt') {
               process.stdout.write(`🎧 耳机麦连上了 → 已切到耳机收音 ${keepalive?.ok ? '（保活已起）' : '（保活没起，耳机麦可能只送数字零！）'}\n   ${decision.to}\n`)
+              void cues?.fire('bt_arrived', 'switch_to_bt')?.catch?.(() => {})
               currentKindRef.v = 'bt'
             } else if (kind === 'switch') {
               process.stdout.write(`🔇 耳机不在了 → 已切回${nm(decision.kind)}收音\n   ${decision.to}\n`)
+              if (prevKind === 'bt') void cues?.fire('bt_gone', 'switch_from_bt')?.catch?.(() => {})
               currentKindRef.v = decision.kind
             } else if (kind === 'refuse') {
               const why = {
@@ -565,9 +580,11 @@ async function main(argv) {
               process.stdout.write(`🔇 ${current?.kind === 'bt' ? '耳机麦' : '板载麦'}的节点已经从 PipeWire 上消失了（不是聋，是不在了）\n` +
                 `   还在线上的是 ${current?.src ?? ''}；` +
                 `${exclusive ? '你要求只走耳机，所以保持这条路由，耳机回来会自动接上' : '正在按计划书换另一只麦'}\n`)
+              void cues?.fire('bt_gone', 'node_gone')?.catch?.(() => {})
             } else if (kind === 'exclusive_conflict') {
               process.stdout.write(`🔇 耳机麦不在了 —— 你要求只走耳机，所以没切回板载麦（现在是听不到的状态）。\n` +
                 `   耳机回来会自动接着用；要用板载麦请 node src/index.js start onboard\n`)
+              void cues?.fire('bt_gone', 'exclusive_conflict')?.catch?.(() => {})
             }
           },
         })
@@ -607,22 +624,16 @@ async function main(argv) {
       if (!waitSource) cap.start()
       let waitedMs = 0
       if (waitSource) {
-        process.stdout.write(
-          `⏳ 现在没有耳机麦，耳朵是空的（独占模式不换板载麦）。最多等 ${waitS}s：` +
-          `戴上耳机、或在手机上断开这条链路，节点一出现就会自动接上（这几秒 duck 说得出话，只是听不到）\n` +
-          `   要 duck 自己去 connect 这条链路：DUCK_BT_ENSURE=1；改用板载麦：Ctrl-C 后 start onboard\n`)
-        const until = Date.now() + waitS * 1000
-        // `cap.child` is the truth, not a log line: the router's commit path stops the
-        // capture, sets the source and starts it again, so a live child means a stream is
-        // actually running on a node that passed the measurement.
-        while (!cap.child && Date.now() < until) await new Promise((r) => setTimeout(r, 250))
-        waitedMs = Date.now() - (until - waitS * 1000)
-        if (!cap.child) {
-          // Same exit code as the old fast failure, but the report now carries the waiting:
-          // how long, and which input nodes were actually online while we waited.
+        const wait = startDeafWait({ cfg, log, cap, router, gate, lastNodes: () => lastNodes, want, waitS })
+        wait.announce()
+        waitedMs = await wait.run()
+        if (wait.timedOut()) {
+          // Only reachable with a positive listen.waitSourceS. Same exit code as the old fast
+          // failure, but the report carries the waiting: how long, and which input nodes were
+          // actually online while we waited.
           log.error('mic.no_source', {
             want, waited_ms: waitedMs, live_inputs: lastNodes.length,
-            nodes: lastNodes.slice(0, 4),
+            nodes: lastNodes.slice(0, 4), state: wait.state().state,
             hint: `等了 ${Math.round(waitS)}s 没等到耳机麦。要么它真的没连上这块板（DUCK_BT_ENSURE=1 让启动阶段自己去 connect），`
               + `要么连上了但 profile 停在 a2dp-sink（pactl set-card-profile bluez_card.<MAC 下划线> headset-head-unit-msbc）`
           })

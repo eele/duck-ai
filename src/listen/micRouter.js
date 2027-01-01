@@ -201,6 +201,8 @@ export class MicRouter {
     this._ref = []
     this._refBytes = 0
     this._refused = new Map()
+    // See lastRefusal(): the reason for the most recent refusal, kept for the deaf wait.
+    this._lastRefusal = null
     this._lastProbe = null
     this.switches = 0
     /**
@@ -496,6 +498,11 @@ export class MicRouter {
       }
       if (decision.action === 'refuse') {
         this._refused.set(decision.to, { at: Date.now(), reason: decision.reason })
+        // Remembered for the deaf wait's heartbeat: "a node is there and we cannot measure
+        // through it" is only useful if we can also say why we refused. Nothing else keeps
+        // this -- the per-target cooldown map holds the same string but no one can tell which
+        // target is the live candidate.
+        this._lastRefusal = { kind: 'refuse', reason: decision.reason, at: Date.now(), probe: this._lastProbe }
         this.onEvent?.({ kind: 'refuse', decision, probe: this._lastProbe, ref: this._lastRef })
         return decision
       }
@@ -695,7 +702,17 @@ export class MicRouter {
     return { ...r, started: !!r.ok }
   }
 
+  /**
+   * Why the router last said no to a candidate, or null. Read by the deaf wait to report
+   * WHY it is still waiting; cleared by a commit, because "there is a node we refused" while
+   * already listening through a node is a stale sentence.
+   */
+  lastRefusal() {
+    return this._lastRefusal || null
+  }
+
   async _commit(d) {
+    this._lastRefusal = null
     const toKind = d.kind
     // Order matters twice over. Leaving a headset has to stop the keepalive (an orphan keeps
     // playing its silent stream into a link that is gone), and entering one has to have the

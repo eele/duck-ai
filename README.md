@@ -151,19 +151,48 @@ PipeWire 一有节点增减就动。默认 `listen.inputEvents=true`；事件活
    被 SIGKILL 的会话来不及收尾也没关系：**下一次非独占启动会先把锁打开并说明**。
    不想静音：`DUCK_LISTEN_EXCLUSIVE_GATE=false`（那就只是路由层面的独占）。
 4. 启动阶段**不主动去连耳机**（`listen.btEnsure` 默认 `false`，2027-01-01 起）。耳机不在时
-   不再立刻退出：会话**聋着开工**，板载麦保持静音，最多等 `listen.waitSourceS` 秒（默认 90，
-   `0` = 恢复立即失败）。router 一看到耳机输入节点、量得过，就自己开第一条采集流——等待
-   不消耗轮数/`--seconds` 预算，也不算退回板载麦。等待故意有界：无限等待 = 一台看起来活着、
-   谁都不理的服务器，而我们换掉的那次快速失败至少是一次诚实的测量。超时仍 `mic.no_source`
-   退出，但带上等待期间的证据（等了多久、期间在线的输入节点有哪些）。让节点出现的办法是
-   戴上耳机 / 在手机上断开这条链路（入向连接不需要 duck 出手）；要 duck 自己 `connect`：
-   `DUCK_BT_ENSURE=1`（唯一 router 做不到的情况：链路被手机抢着）。
+   不再立刻退出：会话**聋着开工**，板载麦保持静音，`listen.waitSourceS` 默认 `-1` = **等到节点
+   出现为止**（正数 = 有界等待秒数，`0` = 恢复立即失败）。router 一看到耳机输入节点、量得过，
+   就自己开第一条采集流——等待不消耗轮数/`--seconds` 预算，也不算退回板载麦。
+   无限等待要变成立得住的东西，靠两样：每 `listen.waitBeatS` 秒**心跳一次并且分状态说话**，
+   区分 `no_headset_node`（板子上根本没有耳机节点 = 没戴/没连，安静等着就行）与
+   `node_present_unusable`（节点在、但量不过，router 的拒绝原因一起打出来；最常见是 profile
+   卡在 `a2dp-sink`，即链路被别人抢着当输出）。后者每拍都报，因为“耳机在但只能听别人”是故障，
+   不是等待中；只数 `cap.child` 是看不出这两者的区别的。另外这段等待是**借**板载静音门控的窗口，
+   所以板载麦在整个等待期间保持静音（别的进程也听不到它）。
+   让节点出现的办法是戴上耳机 / 在手机上断开这条链路（入向连接不需要 duck 出手）；要 duck
+   自己 `connect`：`DUCK_BT_ENSURE=1`（唯一 router 做不到的情况：链路被手机抢着）。
 
 判据只有两条硬的 + 一条相对的（`listen.deafPeak` 以下算数字零；`listen.deaderRatio`
 倍于当前麦的哑算“没在听”；相对是因为**安静房间在健康麦上也很低**，绝对阈值会把好麦判死）。
 参考电平来自当前采集的 2 秒滑动窗口（切完即清空：旧麦的电平不能拿来判新麦）。
 同一只耳机的第二次拒绝有 `listen.refuseCooldownS` 静默期，不每 5 秒重复刷屏。
 关掉整套：`DUCK_LISTEN_INPUT_WATCH=false`。
+
+### 蓝牙提示音：两条烤好的 wav，不是临时合成的话
+
+耳机连上/断开时，鸭子用内置喇叭说一句固定的话（`蓝牙断开了` / `娃哦，蓝牙连上了`）。
+四个不在表面的决定：
+
+- **触发在测量的边沿上，不在蓝牙事件上**。只听 router 提交后的 `switch`/`gone`，不听 BlueZ 的
+  “connected”——“蓝牙连上了”和“耳朵能用”是两回事，拿前者开嘴就是让鸭子撒谎。
+- **声音是烤好的**（`assets/cues/*.wav` + `manifest.json`），不是事件发生时去求 TTS 服务：
+  链路断掉那一秒恰好是服务最可能不在的一秒。文本写在 `src/speak/cues.js` 的 `CUES` 表里，
+  重烤：`node tools/bake_cues.mjs`；试听：`node tools/cue_demo.mjs bt_arrived`。
+- **输出设备写死为内置喇叭**（`pw-play --target=$N`，N 就是设音量用的那个 `wpctl` 编号）。
+  不带 `--target` 的 `pw-play` 走默认 sink，而默认 sink 可能就是刚断的那条蓝牙链路——那句
+  “蓝牙断开了”会被送到全世界唯一听不见的地方。`cue.spoken` 会打下 `sink_node=36`：这是证据，
+  不是“我说了”这句话。
+- **音色跟随配置，所以会落后**。烤出来的声音是烤那一刻配置的快照：改了音色不重烤，提示音就
+  还是旧声，而且不会报错。所以 `doctor` 有一行 `speak.bt_cues` 专门报这件事（`音色已改但提示音
+  未重烤：vibrato=8→45 …`），它只报不修——`doctor` 一旦为了修这个去调服务，它就依赖了它本该
+  检查的那个服务。
+
+去抖 `speak.cueDebounceS`（默认 5s，链路抢占时不要连珠炮）；鸭子正在说话时不插话，最多等
+`speak.cueWaitS` 秒，**过了就丢**（一句三秒前的“连上了”不是信息，是干扰）。关掉：
+`DUCK_SPEAK_BT_CUES=false`（事件本身仍会报在控制台）。为什么不用 `pw-dump` 解析 sink 编号：它的
+awk 里有转义引号，经过第二层转义后失效，id 拿不到就变成 `--target=0`，pw-play 对 0 号节点的选择是
+永远等下去（同一条命令、同一块板：wpctl 编号 1.7s 响完，pw-dump 版 20s 被超时挖掉）。
 
 ### Recogniser
 
@@ -510,17 +539,20 @@ The knobs that matter most:
 ## Tests
 
 ```bash
-npm test        # = node --test (no path argument on a mounted directory), 248 tests,
+npm test        # = node --test (no path argument on a mounted directory), 275 tests,
                 # no board and no network needed; one test skips when DUCK_ARCHIVE is unset
 ```
 
-Two of these tests are worth naming because they check things that are otherwise easy to
+Three of these tests are worth naming because they check things that are otherwise easy to
 lose. `test/vad.test.js` runs the shipped VAD worker over a recorded real conversation and
 compares the segments against truth captured *before the Node worker existed* - a port that
 agrees with itself but cuts sentences in new places is exactly what that test exists to
 catch. `test/childEnv.test.js` runs the real `bt_ensure.sh` against a fake and asserts the
 MAC arrives, because a config key that is parsed into an object is not the same thing as a
-variable a spawned script can read.
+variable a spawned script can read. `test/cues.test.js` asserts that the words in the two
+recorded Bluetooth prompts are the words the code believes it said, because a pre-baked clip
+is the one part of the voice chain that can disagree with its own transcript in silence: the
+text lives in a table, the sound lives in a file, and nothing at runtime compares them.
 
 The voice-loop tests run against fakes, so half-duplex, stop words, truncation and "a dead
 turn must show up in the numbers" are all checked without a board, a model or a person. The
