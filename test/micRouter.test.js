@@ -873,3 +873,80 @@ test('a stalling link that blips is one episode, not a warning every few seconds
     'after it heard a word, the next stall is allowed to speak up again')
   await router.stop()
 })
+
+// ---- starting deaf on purpose: an exclusive session that waits for the earbuds -----------
+// `start airpods` no longer exits the moment the startup probe finds no headset node. It
+// enters the session with NOTHING capturing (`current.src === ''`, capture not started) and
+// leaves the first open to this router. That only works if two things hold, and both are
+// pinned here rather than assumed: the empty state must not look like a candidate refusal or a
+// storm of `no_source_at_all`, and arriving headset must be able to OPEN the capture, because
+// nobody else is going to.
+test('a session with no microphone yet waits, and says so once', async () => {
+  const board = fakeBoard({ bt: false })
+  const { log, events } = collector()
+  const cap = fakeCapture('', '')
+  const seen = []
+  const router = new MicRouter({
+    board,
+    mode: 'airpods',
+    log,
+    capture: cap,
+    current: { src: '', kind: '' },
+    makeKeepalive: () => fakeKeepalive(),
+    intervalMs: 60000,
+    probeSecs: 0.4,
+    exclusive: true,
+    utteranceOpen: () => false,
+    onEvent: (e) => seen.push(e),
+  })
+  // Nine polls of "still nothing" is 45 s of waiting. One line, not nine: this is the same
+  // failure as the deaf-warning storm -- a repeated fact stops being read, and here it would
+  // also read as nine different failures.
+  for (let i = 0; i < 9; i++) {
+    const d = await router.refresh('poll')
+    assert.equal(d.action, 'none')
+    assert.equal(d.reason, 'waiting_for_source')
+  }
+  assert.equal(cap.starts, 0, 'waiting must not open a stream against an empty source name')
+  assert.equal(events.filter(([, ev]) => ev === 'mic.wait_source').length, 1,
+    'the wait introduces itself once')
+  assert.equal(events.filter(([, ev]) => ev === 'no_source_at_all' || ev === 'mic.watch').length, 0,
+    'and the per-poll nothing is not logged nineteen ways')
+  assert.equal(seen.filter((e) => e.kind === 'waiting').length, 1)
+  await router.stop()
+})
+
+test('the headset appearing during the wait opens the first capture stream', async () => {
+  const board = fakeBoard({ bt: false, btAmplitude: 6000 })
+  const { log, events } = collector()
+  const cap = fakeCapture('', '')
+  const keep = fakeKeepalive()
+  const seen = []
+  const router = new MicRouter({
+    board,
+    mode: 'airpods',
+    log,
+    capture: cap,
+    current: { src: '', kind: '' },
+    makeKeepalive: () => keep,
+    intervalMs: 60000,
+    probeSecs: 0.4,
+    exclusive: true,
+    utteranceOpen: () => false,
+    onEvent: (e) => seen.push(e),
+  })
+  await router.refresh('poll') // still nothing
+
+  // The person puts the earbuds in. The board answers with a node; nobody ran `connect` for us.
+  board.state.bt = true
+  const d = await router.refresh('event:headset_appeared')
+  assert.equal(d.action, 'switch', 'a deaf start must still be allowed to take the headset: the exclusive "do not switch kinds" guard is keyed on the kind we are leaving, and there is nothing to leave')
+  assert.equal(d.reason, 'probe_passed_no_reference', 'with no microphone in use there is no reference level, and the candidate is still committable')
+  assert.equal(cap.src, BT_NODE)
+  assert.equal(cap.starts, 1, 'the router opened the FIRST stream; the CLI is not going to')
+  assert.equal(keep.starts, 1, 'the SCO keepalive belongs to the route, including a route born from a wait')
+  assert.equal(router.current.kind, 'bt')
+  assert.equal(seen.filter((e) => e.kind === 'switch').length, 1)
+  assert.ok(events.some(([, ev]) => ev === 'mic.switch'), 'and it is in the log, not only in a variable')
+  await router.stop()
+})

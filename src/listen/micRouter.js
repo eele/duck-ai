@@ -408,7 +408,22 @@ export class MicRouter {
         mode = this.current.kind === 'bt' ? 'onboard' : 'bt'
       }
       const resolved = await resolveSource(this.board, mode, this._quietLog)
-      // "The headset is back" and "the SCO link from before it left is still good" are not the
+      // Nothing is capturing yet: an exclusive session can start deaf on purpose (no headset
+      // node at startup, `listen.waitSourceS` > 0) and the router then owns the first open.
+      // Every poll would otherwise log `no_source_at_all`, which is one fact repeated eighteen
+      // times per 90 s -- so the wait introduces itself once and the arrival stays the
+      // interesting line.
+      if (!this.current.src && !resolved.src) {
+        if (!this._waitingAnnounced) {
+          this._waitingAnnounced = true
+          this.log?.warn?.('mic.wait_source', {
+            mode, exclusive: this.exclusive,
+            note: '还没有任何麦克风在收音：等耳机麦出现，出现并量得过就自动开流（等待期间板载麦是静音的）',
+          })
+          this.onEvent?.({ kind: 'waiting', mode })
+        }
+        return { action: 'none', reason: 'waiting_for_source', to: '' }
+      }      // "The headset is back" and "the SCO link from before it left is still good" are not the
       // same fact: the old keepalive loop is happily playing its silent stream into a transport
       // that died with the previous connection, and _ensureKeepalive answers `already_running`.
       // One re-arm per arrival, then a beat for the new link to carry audio at all.

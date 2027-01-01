@@ -43,7 +43,7 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 
 | Command | What it does | Status |
 | --- | --- | --- |
-| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> vad/asr -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Startup now **does not connect the headset** (ops-log #55 added it, ops-log #36 made it opt-in via `DUCK_BT_ENSURE=1`): the event-driven mic router switches to the earbuds the moment their input node exists |
+| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C. When the earbuds are the only allowed input and are not there yet, `start` starts deaf and waits for `listen.waitSourceS` instead of exiting (ops-log #37) | works and dispatches (verified 2026-12-29: mic -> vad/asr -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Startup now **does not connect the headset** (ops-log #55 added it, ops-log #36 made it opt-in via `DUCK_BT_ENSURE=1`): the event-driven mic router switches to the earbuds the moment their input node exists |
 | `listen [秒] [耳机] [轮数] [--wav f.wav]` | one listening window: hear -> think -> answer out loud | works; `--wav` replays a recording through the live path, VAD and HTTP recogniser included |
 | `chat <话>` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s |
 | `ask <话>` | one question to the LLM, console only, no voice | works |
@@ -150,10 +150,14 @@ PipeWire 一有节点增减就动。默认 `listen.inputEvents=true`；事件活
    会话结束（含 SIGINT）恢复（`mic.onboard.ungated`）。
    被 SIGKILL 的会话来不及收尾也没关系：**下一次非独占启动会先把锁打开并说明**。
    不想静音：`DUCK_LISTEN_EXCLUSIVE_GATE=false`（那就只是路由层面的独占）。
-4. 启动阶段**不主动去连耳机**（`listen.btEnsure` 默认 `false`，2027-01-01 起）：耳机不在就直接
-   以 `mic.no_source` 退出（不退回板载麦），并告诉你是谁关的开关。让耳机出现的办法是戴上它 /
-   在手机上断开它——节点一长出来 mic router 就切过去；要 duck 自己在启动阶段 `connect`，
-   `DUCK_BT_ENSURE=1`（唯一 router 做不到的情况：耳机醒着但链路被手机抢着）。
+4. 启动阶段**不主动去连耳机**（`listen.btEnsure` 默认 `false`，2027-01-01 起）。耳机不在时
+   不再立刻退出：会话**聋着开工**，板载麦保持静音，最多等 `listen.waitSourceS` 秒（默认 90，
+   `0` = 恢复立即失败）。router 一看到耳机输入节点、量得过，就自己开第一条采集流——等待
+   不消耗轮数/`--seconds` 预算，也不算退回板载麦。等待故意有界：无限等待 = 一台看起来活着、
+   谁都不理的服务器，而我们换掉的那次快速失败至少是一次诚实的测量。超时仍 `mic.no_source`
+   退出，但带上等待期间的证据（等了多久、期间在线的输入节点有哪些）。让节点出现的办法是
+   戴上耳机 / 在手机上断开这条链路（入向连接不需要 duck 出手）；要 duck 自己 `connect`：
+   `DUCK_BT_ENSURE=1`（唯一 router 做不到的情况：链路被手机抢着）。
 
 判据只有两条硬的 + 一条相对的（`listen.deafPeak` 以下算数字零；`listen.deaderRatio`
 倍于当前麦的哑算“没在听”；相对是因为**安静房间在健康麦上也很低**，绝对阈值会把好麦判死）。
@@ -415,6 +419,10 @@ The knobs that matter most:
   all Node now) alive between sentences: 1063 ms -> 113-276 ms per sentence, because the cost
   being saved is process startup, not synthesis. Synthesis itself is one HTTP round trip either
   way and nothing here holds a voice model.
+- `DUCK_LISTEN_WAIT_SOURCE_S` (`90`) - how long an exclusive headset session may sit deaf
+  waiting for the earbuds instead of failing at startup. Needs `listen.inputWatch`: with the
+  router off nothing would ever open the capture, so the wait would be a guaranteed timeout.
+  `0` = fail immediately.
 - `DUCK_BT_MAC` - which earphones this duck owns. Hardware, so no default; `scripts/bt_ensure.sh`
   asks for it instead of containing it.
 - `DUCK_BT_ENSURE` (`false`) - whether the *startup* phase pages the earbuds for up to

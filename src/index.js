@@ -348,8 +348,19 @@ async function main(argv) {
           if (!btAttempt.ok) log.warn('bt.ensure.failed', { code: btAttempt.code, note: btAttempt.note, hint: 'auto 模式继续用板载麦' })
         }
       }
+      // `start airpods` is an instruction about the channel, not a preference for it, and
+      // that has to be known before the microphone is chosen: it is what makes "no headset
+      // node" a reason to WAIT rather than a reason to fall back.
+      const exclusive = want === 'airpods'
       const foundSrc = await resolveSource(board, want, log)
-      if (!foundSrc.src) {
+      // Start deaf and wait, instead of exiting at the startup probe, when all of these hold:
+      // the person asked for the headset only, the router exists to notice it, and somebody
+      // set a budget. An incoming connection needs no help from us (earbuds page their last
+      // device when they go in), so waiting is not the same thing as paging for a link.
+      const waitS = Number(cfg.values['listen.waitSourceS']) || 0
+      const waitSource = !foundSrc.src && exclusive && wantsHeadset(want)
+        && waitS > 0 && !!cfg.values['listen.inputWatch']
+      if (!foundSrc.src && !waitSource) {
         // The hint has to distinguish "we never tried" from "we tried and it lied" -- the
         // script exits 0 when bluetoothctl accepted the link, which is not the same as the
         // input node existing (a headset that stays on a2dp-sink connects and grows nothing).
@@ -366,6 +377,10 @@ async function main(argv) {
               : cfg.values['listen.btEnsure'] === false
                 ? `没有尝试连接：启动阶段自动连接默认关闭。戴上耳机等 mic router 切换，或 DUCK_BT_ENSURE=1 让启动阶段自己去 connect（want=${want}）`
                 : `没有尝试连接：want=${want} 不需要耳机麦`, // unreachable for headset inputs, kept so no branch prints a lie
+          // A waiting session only works if something is watching; saying "wait for the
+          // router" with the router switched off is a hint that cannot be followed.
+          input_watch: !!cfg.values['listen.inputWatch'],
+          wait_source_s: waitSource ? waitS : 0,
         })
         return 4
       }
@@ -393,7 +408,12 @@ async function main(argv) {
       // a deaf headset source looks exactly like a connected one everywhere else in the log.
       // No verdict here -- two seconds of a quiet room is quiet on a healthy mic too; the
       // verdict needs a known signal, which is `tools/mic_level.mjs --selftest`.
-      const probe = await probeSource(board, src, { secs: 2, log })
+      // Nothing to measure while waiting: `pw-record --target ''` fails, and exiting 6 over
+      // an empty source name would accuse the board of not capturing on a session that is
+      // doing exactly what it was told to do.
+      const probe = src
+        ? await probeSource(board, src, { secs: 2, log })
+        : { ok: true, bytes: 0, samples: 0, rms: 0, peak: 0, voicedPct: 0 }
       const micName = foundSrc.kind === 'bt' ? '耳机麦' : '板载麦'
       if (!probe.ok) {
         log.error('mic.probe', {
@@ -405,18 +425,16 @@ async function main(argv) {
         await keep?.stop?.().catch(() => {})
         return 6
       }
-      process.stdout.write(
+      if (src) process.stdout.write(
         `🎤 ${micName} ${src}\n` +
           `   2s 底噪：rms=${probe.rms.toFixed(0)} peak=${probe.peak} 有声=${probe.voicedPct.toFixed(1)}%` +
           (foundSrc.kind === 'bt' ? '   ← 想确认它真在听：node tools/mic_level.mjs --selftest；耳机没戴就 start onboard\n' : '\n'),
       )
-      // `start airpods` is an instruction about the channel, not a preference for it: the
-      // onboard mic gets muted on the board as well as de-routed, so nothing else can hear
+      // The onboard mic gets muted on the board as well as de-routed, so nothing else can hear
       // through it while the session believes it is listening through the earbuds. Anything
       // that is NOT exclusive takes a mute off first -- a session killed by SIGKILL never
       // reaches its cleanup, and a board left muted at the source is a nasty thing to discover
       // three sessions later.
-      const exclusive = want === 'airpods'
       let gate = null
       if (exclusive) {
         if (cfg.values['listen.exclusiveGate']) gate = await gateOnboardMic(board, { log })
@@ -453,6 +471,7 @@ async function main(argv) {
       // one listening -- the keepalive is part of the route, not a startup ceremony.
       let router = null
       let watcher = null
+      let lastNodes = []
       const currentKindRef = { v: foundSrc.kind }
       const cap = new Capture({
         board,
@@ -470,7 +489,16 @@ async function main(argv) {
         // decide whether a candidate is trusted (that is still a measurement), and it is not
         // allowed to be the only way anything gets noticed: if the child dies, the poll goes
         // back to the fast interval.
-        watcher = new InputNodeWatcher({ board, log, onNodes: (p) => router?.onNodes(p) })
+        // The node list is remembered for one reason: when a wait expires, "nothing appeared"
+        // is only evidence if we can also say what WAS online while we waited.
+        watcher = new InputNodeWatcher({
+          board,
+          log,
+          onNodes: (p) => {
+            lastNodes = p
+            router?.onNodes(p)
+          },
+        })
         const ev = await watcher.start()
         watcher.onClosed = () => router?.onEventsClosed()
         router = new MicRouter({
@@ -574,9 +602,49 @@ async function main(argv) {
         ]).finally(() => process.exit(130))
       })
       asr.start()
-      cap.start()
+      // The router opens the first stream when it commits a headset, so a session that is
+      // waiting for one must not open a stream against an empty source name.
+      if (!waitSource) cap.start()
+      let waitedMs = 0
+      if (waitSource) {
+        process.stdout.write(
+          `⏳ 现在没有耳机麦，耳朵是空的（独占模式不换板载麦）。最多等 ${waitS}s：` +
+          `戴上耳机、或在手机上断开这条链路，节点一出现就会自动接上（这几秒 duck 说得出话，只是听不到）\n` +
+          `   要 duck 自己去 connect 这条链路：DUCK_BT_ENSURE=1；改用板载麦：Ctrl-C 后 start onboard\n`)
+        const until = Date.now() + waitS * 1000
+        // `cap.child` is the truth, not a log line: the router's commit path stops the
+        // capture, sets the source and starts it again, so a live child means a stream is
+        // actually running on a node that passed the measurement.
+        while (!cap.child && Date.now() < until) await new Promise((r) => setTimeout(r, 250))
+        waitedMs = Date.now() - (until - waitS * 1000)
+        if (!cap.child) {
+          // Same exit code as the old fast failure, but the report now carries the waiting:
+          // how long, and which input nodes were actually online while we waited.
+          log.error('mic.no_source', {
+            want, waited_ms: waitedMs, live_inputs: lastNodes.length,
+            nodes: lastNodes.slice(0, 4),
+            hint: `等了 ${Math.round(waitS)}s 没等到耳机麦。要么它真的没连上这块板（DUCK_BT_ENSURE=1 让启动阶段自己去 connect），`
+              + `要么连上了但 profile 停在 a2dp-sink（pactl set-card-profile bluez_card.<MAC 下划线> headset-head-unit-msbc）`
+          })
+          process.stdout.write(`⏳ 等了 ${Math.round(waitS)}s，耳机麦没出现（在线输入节点 ${lastNodes.length} 个）。这次不猜了。\n`)
+          await cap.stop()
+          await asr.stop()
+          await (router ? router.stop() : keep?.stop())
+          if (watcher) await watcher.stop().catch(() => {})
+          await releaseGate()
+          await speaker.close?.()
+          return 4
+        }
+        // The waiting window is not listening time: the seconds the earbuds took to show up
+        // must not come out of `--seconds`, or `listen 60` means "60 s minus whoever was slow".
+        log.info('mic.source_arrived', { waited_ms: waitedMs, src: cap.src, kind: router?.current?.kind })
+      }
+      // After a wait, `foundSrc` describes the microphone that was missing; the reader wants
+      // the one that is running now.
+      const nowSrc = cap.src || src
+      const nowKind = router?.current?.kind || foundSrc.kind
       process.stdout.write(
-        `🎙  ${foundSrc.kind}:${src} — 听着（${secs}s），${foundSrc.kind === 'bt' ? '戴上耳机' : '对着鸭子'}说话` +
+        `🎙  ${nowKind}:${nowSrc} — 听着（${secs}s），${nowKind === 'bt' ? '戴上耳机' : '对着鸭子'}说话` +
           (router
             ? watcher && watcher.child
               ? `；换麦靠 PipeWire 事件即时响应（${cfg.values['listen.eventPollS']}s 一次守护轮询），换麦会打印出来\n`
