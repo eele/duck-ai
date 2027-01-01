@@ -27,8 +27,8 @@ loop), and `werift` (WebRTC, used only by the camera's streaming path).
 ## Quick start
 
 ```bash
-cp .env.example .env          # optional; defaults already match a stock board
-node src/index.js doctor      # eight read-only checks against the real board
+cp .env.example .env          # required in practice: board/service addresses have no defaults
+node src/index.js doctor      # thirteen read-only checks against the real board
 node src/index.js ask "用一句话说你是谁"      # console only, no voice
 node src/index.js say "你好，我是小鸭"
 node src/index.js chat "用两句话说说你在做什么"  # answer spoken as it is generated
@@ -43,17 +43,19 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 
 | Command | What it does | Status |
 | --- | --- | --- |
-| `doctor` | 8 read-only checks: SSH, mic, SCO keepalive, sink node, LLM, workers, servo, camera | works |
-| `ask` | one question to the LLM, console only, no voice | works |
-| `say` | speak text; each sentence goes through the play queue, same as a real turn | works |
-| `chat` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s with `DUCK_TTS_MODE=board` |
-| `listen [秒] [输入] [轮数]` | one listening window: hear -> think -> answer out loud | works; `--wav 文件` replays a recording instead of using the mic |
+| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> vad/asr -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Since 2026-12-29 it also **connects the headset** instead of only noticing it is absent (ops-log #55) |
+| `listen [秒] [耳机] [轮数] [--wav f.wav]` | one listening window: hear -> think -> answer out loud | works; `--wav` replays a recording through the live path, VAD and HTTP recogniser included |
+| `chat <话>` | ask and have the answer spoken sentence by sentence while it is still being generated | works, first audio 1.2-1.4 s |
+| `ask <话>` | one question to the LLM, console only, no voice | works |
+| `say <话>` | speak text; each sentence goes through the play queue, same as a real turn | works |
 | `look [问题]` | take a frame and describe what is in it | eyes are on by default (`camera.backend=grab`) |
-| `status` | config dump + mic selection + SSH mux summary | works |
-| `metrics` / `trace` | ring-buffer dump of the current process | works |
-| `doctor` | what this install can and cannot do, with the reason for each row | works; the `asr.http` row is the recogniser's health, `vad=` says which sentence-detector worker loaded its model |
-| `start [耳机] [轮数]` | the continuous voice loop (hear -> think -> speak) until the turn budget or Ctrl-C | works and dispatches (verified 2026-12-29: mic -> asr worker -> capture streaming); `start` is `listen` without a window, not a second loop. It shipped broken for a milestone: see ops-log #37. Since 2026-12-29 it also **connects the headset** instead of only noticing it is absent (ops-log #55) |
-| `listen [秒] [耳机] [轮数] [--wav f.wav]` | one listening window | works; `--wav` replays a recording through the live path |
+| `doctor` | thirteen read-only checks with the reason behind each row: SSH, mux, mic, bt_ensure, SCO keepalive, sink, LLM endpoint, workers, rubberband, recogniser, speech backend, servo, camera | works; the `asr.http` row is the recogniser's health, `vad=` says which sentence-detector worker loaded its model |
+| `status` | config dump (every value with its source, secrets masked) + mic selection + SSH mux | works |
+| `metrics` / `trace` | dump this process's ring buffer as JSON | works, but a freshly started process has nothing in it: they are for reading a session that is still running |
+| `reset` | stub | prints "the control port arrives with the service in M2" and exits 3 |
+
+The ear selection is an **argument** to `start` / `listen` (`airpods` | `onboard` | `auto`),
+not a command of its own.
 
 Both commands bind the microphone name wherever it appears in the argument list, so
 `start airpods 1` and `start 1 airpods` mean the same thing. They used to be read purely by
@@ -480,24 +482,32 @@ The knobs that matter most:
   silence in the middle of a sentence. Moving synthesis to the service removed that
   hazard; the worker still chdirs to its own empty directory, not because something needs
   it now but so a re-added path dependency cannot come back unnoticed.
-- **A protocol line is one JSON object, and stdout is reserved for it.** donald.py and
-  gain.py print progress on stdout; the worker holds stdout aside and redirects their
-  chatter to stderr. And the request id travels *inside* the request body - an id that
-  only exists on the caller's side matches nothing and every request waits for its
-  timeout.
+- **A protocol line is one JSON object, and stdout is reserved for it.** The workers'
+  dependencies print progress on stdout (the python oracles still do; `sherpa-onnx-node`
+  logs on stdout too), so a worker keeps stdout aside and forwards chatter to stderr.
+  And the request id travels *inside* the request body - an id that only exists on the
+  caller's side matches nothing and every request waits for its timeout.
 
 ## Tests
 
 ```bash
-npm test        # = node --test, 92 tests, no board / no network needed
+npm test        # = node --test (no path argument on a mounted directory), 248 tests,
+                # no board and no network needed; one test skips when DUCK_ARCHIVE is unset
 ```
 
-The listening tests pin the recogniser's line formats (finals with and without the
-refine stage, CR-rewritten partials, the `t=` span prefix, a chunk boundary landing
-inside a FINAL) and the voice loop's decisions - both are protocol surfaces that break
-silently when the other side changes its output. The loop tests run against fakes, so
-half-duplex, stop words, truncation and "a dead turn must show up in the numbers" are
-all checked without a board, a model or a person. The synthesis-worker tests script a
+Two of these tests are worth naming because they check things that are otherwise easy to
+lose. `test/vad.test.js` runs the shipped VAD worker over a recorded real conversation and
+compares the segments against truth captured *before the Node worker existed* - a port that
+agrees with itself but cuts sentences in new places is exactly what that test exists to
+catch. `test/childEnv.test.js` runs the real `bt_ensure.sh` against a fake and asserts the
+MAC arrives, because a config key that is parsed into an object is not the same thing as a
+variable a spawned script can read.
+
+The voice-loop tests run against fakes, so half-duplex, stop words, truncation and "a dead
+turn must show up in the numbers" are all checked without a board, a model or a person. The
+HTTP recogniser tests pin the request/response shapes on both sides of the wire - the
+sentence boundaries come from our VAD now, so the thing that can drift is the contract with
+the service, not a line protocol we also control. The synthesis-worker tests script a
 fake worker process, because the parts that matter - a worker that stops answering, one
 that dies mid-sentence, one that never starts - cannot be produced on demand from the
 real one, and each of them has to end with the duck still speaking.
@@ -509,7 +519,8 @@ silently disable mux reuse is caught offline.
 ## English recognition
 
 ```bash
-python3 latency/make_en_samples.py        # service speech, resampled to 16 kHz mono
+python3 latency/make_en_samples.py        # dev-only: service speech, resampled to 16 kHz mono
+                                          # (the program itself needs no python; see Requirements)
 DUCK_TURNS_DIR=/tmp/duck_en_samples DUCK_TTS_MODE=none node latency/turns.mjs 8
 ```
 
