@@ -207,7 +207,7 @@ export class Camera {
     if (!r.text.includes('SNAP_OK')) {
       this.lastError = r.text.slice(0, 160)
       // the password-less path fails in a way that looks like a permissions bug and is not one
-      const hint = this._sudoPass().value ? '' : ' | no sudo password: set DUCK_SUDO_PASSWORD or DUCK_ASKPASS (see ../archive/ENVIRONMENT.md)'
+      const hint = this._sudoPass().value ? '' : ' | no sudo password: set DUCK_SUDO_PASSWORD or DUCK_ASKPASS (see ../duck-archive/ENVIRONMENT.md)'
       this.log?.error?.('camera.grab.fail', { exit: r.code, out: r.text.slice(0, 200), ms: Date.now() - t0 })
       return { ok: false, backend: 'grab', ms: Date.now() - t0, reason: `grab failed: ${r.text.slice(0, 140) || 'no frame'}${hint}` }
     }

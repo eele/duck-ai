@@ -140,7 +140,7 @@ test('installation facts -- addresses, hostnames, credentials -- are not in trac
       }
     })
   }
-  assert.deepEqual(hits, [], 'put it in ../archive/env/duck.env and read it from config (see ../archive/ENVIRONMENT.md)')
+  assert.deepEqual(hits, [], 'put it in ../duck-archive/env/duck.env and read it from config (see ../duck-archive/ENVIRONMENT.md)')
 })
 
 test('the board login name is not defaulted into the code either', () => {

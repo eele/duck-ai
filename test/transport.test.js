@@ -15,13 +15,13 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SHIM = path.join(HERE, '..', 'src', 'transport', 'ssh.sh')
 // The shim resolves the duck package root as three levels up from itself; in this
 // checkout that is C:/Users/ele/Tea/home/duck, where speak/scripts/duckssh.sh lives.
-// The package scripts (speak/, asr/) moved under archive/ on 2026-12-30; duck-ai/ and
+// The package scripts (speak/, asr/) moved under duck-archive/ on 2026-12-30; duck-ai/ and
 // AGENTS.md stayed. src/transport/ssh.sh probes both layouts, and this has to resolve the
 // same way, or the test reads a file the shim would never source.
-const PKG_ROOT = ['archive', '']
+const PKG_ROOT = ['duck-archive', '']
   .map((sub) => path.resolve(HERE, '..', '..', sub))
   .find((r) => fs.existsSync(path.join(r, 'speak', 'scripts', 'duckssh.sh')))
-  || path.resolve(HERE, '..', '..', 'archive')
+  || path.resolve(HERE, '..', '..', 'duck-archive')
 
 test('shim exists and parses', () => {
   assert.ok(fs.existsSync(SHIM), SHIM)
@@ -80,7 +80,7 @@ test('duckssh.sh stays the single source of SSH truth', () => {
   assert.match(lib, /duckbin/, 'binary path must stay in the lib so binary payloads survive')
   // The moved layout is tried first; flip the two lines and every board command would still
   // "work" until someone deletes the old copy, then exit 3 on a machine that looks configured.
-  const probe = shim.indexOf('archive/speak/scripts/duckssh.sh')
+  const probe = shim.indexOf('/duck-archive/speak/scripts/duckssh.sh')
   const legacy = shim.indexOf('"$DUCK_PKG_DIR/speak/scripts/duckssh.sh"')
-  assert.ok(probe >= 0 && legacy >= 0 && probe < legacy, 'archive layout must win over the pre-move one')
+  assert.ok(probe >= 0 && legacy >= 0 && probe < legacy, 'duck-archive layout must win over the pre-move one')
 })

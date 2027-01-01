@@ -18,7 +18,7 @@ import path from 'node:path'
 import { pkgRoots } from '../transport/pkgroots.js'
 
 export function findScript(explicitDir) {
-  // Every root, not just the first: the package moved under archive/ and an operator's shell
+  // Every root, not just the first: the package moved under duck-archive/ and an operator's shell
   // may still export the pre-move DUCK_PKG_DIR.
   const roots = pkgRoots(explicitDir)
   for (const dir of roots) {

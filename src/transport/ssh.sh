@@ -20,11 +20,11 @@ set -euo pipefail
 # --- locate the duck package ------------------------------------------------
 DUCK_PKG_DIR="${DUCK_PKG_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 # Every duck command goes through this file, and duckssh.sh moved with the rest of the
-# package under archive/ on 2026-12-30. Probe both layouts: an exported DUCK_PKG_DIR can
+# package under duck-archive/ on 2026-12-30. Probe both layouts: an exported DUCK_PKG_DIR can
 # predate the move, and a hard-coded single path turns tidying into "every board command
 # exits 3".
 DUCKSSH_LIB=""
-for cand in "$DUCK_PKG_DIR/archive/speak/scripts/duckssh.sh" "$DUCK_PKG_DIR/speak/scripts/duckssh.sh"; do
+for cand in "$DUCK_PKG_DIR/duck-archive/speak/scripts/duckssh.sh" "$DUCK_PKG_DIR/speak/scripts/duckssh.sh"; do
   if [ -r "$cand" ]; then DUCKSSH_LIB="$cand"; break; fi
 done
 if [ -z "$DUCKSSH_LIB" ]; then
