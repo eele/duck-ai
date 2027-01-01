@@ -340,6 +340,11 @@ export const DEFAULTS = {
   // the vendor camera service in an unrelated conversation, so they only count inside this
   // window. 45 s is one look-and-comment exchange, not a whole conversation.
   'vision.topicMs': { env: 'DUCK_VISION_TOPIC_MS', def: 45000, kind: 'int' },
+  // The duck takes one turn by itself when a session comes up: take a look and say what is in
+  // front of it. Someone standing in front of a duck that just booted should not have to ask.
+  'vision.bootLook': { env: 'DUCK_VISION_BOOT_LOOK', def: true, kind: 'bool' },
+  // Let the ready line and any Bluetooth cue finish first: two sounds at once reads as a glitch.
+  'vision.bootLookDelayS': { env: 'DUCK_VISION_BOOT_LOOK_DELAY_S', def: 2, kind: 'int' },
   'camera.cropZoom': { env: 'DUCK_CAMERA_CROP', def: 1, kind: 'int' },
   // mediad's signalling is plain ws on 8443 (not wss): see src/camera/signalling.js.
   'camera.signalPort': { env: 'DUCK_CAMERA_SIGNAL_PORT', def: 8443, kind: 'int' },
