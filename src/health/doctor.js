@@ -1,11 +1,15 @@
 /**
- * `duck-ai doctor` -- eight read-only checks, in the order the plan fixed them.
+ * `duck-ai doctor` -- fifteen read-only checks, in the order the plan fixed them.
  *
  * Nothing here writes to the board. In this build the server has no automated
  * restart (decision D7: the operator starts it by hand), so doctor is also the
  * single place to answer "is the venv / the model / the board still there after
  * a sandbox restart". That makes it more important than a usual health check,
  * which is why it is console-only and prints why each item failed.
+ *
+ * Rows 14-15 are the body (src/robot/): the robotd tunnel and one ToF frame. Both are
+ * read-only and need no servo power. The header used to say "eight" while README said
+ * "thirteen" and the code pushed thirteen: the count is now one number in all three places.
  */
 import path from 'node:path'
 import fs from 'node:fs'
@@ -28,8 +32,9 @@ const FAIL = 'fail'
  * @param {import('../camera/capture.js').Camera} camera
  * @param {{values: Record<string, any>}} cfg
  * @param {import('../log.js').Logger} log
+ * @param {import('../robot/robot.js').Robot} [robot]  when given, the body rows run too
  */
-export async function runDoctor(board, camera, cfg, log) {
+export async function runDoctor(board, camera, cfg, log, robot) {
   const results = []
   const v = cfg.values
   const push = (name, status, note, extra = {}) => {
@@ -50,6 +55,7 @@ export async function runDoctor(board, camera, cfg, log) {
     push('workers', WARN, 'skipped')
     push('servo.state', WARN, 'skipped')
     push('camera.path', WARN, 'skipped')
+    if (robot) { push('robotd.tunnel', WARN, 'skipped: board unreachable'); push('tof.frame', WARN, 'skipped: board unreachable') }
     return summarize(results)
   }
 
@@ -293,6 +299,25 @@ export async function runDoctor(board, camera, cfg, log) {
   //    its eyes are not connected instead of inventing a description.
   const cam = await camera.health()
   push('camera.path', cam.ok ? OK : WARN, `${cam.backend}: ${cam.summary}`, cam.fields ?? {})
+
+  // 14. robotd channel: the ssh -L tunnel to /run/robotd.sock, a subscribe, one health.
+  //     Read-only; works with motion off. Motion being on is reported, not judged: the
+  //     operator turned it on.
+  // 15. one ToF frame through the board's tofd. Also read-only; its absence is a WARN (the
+  //     duck can still walk and talk, it just cannot feel the room).
+  if (robot) {
+    const t0b = Date.now()
+    const sense = await robot.sense().then((s) => ({ ok: true, s })).catch((e) => ({ ok: false, e: String(e?.message ?? e) }))
+    if (sense.ok) {
+      const b = sense.s.battery
+      push('robotd.tunnel', OK, `tunnel ${robot.link?.ms ?? '?'}ms, sense ${Date.now() - t0b}ms, ${robot.rpc?.stats.states ?? '?'} state pushes, battery ${b?.ok ? `${b.volts}V` : 'unreadable'}, motion=${robot.motionEnabled ? 'ON' : 'off'}`)
+    } else {
+      push('robotd.tunnel', FAIL, sense.e.slice(0, 120))
+    }
+    const tof = sense.ok ? sense.s.tof : null
+    push('tof.frame', tof?.ok ? OK : WARN, tof?.ok ? `8x8 centre ${tof.center_mm}mm min ${tof.min_mm}mm, ${tof.valid}/64 valid, ${tof.fps ?? '?'} fps` : `no frame: ${tof?.reason ?? 'not read'}`)
+    await robot.close().catch(() => {})
+  }
 
   return summarize(results)
 }

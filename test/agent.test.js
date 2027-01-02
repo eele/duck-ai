@@ -683,8 +683,11 @@ test('a model with no frame is told to admit it, not to describe the room', () =
   // not contain the corner you asked about」 -- not the same fact on a duck whose neck does not
   // turn. Measured four runs running: it said 「我这边眼睛不通，看不了新的画面」 while correctly
   // describing a frame attached to that very message. The affordance is gone; the honest
-  // sentence for an off-frame thing is what is offered now.
-  assert.match(PERSONA, /那个角度咱这双眼睛转不过去/)
+  // sentence for an off-frame thing is what is offered now. What is NOT offered is a claim
+  // that the head cannot turn: it can (BOARD-MOTION-API §4.5), and a false limit in the
+  // persona is a lie the duck tells about its own body (plan §8.1).
+  assert.match(PERSONA, /那个方向不在这张画面里/, 'the honest sentence is about the frame, not the neck')
+  assert.ok(!/转不过去|头不能转|不能转/.test(PERSONA), 'no claim that the head cannot turn')
   assert.match(PERSONA, /没有第二张可要/, 'and it may not send the user off to say 看看 for a frame it already holds')
   assert.ok(!/这条消息说眼睛不通，就说/.test(PERSONA), 'the escape sentence is no longer handed out')
 })
@@ -769,18 +772,23 @@ test('a scene question is a pointer and a question, not either alone', () => {
   assert.equal(wantsLook('这个多少钱', fresh), false, 'price is not a sight')
 })
 
-test('a frame in hand is the whole reach of the eyes, never a broken camera', () => {
+test('a frame in hand is the centre view, never a broken camera and never a stiff neck', () => {
   // Measured with a frame successfully attached: asked 「你的右边是什么」, the same payload once
   // produced a correct description and once produced 「我这边眼睛不通，看不了新的画面。你说一声
   // 看看我再试」 -- a hardware confession, plus an instruction to ask for a frame this very
   // message already carries. So the directive has to name the honest sentence for a thing that
-  // is out of the picture, not merely forbid the dishonest one.
+  // is out of the picture, not merely forbid the dishonest one. It must also not claim the
+  // neck cannot turn (it can); without head turns enabled it states the frame is the centre view.
   const seen = visionDirective('seen')
   assert.match(seen, /taken just now for this question/, 'the frame belongs to this question')
-  assert.match(seen, /neck does not turn|cannot turn/, 'and it is the whole reach of the eyes')
+  assert.match(seen, /centre view/, 'and it says what the frame is instead of what the neck cannot do')
+  assert.ok(!/neck does not turn|cannot turn/.test(seen), 'no claim about the neck')
   assert.match(seen, /out of view, not out of order/, 'off-frame is a geometry fact, not a fault')
   assert.match(seen, /never say your eyes are broken/i)
   assert.match(seen, /never ask the user to say 「看看」/, 'there is no second frame to ask for')
+  const turned = visionDirective('seen', { headTurns: true })
+  assert.match(turned, /call duck_look again with `where`/, 'with the head drivable, the directive routes a direction question to a new frame')
+  assert.ok(!/centre view, straight ahead/.test(turned))
 })
 
 test('every look forces a new picture, and the frame hint is what reaches the model', async () => {

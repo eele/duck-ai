@@ -363,10 +363,39 @@ export const DEFAULTS = {
   'camera.waitMs': { env: 'DUCK_CAMERA_WAIT_MS', def: 9000, kind: 'int' },
   'camera.decodeTimeoutMs': { env: 'DUCK_CAMERA_DECODE_TIMEOUT', def: 6000, kind: 'int' },
 
+  // ---- body (src/robot/) ----
+  // Motion is OFF until someone turns it on (D-4): a duck that can move is a duck that can
+  // walk off a table, and every read-only path (health, battery, sense, tof) works without
+  // it (D-10). servo.bus/neckId/turnId are gone (D-6): they described a direct servo-bus
+  // mechanism duck-ai never had -- motion goes through robotd, not through a bus.
   'servo.enabled': { env: 'DUCK_SERVO_ENABLED', def: false, kind: 'bool' },
-  'servo.bus': { env: 'DUCK_SERVO_BUS', def: 3, kind: 'int' },
-  'servo.neckId': { env: 'DUCK_SERVO_NECK_ID', def: 7, kind: 'int' },
-  'servo.turnId': { env: 'DUCK_SERVO_TURN_ID', def: 1, kind: 'int' },
+  'motion.enabled': { env: 'DUCK_MOTION', def: false, kind: 'bool' },
+  'motion.tool': { env: 'DUCK_MOTION_TOOL', def: true, kind: 'bool' },
+  'motion.backend': { env: 'DUCK_MOTION_BACKEND', def: 'tunnel' },
+  'motion.sock': { env: 'DUCK_ROBOTD_SOCK', def: '/run/robotd.sock' },
+  'motion.sockDir': { env: 'DUCK_MOTION_SOCK_DIR', def: '' },
+  'motion.tofPort': { env: 'DUCK_TOF_PORT', def: 6091, kind: 'int' },
+  'motion.subscribeHz': { env: 'DUCK_ROBOTD_HZ', def: 20, kind: 'int' },
+  'motion.maxDurationMs': { env: 'DUCK_MOTION_MAX_MS', def: 4000, kind: 'int' },
+  'motion.maxDistance': { env: 'DUCK_MOTION_MAX_M', def: 0.30, kind: 'float' },
+  'motion.maxTurnRad': { env: 'DUCK_MOTION_MAX_RAD', def: 1.00, kind: 'float' },
+  'motion.cooldownMs': { env: 'DUCK_MOTION_COOLDOWN_MS', def: 800, kind: 'int' },
+  'motion.sessionBudgetM': { env: 'DUCK_MOTION_BUDGET_M', def: 1.20, kind: 'float' },
+  'motion.battMinPct': { env: 'DUCK_MOTION_MIN_PCT', def: 25, kind: 'int' },
+  'motion.battMinVolts': { env: 'DUCK_MOTION_MIN_VOLTS', def: 6.80, kind: 'float' },
+  'motion.stopMarginMm': { env: 'DUCK_MOTION_STOP_MM', def: 250, kind: 'int' },
+  'motion.settleMs': { env: 'DUCK_MOTION_SETTLE_MS', def: 300, kind: 'int' },
+  'motion.watchSafeMs': { env: 'DUCK_MOTION_WATCH_MS', def: 2000, kind: 'int' },
+  'battery.hysteresisV': { env: 'DUCK_BATTERY_HYST', def: 0.10, kind: 'float' },
+  'battery.maxAgeS': { env: 'DUCK_BATTERY_MAX_AGE', def: 30, kind: 'int' },
+  'battery.fullV': { env: 'DUCK_BATTERY_FULL_V', def: 8.20, kind: 'float' },
+  'battery.enoughV': { env: 'DUCK_BATTERY_ENOUGH_V', def: 7.60, kind: 'float' },
+  'battery.haltV': { env: 'DUCK_BATTERY_HALT_V', def: 7.20, kind: 'float' },
+  'battery.moneySpeech': { env: 'DUCK_BATTERY_MONEY', def: true, kind: 'bool' },
+  // Head turning is servo motion too: the `where` parameter only exists in duck_look's
+  // schema when this is true AND motion is enabled. Default false -- the head has never
+  // been driven from this program.
+  'camera.head.turns': { env: 'DUCK_CAMERA_HEAD_TURNS', def: false, kind: 'bool' },
 
   // Root of the duck package (the directory that *contains* speak/scripts), not the
   // scripts directory itself -- findScript appends the rest. Same variable the
@@ -613,6 +642,29 @@ export function validate(cfg) {
   if (!['off', 'grab', 'webrtc'].includes(String(v['camera.backend']))) {
     problems.push(`camera.backend ${v['camera.backend']} invalid; using off`)
     v['camera.backend'] = 'off'
+  }
+  // Motion limits are clamped to their hard ranges (plan §5.3 / §A.4: these are OUR safety
+  // budget, not the board's capability). validate() only reports; gate.js limits() clamps.
+  if (v['motion.enabled'] && v['motion.battMinVolts'] < 6.55) {
+    problems.push(`motion.battMinVolts ${v['motion.battMinVolts']} is below the 6.55 V floor for a 2S pack; using 6.55`)
+    v['motion.battMinVolts'] = 6.55
+  }
+  if (v['motion.enabled'] && v['motion.battMinPct'] < 13) {
+    problems.push(`motion.battMinPct ${v['motion.battMinPct']} is below the 13 % floor; using 13`)
+    v['motion.battMinPct'] = 13
+  }
+  if (v['motion.enabled'] && !['tunnel', 'pipe'].includes(String(v['motion.backend']))) {
+    problems.push(`motion.backend ${v['motion.backend']} invalid; using tunnel`)
+    v['motion.backend'] = 'tunnel'
+  }
+  if (v['motion.sockDir'] && !String(v['motion.sockDir']).startsWith('/run/')) {
+    problems.push(`motion.sockDir ${v['motion.sockDir']} is not under /run; using the per-user runtime dir`)
+    v['motion.sockDir'] = ''
+  }
+  const bd = Number(v['battery.enoughV']), hd = Number(v['battery.haltV']), fd = Number(v['battery.fullV'])
+  if (!(fd > bd && bd > hd && hd > 0)) {
+    problems.push(`battery bands must satisfy full > enough > halt > 0 (got ${fd}/${bd}/${hd}); using 8.20/7.60/7.20`)
+    v['battery.fullV'] = 8.2; v['battery.enoughV'] = 7.6; v['battery.haltV'] = 7.2
   }
   if (!['auto', 'zh', 'en'].includes(String(v['asr.api.language']))) {
     // Sending a language the service does not know gets a 400 on every single turn, so

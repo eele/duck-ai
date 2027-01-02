@@ -28,7 +28,7 @@ loop), and `werift` (WebRTC, used only by the camera's streaming path).
 
 ```bash
 cp .env.example .env          # required in practice: board/service addresses have no defaults
-node src/index.js doctor      # thirteen read-only checks against the real board
+node src/index.js doctor      # fifteen read-only checks against the real board
 node src/index.js ask "用一句话说你是谁"      # console only, no voice
 node src/index.js say "你好，我是小鸭"
 node src/index.js chat "用两句话说说你在做什么"  # answer spoken as it is generated
@@ -49,7 +49,9 @@ source of each value (`env:DUCKVOL`, `config.json`, `default`) and secrets maske
 | `ask <话>` | one question to the LLM, console only, no voice | works |
 | `say <话>` | speak text; each sentence goes through the play queue, same as a real turn | works |
 | `look [问题]` | take a frame and describe what is in it | eyes are on by default (`camera.backend=grab`) |
-| `doctor` | thirteen read-only checks with the reason behind each row: SSH, mux, mic, bt_ensure, SCO keepalive, sink, LLM endpoint, workers, rubberband, recogniser, speech backend, servo, camera | works; the `asr.http` row is the recogniser's health, `vad=` says which sentence-detector worker loaded its model |
+| `sense` | read-only body check through the robotd tunnel: battery, fallen, odom, head pose, one ToF frame, push rate. Moves nothing, needs no servo power | works with the duck on a bench (`motion.enabled=false`) |
+| `battery` | the sentence the duck would say about its battery, as money (「还剩七块七毛二，还够走。」), and the volts behind it in the log | works; percent is never spoken (it jumps both ways) |
+| `doctor` | fifteen read-only checks with the reason behind each row: SSH, mux, mic, bt_ensure, SCO keepalive, sink, LLM endpoint, workers, rubberband, recogniser, speech backend, servo, camera, robotd tunnel, ToF | works; the `asr.http` row is the recogniser's health, `vad=` says which sentence-detector worker loaded its model |
 | `status` | config dump (every value with its source, secrets masked) + mic selection + SSH mux | works |
 | `metrics` / `trace` | dump this process's ring buffer as JSON | works, but a freshly started process has nothing in it: they are for reading a session that is still running |
 | `reset` | stub | prints "the control port arrives with the service in M2" and exits 3 |

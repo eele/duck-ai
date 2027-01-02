@@ -16,6 +16,8 @@ import { loadConfig, redacted, CONFIG_SOURCES } from './config.js'
 import { Logger } from './log.js'
 import { Board } from './transport/pool.js'
 import { Camera } from './camera/capture.js'
+import { Robot } from './robot/robot.js'
+import { batteryLine } from './robot/battery.js'
 import { runDoctor } from './health/doctor.js'
 import { LlmClient, SYSTEM_PROMPT } from './llm/client.js'
 import { detectMic, gateOnboardMic, ensureOnboardUnmuted } from './audio/mic.js'
@@ -100,6 +102,9 @@ async function main(argv) {
   const log = new Logger({ level: cfg.values['log.level'] })
   const board = new Board({ values: cfg.values, log })
   const camera = new Camera({ values: cfg.values, log }, board)
+  // The body. Lazy: nothing opens until a body tool runs, so a chat that never touches the
+  // body pays no tunnel. Read-only with motion off (D-10); see src/robot/.
+  const robot = new Robot({ values: cfg.values, log, board })
   const llm = new LlmClient({ values: cfg.values, log })
   // The duck's voice, and the spoken cues. Built here - before the command switch - so that
   // the input watcher (built inside `start`) can hand the "board came back" event straight to
@@ -135,7 +140,7 @@ async function main(argv) {
       // answer, exited 0, and never made a sound. `{ noMux: true }` was read by nothing either
       // -- an option nobody consumes is a claim about behaviour, and it went with the fix.
       const speaker = makeSpeaker(cfg, board, log)
-      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
+      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera, robot })
       const before = brain.turns
       const said = await brain.say(question, shot?.ok && shot.image ? { image: shot.image } : {})
       if (brain.visionState !== 'seen') {
@@ -154,6 +159,7 @@ async function main(argv) {
       const st = speaker.stats()
       log.info('cli.look.done', { played: st.played, dropped: st.dropped, first_audio_ms: st.first_audio_ms, tts: speaker.daemonStatus?.() })
       await speaker.close?.()
+      await robot.close().catch(() => {})
       if (before !== brain.turns - 1) return 1
       // 5 = the turn happened and nothing was heard. Exit 0 would tell a script that the duck
       // said it out loud, which is the one thing this command is for.
@@ -161,9 +167,42 @@ async function main(argv) {
     }
 
     case 'doctor': {
-      const r = await runDoctor(board, camera, cfg, log)
+      const r = await runDoctor(board, camera, cfg, log, robot)
       log.info('doctor.summary', { ok: r.ok, fail: r.fails, warn: r.warns })
       return r.ok ? 0 : 1
+    }
+    case 'sense': {
+      // Read-only body check, for the bench: tunnel + subscribe + health + one ToF frame.
+      // Moves nothing, needs no servo power. The one command to run after `git pull` on a
+      // duck that is switched off below the neck.
+      const t0 = Date.now()
+      const s = await robot.sense().catch((e) => { log.error?.('sense.failed', { error: String(e?.message ?? e) }); process.stdout.write(`没读到：${String(e?.message ?? e)}\n`); return null })
+      if (!s) { await robot.close().catch(() => {}); return 3 }
+      const ms = Date.now() - t0
+      const st = robot.rpc?.stats ?? {}
+      const out = {
+        ms,
+        tunnel_ms: robot.link?.ms ?? null,
+        battery: s.battery,
+        battery_said: s.battery?.ok ? batteryLine(s.battery) : null,
+        fallen: s.fallen, limp: s.limp, picked_up: s.picked_up,
+        state_age_ms: s.state_age_ms, push_states: st.states ?? null,
+        odom: s.odom, head: s.head, mode: s.mode, limited_by: s.limited_by,
+        tof: s.tof,
+        motion: robot.motionEnabled ? 'enabled' : 'off',
+      }
+      process.stdout.write(JSON.stringify(out, null, 2) + '\n')
+      log.info('cli.sense', { ms, volts: s.battery?.volts, band: s.battery?.band, tof_center_mm: s.tof?.center_mm, fallen: s.fallen })
+      await robot.close()
+      return s.battery?.ok && s.tof?.ok ? 0 : 4
+    }
+    case 'battery': {
+      // Just the sentence the duck would say (D-11), and the fact behind it for the log.
+      const b = await robot.battery().catch((e) => ({ ok: false, reason: String(e?.message ?? e) }))
+      process.stdout.write(b.ok ? `${batteryLine(b)}\n` : `没读到：${b.reason ?? 'no reading'}\n`)
+      log.info('cli.battery', b)
+      await robot.close()
+      return b.ok ? 0 : 3
     }
 
     case 'status': {
@@ -217,7 +256,7 @@ async function main(argv) {
       log.dumpConfig(redacted(cfg), CONFIG_SOURCES.size)
       await warmMux(board, log)
       const speaker = makeSpeaker(cfg, board, log)
-      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
+      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera, robot })
       const r = await brain.say(text)
       process.stdout.write(`${r.text}\n`)
       // Same reason as `look`: the tail of a multi-sentence answer is still in the queue at this
@@ -271,7 +310,7 @@ async function main(argv) {
       // This is how the answer half gets tested without a person and a VAD agreeing.
       if (wav) {
         const speaker = makeSpeaker(cfg, board, log)
-        const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
+        const brain = new DuckBrain({ values: cfg.values, log, speaker, camera, robot })
         const asr = makeAsr({ cfg, log })
         const loop = new VoiceLoop({
           asr,
@@ -464,7 +503,7 @@ async function main(argv) {
         await g.release().catch(() => {})
       }
 
-      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera })
+      const brain = new DuckBrain({ values: cfg.values, log, speaker, camera, robot })
       const asr = makeAsr({ cfg, log })
       const loop = new VoiceLoop({
         asr,
@@ -648,6 +687,7 @@ async function main(argv) {
           settle(() => (router ? router.stop() : keep?.stop())),
           settle(() => releaseGate()),
           settle(() => speaker.close?.()),
+          settle(() => robot.close()),
         ]).finally(() => process.exit(130))
       })
       asr.start()
@@ -676,6 +716,7 @@ async function main(argv) {
           if (watcher) await watcher.stop().catch(() => {})
           await releaseGate()
           await speaker.close?.()
+          await robot.close().catch(() => {})
           return 4
         }
         // The waiting window is not listening time: the seconds the earbuds took to show up
@@ -720,6 +761,7 @@ async function main(argv) {
       await releaseGate()
       log.info('listen.done', { heard_chars: heard.length, tts: speaker.daemonStatus?.(), ...asr.stats() })
       await speaker.close?.()
+      await robot.close().catch(() => {})
       if (!heard) {
         process.stdout.write('没听到可用的话。看上面 capture.* 与 asr.* 事件：bytes_dropped 非零说明鸭子自己说话占住了窗口；bytes_in 为 0 说明采集没起来。\n')
       }

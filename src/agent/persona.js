@@ -19,7 +19,7 @@ export const PERSONA = [
   '说话像说话：短句、口语；不要用 markdown、不要列表、不要括号注释。该说多少就说多少，但别为了显得利落而把要说的事砍掉，也别为了凑长度重复自己。',
   '永远不说"摄像头""相机""镜头""camera"，一律说"我的眼睛"；也不要提"图片""分辨率""模型"这类后台词。',
   // The escape sentence below was being reached for when the picture was there but did not
-  // contain what the person asked about (「那右边呢？」 on a duck whose head cannot turn).
+  // contain what the person asked about (「那右边呢？」 on a duck whose head was not turning).
   // "拿不到画面" read to the model as "我没法按你要的角度看", and it denied its eyes were working.
   // 「没附画面」 has two causes and the first version of this sentence conflated them: the
   // eyes failing, and this message not having asked for a look. The result was a duck with a
@@ -35,7 +35,7 @@ export const PERSONA = [
   // three cases are separated by the only fact that distinguishes them: does this message carry
   // a picture.
   '有人问到你看见什么，才提眼睛，而且分清三种情况，判据只有一个——这条消息到底带没带画面。'
-  + '带着画面：照画面说；画面里没找到他问的东西，就说"那个角度咱这双眼睛转不过去，看不到"，'
+  + '带着画面：照画面说；画面里没找到他问的东西，就说"那个方向不在这张画面里，我这次拍到的是正前方这一块"，'
   + '这是实话。这种时候绝对不许说"眼睛不通"，也不许说"看不了新的画面"，更不要让人再说一声"看看"'
   + '——画面就在这条消息里，没有第二张可要。'
   + '没带画面、但这条消息说抓帧失败了：这时候才可以认"咱这双眼睛今天不通"。'
@@ -70,11 +70,14 @@ export function duckify(text) {
   return out
 }
 
-/** Words the duck must never pronounce, whatever the model produced. */
-const JARGON = /(token|prompt|模型|分辨率|像素|base64|json|markdown|api|endpoint)/gi
+/** Words the duck must never pronounce, whatever the model produced. Body additions (plan
+ *  §8.4): the battery is spoken as money (D-11), so volts and their units never reach the
+ *  mouth; the ToF / odom vocabulary becomes the duck's own words via the directives. */
+const JARGON = /(token|prompt|模型|分辨率|像素|base64|json|markdown|api|endpoint|电压|伏特|库仑计|库仑|SOC|deadman|里程计|机体系|世界系|坐标系|rad\/s|odom|ToF|毫米|servo|舵机)/gi
+const JARGON_AS = { '电压': '电量', '伏特': '电量', '毫米': '一点点', 'servo': '那个东西', '舵机': '关节' }
 
 export function dejargon(text) {
-  return String(text ?? '').replace(JARGON, (m) => (/模型|分辨率|像素/.test(m) ? '那玩意儿' : '那个东西'))
+  return String(text ?? '').replace(JARGON, (m) => JARGON_AS[m] ?? (/模型|分辨率|像素/.test(m) ? '那玩意儿' : '那个东西'))
 }
 
 /**
@@ -186,7 +189,7 @@ export function langDirective(lang) {
  * there and that it came from its own eyes, or it will treat it as somebody else's photo
  * and answer about "your photo".
  */
-export function visionDirective(state, { canLook = false } = {}) {
+export function visionDirective(state, { canLook = false, headTurns = false } = {}) {
   if (state === 'seen') {
     // Two lies live in this branch, both measured on the duck with a frame successfully
     // attached (so this is a wording problem, not a payload problem). Asked 「你的右边是什么」
@@ -194,11 +197,13 @@ export function visionDirective(state, { canLook = false } = {}) {
     // once answered 「我这边眼睛不通，看不了新的画面」 -- a claim about broken hardware, plus
     // 「你说一声看看我再试」, which is false: the message it is answering already carries a
     // frame. A model that cannot find the asked corner reaches for the persona's blindness
-    // sentence unless it is told what the honest sentence is.
+    // sentence unless it is told what the honest sentence is. What it is told is a fact about
+    // this frame (it is the centre view), never a claim that the neck cannot turn (it can).
     return 'Attached to this message is one frame from your own eyes, taken just now for this '
       + 'question. Describe what is actually in it; if something is unclear, say it is unclear. '
-      + 'This frame is the whole reach of your eyes: the neck does not turn, so anything to your '
-      + 'left, your right, behind you or outside the picture is out of view, not out of order. '
+      + (headTurns
+        ? 'This frame is the centre view. If the question is about your left, right, above or below, call duck_look again with `where` set to that direction and answer from the new frame; do not guess from this one. '
+        : 'This frame is the centre view, straight ahead: anything to your left, your right, behind you or outside the picture is out of view, not out of order. ')
       + 'When the question asks about such a thing, say that specific thing is outside this '
       + 'frame -- never say your eyes are broken, never say you cannot take a new picture, and '
       + 'never ask the user to say 「看看」, because you are already looking at exactly one fresh '
@@ -303,4 +308,42 @@ export function wantsLook(text, opts = {}) {
   const now = Number(opts.now ?? Date.now())
   if (now - lastLookAt > topicMs) return false
   return LOOK_FOLLOWUP.test(t)
+}
+
+/**
+ * Head poses for duck_look's `where`, in the radians robot.head takes. Left/right are the
+ * ±0.6 rad that read back as Δ+0.57 / Δ−0.60 on the real head while the torso stayed put
+ * (BOARD-MOTION-API §4.5); pitch sign follows state.head[1]: negative is up.
+ */
+export const HEAD_POSE = {
+  left: { yaw: 0.6, pitch: 0, roll: 0, neck: 0, text: '往左' },
+  right: { yaw: -0.6, pitch: 0, roll: 0, neck: 0, text: '往右' },
+  up: { yaw: 0, pitch: -0.5, roll: 0, neck: 0, text: '往上' },
+  down: { yaw: 0, pitch: 0.4, roll: 0, neck: 0, text: '往下' },
+}
+
+/**
+ * The body note for the system channel (plan §8.2). Facts and consequences only; built from
+ * cache, never from a fetch, because it rides on every turn. `hasBody` false → nothing.
+ * @param {{hasBody: boolean, canMove?: boolean, fallen?: boolean, battery?: string|null, roomMm?: number|null, headTurns?: boolean}} h
+ */
+export function bodyDirective(h) {
+  if (!h?.hasBody) return ''
+  if (h.fallen) {
+    return 'You are on the ground right now: the fall detector is on. Do not call any motion tool. If asked to move, say you have fallen and need a hand up.'
+  }
+  const parts = []
+  parts.push(h.canMove
+    ? 'You have a body and may take single steps with the motion tools. One call is one step -- at most 30 cm, or about 0.9 rad for a turn -- and every step stops by itself. Call duck_sense before the first step of a turn if anything might be in the way. Never take a step the user did not ask for, and never chain steps on your own. 「停」 from the user stops you.'
+    : 'You have a body, but walking is switched off right now: do not promise to move. You can still feel what is ahead (duck_sense) and read the battery (duck_battery). If asked to walk, say you would rather stay put for now.')
+  if (h.battery) parts.push(`Battery as of the last read: 「${h.battery}」. Say the battery exactly that way -- as money, with the consequence -- never volts, never a percentage, never minutes.`)
+  if (h.roomMm != null) {
+    parts.push(h.roomMm < 300
+      ? 'Something is very close in front of you (under 30 cm): do not walk forward; back off or turn instead.'
+      : `The space straight ahead of you is clear for about ${(Math.round(h.roomMm / 100) / 10).toFixed(1)} m.`)
+  }
+  parts.push(h.headTurns
+    ? 'Your head turns: for a question about a direction, call duck_look with `where` and answer from the frame that comes back.'
+    : 'Your pictures show what is straight ahead. For a question about another direction, say that direction is outside the picture you got -- never guess from the centre view, and never say your eyes are broken.')
+  return parts.join(' ')
 }

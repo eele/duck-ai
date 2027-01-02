@@ -18,6 +18,9 @@
 #   bash ssh.sh put  <local-file>         # push to board /tmp
 #   bash ssh.sh get  <name> <local-file>  # pull from board /tmp
 #   bash ssh.sh ctl                       # ensure the multiplexed master exists
+#   bash ssh.sh fwd  <local-sock> <remote-sock>  # forward a board Unix socket here, via the master (no process left)
+#   bash ssh.sh unfwd <local-sock> <remote-sock>  # revoke that forward
+#   bash ssh.sh tun  <local-sock> <remote-sock>   # same, as a foreground process, for when there is no master
 set -euo pipefail
 
 # --- locate the transport library -----------------------------------------------------
@@ -75,5 +78,41 @@ case "$cmd" in
   bin)  duckbin "$1" ;;
   put)  duckscp "$1" ;;
   get)  duckget "$1" "$2" ;;
+  tun)
+    # Fallback forward with no multiplexed master: a plain connection that stays in the
+    # foreground until killed. Used by Board.tunnel() only when `fwd` is unavailable
+    # (mux off, or no master could be made).
+    #
+    # ControlMaster=no on purpose: this process must never *become* the shared master. With
+    # `auto` and no master present it would promote itself, and the tunnel's death would take
+    # every other board command down with it.
+    #
+    # exec, not setsid -w: the caller must own ssh's pid. A wrapper in between means the kill
+    # lands on the wrapper and the forward outlives it -- that is where stale sockets came
+    # from. askpass needs no tty here: SSH_ASKPASS_REQUIRE=force takes care of it.
+    [ $# -eq 2 ] || { echo "ssh.sh: tun needs <local-socket> <remote-socket>" >&2; exit 2; }
+    rm -f "$1"
+    SSH_ASKPASS="$DUCK_ASKPASS" SSH_ASKPASS_REQUIRE=force \
+    # ControlPath=none: a genuine standalone connection. Inheriting the master's path would
+    # make this a mux client, which requests the forward and exits -- the forward then belongs
+    # to the master and outlives this process, which is exactly what this path must not do.
+    # ControlPath=none must come BEFORE the shared options: OpenSSH keeps the FIRST value it
+    # sees for an option, so appending it after the master's ControlPath would do nothing.
+    exec ssh -o ControlPath=none $_DUCK_SSH_OPTS -o ControlMaster=no -o ExitOnForwardFailure=yes \
+      -nN -L "$1:$2" "$DUCK_USER@$DUCK_HOST"
+    ;;
+  fwd|unfwd)
+    # Forward / un-forward through the EXISTING master, with no process left behind.
+    #
+    # A forward requested by a multiplexed client (`ssh -N -L` with a live master) belongs to
+    # the master: the client exits 0 at once and the listener lives on in the master until the
+    # master does. Measured 2027-01-02: a second run then `rm -f`'d the socket file, asked for
+    # the same forward, and got a path nothing could connect to. So with a master the forward
+    # is requested and revoked explicitly (`-O forward` 7 ms, `-O cancel` exit 0), and the
+    # socket file is removed by the caller in both cases -- the master leaves it behind.
+    [ $# -eq 2 ] || { echo "ssh.sh: $cmd needs <local-socket> <remote-socket>" >&2; exit 2; }
+    case "$cmd" in fwd) op=forward ;; unfwd) op=cancel ;; esac
+    exec ssh $_DUCK_SSH_OPTS -o ControlMaster=no -O "$op" -L "$1:$2" "$DUCK_USER@$DUCK_HOST"
+    ;;
   *) echo "ssh.sh: unknown subcommand '$cmd'" >&2; exit 2 ;;
 esac

@@ -17,7 +17,9 @@
 import { Agent } from '@earendil-works/pi-agent-core'
 import { createModels, createProvider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
-import { PERSONA, duckify, isStopWord, detectLang, langDirective, visionDirective, wantsLook, sceneish } from './persona.js'
+import { PERSONA, duckify, isStopWord, detectLang, langDirective, visionDirective, wantsLook, sceneish, bodyDirective, HEAD_POSE } from './persona.js'
+import { makeSenseTool, makeBatteryTool, makeMotionTools } from './tools.js'
+import { halt } from '../robot/halt.js'
 import { SentenceStream } from './textstream.js'
 
 /**
@@ -170,7 +172,14 @@ export function toLlmMessages(messages, { image = null } = {}) {
  * of grab, so its time-to-first-audio lands around 4-5 s instead of 1.6 s. That is the price
  * of an answer that is not 「我看不到」.
  */
+/** Allow-list the `where` values to poses in radians; the head comes back to zero after. */
+const WHERE_ENUM = ['front', 'left', 'right', 'up', 'down']
+
 export function makeLookTool(brain) {
+  // The `where` parameter exists only when the head can actually be driven (camera.head.turns
+  // AND motion enabled). A schema without it is how the model learns it cannot ask -- not a
+  // sentence claiming the head cannot turn, which was false (it can; §8.1).
+  const headTurns = brain.headTurns === true
   return {
     name: 'duck_look',
     label: '看一眼',
@@ -178,12 +187,18 @@ export function makeLookTool(brain) {
       "Take one fresh frame with the duck's own camera and show it to you. Use it whenever the "
       + 'answer depends on what is in front of the duck and no frame is attached to this message -- '
       + 'including questions that never say the word 看, e.g. 「我穿的什么颜色」「桌上有几个杯子」「这人手里拿的是什么」. '
-      + 'Say 「我看一下」 in the same reply if it fits, then call this. One frame per call; the head cannot turn.',
-    parameters: { type: 'object', properties: {}, required: [] },
+      + 'Say 「我看一下」 in the same reply if it fits, then call this. One frame per call.'
+      + (headTurns
+        ? ' The head turns: `where` left/right looks about 35° to that side, up/down tilts; it returns to centre on its own. '
+          + 'When asked about a direction (「那右边呢」), look there instead of guessing from the centre frame.'
+        : ''),
+    parameters: headTurns
+      ? { type: 'object', properties: { where: { type: 'string', enum: WHERE_ENUM, description: 'Where to look. Default front.' } }, required: [] }
+      : { type: 'object', properties: {}, required: [] },
     // vLLM sends `{}`; some models send a stray field, and a schema failure here is a turn
     // that answers nothing.
-    prepareArguments: () => ({}),
-    execute: (toolCallId) => brain._runLookTool(toolCallId),
+    prepareArguments: (a) => (headTurns ? { where: WHERE_ENUM.includes(a?.where) ? a.where : 'front' } : {}),
+    execute: (toolCallId, params) => brain._runLookTool(toolCallId, headTurns ? params : {}),
   }
 }
 
@@ -278,7 +293,7 @@ export class DuckBrain {
    * @param {{values: Record<string, any>, log?: any, speaker: import('../speak/speaker.js').Speaker,
    *          agent?: object, models?: any, model?: object}} deps
    */
-  constructor({ values, log, speaker, agent, models, model, camera }) {
+  constructor({ values, log, speaker, agent, models, model, camera, robot }) {
     this.values = values
     this.log = log
     this.speaker = speaker
@@ -321,7 +336,18 @@ export class DuckBrain {
     this.toolLookFailures = 0
     /** Whether this turn may promise a look at all; the persona says different things either way. */
     this.canLook = Boolean(camera) && values['vision.enabled'] !== false && values['vision.tool'] !== false
-    this.tools = this.canLook ? [makeLookTool(this)] : []
+    /** @type {import('../robot/robot.js').Robot|null} the duck's body, when wired up. Null in
+     *  tests and in any build that has not been given a board; every path below tolerates null. */
+    this.robot = robot ?? null
+    /** Head turns only when the head is drivable AND motion is on: a servo is a servo. */
+    this.headTurns = Boolean(robot) && robot.motionEnabled === true && values['camera.head.turns'] === true
+    this.tools = [
+      ...(this.canLook ? [makeLookTool(this)] : []),
+      // Read-only body tools exist without motion (D-10): 「还有多少钱」 must not need a
+      // motion switch. Motion tools are absent unless motion is on (D-4).
+      ...(robot ? [makeSenseTool(robot), makeBatteryTool(robot, values)] : []),
+      ...makeMotionTools(robot, values),
+    ]
 
     const built = models && model ? { models, model } : buildModels({ values })
     this.models = built.models
@@ -385,8 +411,15 @@ export class DuckBrain {
     // model describes the room from the conversation; told the eyes are broken, it confesses
     // to a broken camera it does not have. Both are wrong answers, and they need different
     // corrections.
-    const vh = visionDirective(this.visionState, { canLook: this.canLook })
+    const vh = visionDirective(this.visionState, { canLook: this.canLook, headTurns: this.headTurns })
     if (vh) hints.push({ role: 'system', content: vh })
+    // Body facts, from cache only: this hook runs on every turn and must not open a socket or
+    // fetch a frame. Fallen comes from the subscribe stream, the battery sentence from the last
+    // health read, the room from the last ToF summary -- and each is omitted when stale.
+    if (this.robot) {
+      const bh = bodyDirective(this.robot.bodyHint())
+      if (bh) hints.push({ role: 'system', content: bh })
+    }
     const sent = hints.length ? [...hints, ...kept] : kept
     // Logged here because this is the last point where the messages are still text, and it
     // is a method: the payload mutator runs inside streamFn, which no test calls (the fake
@@ -421,13 +454,25 @@ export class DuckBrain {
    * Body of duck_look. Kept on the brain (not inside the tool object) so the grab, the
    * cache window and the failure state are reachable from tests without an Agent.
    */
-  async _runLookTool(toolCallId) {
+  async _runLookTool(toolCallId, params = {}) {
     const t = Date.now()
     if (!this.camera) {
       this.visionState = 'failed'
       this.toolLookFailures++
       return { content: [{ type: 'text', text: '这只鸭子没有接摄像头，抓不到任何画面。' }], details: { reason: 'no_camera' }, isError: true }
     }
+    // Head first, when asked and when allowed. The head is a servo: it goes to the pose, the
+    // camera settles, the frame is taken, and the head returns to zero in the finally below --
+    // on success, on a failed grab, on a rejected frame, on an exception. A head left turned
+    // is a duck looking at the ceiling until someone notices.
+    const where = this.headTurns ? params?.where : undefined
+    let turned = null
+    if (where && where !== 'front') {
+      turned = await this.robot.headTurn(HEAD_POSE[where]).catch((e) => ({ ok: false, why: String(e?.message ?? e) }))
+      this.log?.info?.('brain.look.head', { where, ok: turned?.ok === true, why: turned?.why })
+      if (turned?.ok) await new Promise((r) => setTimeout(r, Number(this.values['motion.settleMs']) || 300))
+    }
+    try {
     // No frame cache anywhere on this path: if the model asks to look, the camera fires. A
     // frame kept from an earlier call pictures a moment that may already be over, and a 「看看」
     // answered with it is a claim the duck cannot tell apart from the truth.
@@ -465,8 +510,14 @@ export class DuckBrain {
       tool_call_id: String(toolCallId ?? '').slice(0, 24),
     })
     return {
-      content: [{ type: 'text', text: '看一眼完成了，画面附在下面这条用户消息里，只有一帧，头不能转。' }],
-      details: { ms: Date.now() - t, bytes, backend: got.backend ?? '' },
+      content: [{ type: 'text', text: `看一眼完成了，画面附在下面这条用户消息里，只有一帧${where && turned?.ok ? `，头${HEAD_POSE[where].text}看的时候拍的，现在已经回正` : ''}。` }],
+      details: { ms: Date.now() - t, bytes, backend: got.backend ?? '', where: turned?.ok ? where : null },
+    }
+    } finally {
+      if (turned?.ok) {
+        const back = await this.robot.headTurn({}).catch((e) => ({ ok: false, why: String(e?.message ?? e) }))
+        if (!back?.ok) this.log?.warn?.('brain.look.head_zero_failed', { why: back?.why })
+      }
     }
   }
 
@@ -591,7 +642,7 @@ export class DuckBrain {
       this.visionState = image ? 'seen' : (sceneish(userText) ? 'not_asked' : '')
       // Whether this turn's frame is a re-send of the previous one. The prompt has to know:
       // asked about a direction, a model holding the same static frame tends to conclude its
-      // eyes failed rather than that the head cannot turn.
+      // eyes failed rather than that it is being shown the centre view only.
       this.visionReused = false
       if (image) this.lastLookAt = Date.now()
       // An image the caller supplied still has to be size-checked, or a 2 MB frame from a
@@ -754,14 +805,17 @@ export class DuckBrain {
   async interrupt(text, extraAliases) {
     const stop = isStopWord(text, extraAliases ?? (this.values['steer.aliases'] ?? []).filter(Boolean))
     this._halted = true
+    // Body before voice: a stop word means stop everything, and the duck walking off a table
+    // is worse than half a sentence. halt() is a no-op unless motion is on AND connected.
+    const stopped = await halt(this, 'stop-word').catch((e) => ({ halted: false, why: String(e?.message ?? e) }))
     const dropped = await this.speaker.halt()
     try {
       await this.agent.abort?.()
     } catch (e) {
       this.log?.warn?.('brain.interrupt.abort', { err: String(e?.message ?? e) })
     }
-    this.log?.info?.('brain.interrupt', { stop_word: stop, dropped: dropped.dropped, turn: this.turnSeq })
-    return { stopWord: stop, dropped: dropped.dropped, halted: true }
+    this.log?.info?.('brain.interrupt', { stop_word: stop, dropped: dropped.dropped, body: stopped, turn: this.turnSeq })
+    return { stopWord: stop, dropped: dropped.dropped, body: stopped, halted: true }
   }
 
   async abort() {
