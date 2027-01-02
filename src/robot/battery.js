@@ -60,7 +60,7 @@ export function voltsWords(volts) {
 /**
  * Band with hysteresis (R18): a reading only crosses a threshold when it is more than
  * `hysteresisV` past it, so a voltage hovering at 7.20 V does not flip the duck's answer
- * between "还够走" and "得回去充电了" on consecutive questions.
+ * between "还够走" and "得加钱了" on consecutive questions.
  * @param {number} volts
  * @param {string|undefined} prev previous band (undefined = no history)
  * @param {{full: number, enough: number, halt: number}} bands
@@ -110,7 +110,9 @@ const BAND_LINES = {
   full: '还剩{m}，还够走。',
   enough: '还剩{m}，还够走。',
   conserve: '只剩{m}，今天少动。',
-  halt: '只剩{m}，得回去充电了。',
+  // The duck's battery IS money (D-11), so the lowest band is said the way a wallet would
+  // say it: not "go charge" but "得加钱了". User's wording, 2027-01-06.
+  halt: '只剩{m}，得加钱了。',
 }
 
 /**

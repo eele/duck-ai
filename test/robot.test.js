@@ -98,7 +98,7 @@ test('batteryLine: number + consequence, one line; stale → no number; moneySpe
   const b = (volts, band) => withFreshness({ ok: true, volts, band, age_s: 0, at: Date.now() })
   assert.equal(batteryLine(b(7.72, 'enough')), '还剩七块七毛二，还够走。')
   assert.equal(batteryLine(b(7.4, 'conserve')), '只剩七块四，今天少动。')
-  assert.equal(batteryLine(b(7.2, 'halt')), '只剩七块二，得回去充电了。')
+  assert.equal(batteryLine(b(7.2, 'halt')), '只剩七块二，得加钱了。')
   const stale = withFreshness({ ok: true, volts: 7.72, band: 'enough', at: Date.now() - 60_000 }, { maxAgeS: 30 })
   assert.equal(stale.stale, true)
   assert.equal(batteryLine(stale), '这会儿说不准，我没读到电量。')
