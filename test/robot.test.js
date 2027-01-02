@@ -17,6 +17,7 @@ import { limits, batteryGate, stepGate, planStep, reachedTarget, tofBlocks, clam
 import { Body } from '../src/robot/body.js'
 import { Robot } from '../src/robot/robot.js'
 import { halt } from '../src/robot/halt.js'
+import { bodyDirective } from '../src/agent/persona.js'
 
 const quiet = { quiet: true }
 
@@ -418,6 +419,15 @@ test('Robot: read-only paths work with motion disabled; motion stays absent (D-4
     assert.equal(batteryLine(sense.battery), '还剩七块七毛二，还够走。')
     assert.equal(sense.fallen, false); assert.ok(sense.state_age_ms < 1000); assert.equal(sense.tof.ok, false, 'fake board.exec returns no frame')
     assert.equal(robot.motion, null)
+    // bodyHint() feeds the per-turn system note. It ran on a stand-in in every agent test and
+    // so reached the board with a missing import once: exercise the real one here.
+    const hint = robot.bodyHint()
+    assert.deepEqual([hint.hasBody, hint.canMove, hint.fallen, hint.headTurns], [true, false, false, false])
+    assert.equal(hint.battery, '还剩七块七毛二，还够走。', 'the money line, from the cached health read')
+    assert.equal(hint.roomMm, null, 'no ToF summary cached when the fetch failed')
+    const note = bodyDirective(hint)
+    assert.match(note, /Battery as of the last read: 「还剩七块七毛二，还够走。」/)
+    assert.match(note, /walking is switched off/)
     await robot.headTurn({ yaw: 0.6 })
     assert.equal(fk.world.heads, 0, 'head is a servo: stays put when motion is off')
     assert.deepEqual(await halt({ robot }), { halted: false, why: 'motion-disabled' })

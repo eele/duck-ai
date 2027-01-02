@@ -13,7 +13,7 @@ import path from 'node:path'
 import { Robotd } from './rpc.js'
 import { StateBuffer } from './state.js'
 import { Body } from './body.js'
-import { batteryFromHealth, withFreshness } from './battery.js'
+import { batteryFromHealth, withFreshness, batteryLine } from './battery.js'
 import { bandsFrom } from './gate.js'
 import { readTof } from './tof.js'
 

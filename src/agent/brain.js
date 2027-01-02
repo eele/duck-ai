@@ -308,6 +308,8 @@ export class DuckBrain {
     this.lengthCapped = 0
     /** Why the last turn stopped: 'stop' | 'length' | 'aborted' | 'error' | ''. */
     this.stopReason = ''
+    /** The endpoint's reason when stopReason is 'error'. */
+    this.lastError = ''
     /** F5: the language of the question being answered, set per turn in say(). */
     this.answerLang = 'zh'
     /** Answers that came back in the wrong language. A count, not a fix. */
@@ -545,6 +547,13 @@ export class DuckBrain {
       // duck answers in fragments".
       const sr = event.message?.stopReason
       if (sr) this.stopReason = sr
+      if (sr === 'error') {
+        // The endpoint says why it stopped; keep the why. `stop=error` with nothing else is
+        // a dead end for whoever reads the log ten minutes later (measured: a tool that threw
+        // produced exactly that, and the throw was invisible).
+        this.lastError = String(event.message?.errorMessage ?? '')
+        this.log?.warn?.('brain.turn.error', { turn: this.turnSeq, error: this.lastError, chars: this.rawOut.length })
+      }
       if (sr === 'length') {
         this.lengthCapped++
         this.log?.warn?.('brain.turn.length_capped', {
@@ -579,6 +588,7 @@ export class DuckBrain {
     this.rawOut = ''
     this.rawThink = ''
     this.stopReason = ''
+    this.lastError = ''
     this.turnSeq++
     this.turns++
     // A frame pulled by last turn's duck_look belongs to last turn's question.
