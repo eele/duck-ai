@@ -350,6 +350,11 @@ export class DuckBrain {
       ...(robot ? [makeSenseTool(robot), makeBatteryTool(robot, values)] : []),
       ...makeMotionTools(robot, values),
     ]
+    /** Tools whose call must not be preceded by spoken text; see _onEvent. */
+    this._quietTools = new Set(this.tools.filter((t) => t.quietBefore === true).map((t) => t.name))
+    /** True from a quietBefore tool call until the next message's text: sentences are dropped. */
+    this._mutePreamble = false
+    this.preamblesDropped = 0
 
     const built = models && model ? { models, model } : buildModels({ values })
     this.models = built.models
@@ -531,6 +536,39 @@ export class DuckBrain {
       // reason to print the answer is to see what it wrote.
       if (inner?.type === 'text_delta') this.rawOut += inner.delta ?? ''
       if (inner?.type === 'thinking_delta') this.rawThink += inner.delta ?? ''
+      // A quietBefore tool (duck_battery, duck_sense) is being called: whatever the model said
+      // before the call is a preamble the user does not want to hear (「我瞅一眼电量」 doubles
+      // the wait and says nothing). The prompt asks for silence first; this is the guarantee.
+      // Sentences still queued are dropped, the half-sentence in the stream buffer is discarded
+      // so it cannot merge into the answer, and text is muted until the NEXT message -- the one
+      // that carries the tool result -- starts. The sentence already playing is left to finish:
+      // cutting it mid-word sounds worse than a short preamble, and it is logged so the
+      // residual is measurable.
+      if (inner?.type === 'toolcall_start') {
+        const tc = event.message?.content?.[inner.contentIndex]
+        const name = tc?.type === 'toolCall' ? tc.name : null
+        if (name && this._quietTools?.has(name) && !this._mutePreamble) {
+          const droppedQ = this.speaker.dropQueued?.('preamble') ?? 0
+          const droppedBuf = this.stream?.discard?.() ?? 0
+          this._mutePreamble = true
+          const inFlight = Boolean(this.speaker.playing)
+          if (droppedQ || droppedBuf || inFlight) {
+            this.preamblesDropped = (this.preamblesDropped ?? 0) + 1
+            this.log?.warn?.('brain.preamble_dropped', {
+              turn: this.turnSeq, tool: name, queued: droppedQ, buffered: droppedBuf,
+              playing: inFlight, text: this.rawOut.slice(0, 60),
+            })
+          } else {
+            // The prompt did its job: nothing was said before the call. Keep the trace at debug.
+            this.log?.debug?.('brain.preamble_clean', { turn: this.turnSeq, tool: name })
+          }
+        }
+      }
+      if (inner?.type === 'text_delta' && this._mutePreamble) {
+        const sameMessage = event.message?.content?.some((c) => c?.type === 'toolCall')
+        if (sameMessage) return // still the preamble message
+        this._mutePreamble = false // the answer message begins: speak again
+      }
       if (inner?.type === 'text_delta' && this.stream) {
         this.stream.push(inner.delta ?? '')
         if (inner.delta?.length && this.turnTiming && this.turnTiming.firstDeltaMs < 0) {
@@ -637,6 +675,7 @@ export class DuckBrain {
     const startedAt = Date.now()
     const maxSentences = Math.max(0, Number(this.values['speak.maxSentences'] ?? 0))
     this._capped = false
+    this._mutePreamble = false
     // A halt belongs to the turn that was interrupted; the next turn starts clean, and
     // the speaker has to be told the same thing or it keeps refusing the new sentences.
     this._halted = false

@@ -44,11 +44,15 @@ export function makeSenseTool(robot) {
   return {
     name: 'duck_sense',
     label: '感觉一下',
+    // quietBefore: the brain drops any text streamed before this call (brain.js). The tool
+    // takes well under a second; a spoken 「我感觉一下」 doubles the wait and says nothing.
+    quietBefore: true,
     description:
       "Feel the duck's body and what is right in front of it, without moving and without taking a "
       + 'picture: the distance ahead (ToF), whether it has fallen, its battery, where it is. '
-      + 'Use for 「前面有没有东西」「你摔了没」「你还剩多少电」 (duck_battery is better for that one) '
-      + 'and before any step, to know what is ahead. Never moves anything.',
+      + 'Use for 「前面有没有东西」「你摔了没」 and before any step, to know what is ahead. '
+      + 'Call it FIRST and say nothing before it -- no 「我感觉一下」, no 「我看看」: the answer comes right after and the user should hear only that. '
+      + 'Never moves anything.',
     parameters: EMPTY,
     prepareArguments: () => ({}),
     execute: async () => {
@@ -62,11 +66,14 @@ export function makeBatteryTool(robot, values) {
   return {
     name: 'duck_battery',
     label: '看电量',
+    // quietBefore: the brain drops any text streamed before this call (brain.js).
+    quietBefore: true,
     description:
       "Read the duck's battery right now. When the user asks about 电, 电量, 钱, 还剩多少, 钱够不够, "
-      + 'call this and then say the sentence in `说` exactly as given -- it already has the number '
-      + 'and the consequence. Do not add volts, percent, minutes or explanations; do not make up '
-      + 'a number. If `说` says 读不到, repeat that and nothing else.',
+      + 'call this FIRST -- say nothing before the call, no 「我瞅一眼电量」, no 「我看看」, not even a short '
+      + 'phrase: the call takes a moment and the user should hear only the answer. Then say the sentence '
+      + 'in `说` exactly as given -- it already has the number and the consequence. Do not add volts, '
+      + 'percent, minutes or explanations; do not make up a number. If `说` says 读不到, repeat that and nothing else.',
     parameters: EMPTY,
     prepareArguments: () => ({}),
     execute: async () => {

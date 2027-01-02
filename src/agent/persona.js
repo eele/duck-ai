@@ -337,6 +337,10 @@ export function bodyDirective(h) {
     ? 'You have a body and may take single steps with the motion tools. One call is one step -- at most 30 cm, or about 0.9 rad for a turn -- and every step stops by itself. Call duck_sense before the first step of a turn if anything might be in the way. Never take a step the user did not ask for, and never chain steps on your own. 「停」 from the user stops you.'
     : 'You have a body, but walking is switched off right now: do not promise to move. You can still feel what is ahead (duck_sense) and read the battery (duck_battery). If asked to walk, say you would rather stay put for now.')
   if (h.battery) parts.push(`Battery as of the last read: 「${h.battery}」. Say the battery exactly that way -- as money, with the consequence -- never volts, never a percentage, never minutes.`)
+  // Measured (2027-01-06): asked 「你还剩多少钱」, the model said 「电量这事我查一下。」 /
+  // 「我瞅一眼电量。」 before the call -- the duck spoke the announcement, waited, then the
+  // answer. The user wants the answer only. The prompt asks; brain.js drops what slips through.
+  parts.push('For a battery or sense question, call duck_battery or duck_sense FIRST and say nothing before the call: no announcement, no 「我瞅一眼」 -- the user should hear only the answer.')
   if (h.roomMm != null) {
     parts.push(h.roomMm < 300
       ? 'Something is very close in front of you (under 30 cm): do not walk forward; back off or turn instead.'

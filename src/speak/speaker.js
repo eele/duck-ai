@@ -43,6 +43,22 @@ export class Speaker {
     return this.queue.length
   }
 
+  /**
+   * Drop the sentences that are queued but not yet playing; leave the one in flight alone.
+   * For a preamble the model wrote before a tool call (brain.js quietBefore): cutting the
+   * sentence in mid-word is worse than letting a short 「我瞅一眼电量」 finish, so this is a
+   * best-effort drop and the caller logs what got away.
+   * @param {string} [reason]
+   * @returns {number} sentences dropped
+   */
+  dropQueued(reason = 'dropped') {
+    const dropped = this.queue.length
+    this.queue = []
+    this.dropped += dropped
+    if (dropped) this.log?.info?.('speaker.drop_queued', { reason, dropped, playing: Boolean(this.playing) })
+    return dropped
+  }
+
   /** @returns {boolean} accepted (false when the queue is full or nothing to say) */
   enqueue(sentence) {
     const text = String(sentence ?? '').trim()

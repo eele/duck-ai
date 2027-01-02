@@ -186,6 +186,15 @@ export class SentenceStream {
     return out
   }
 
+  /** Drop whatever is buffered without emitting it. Used when the text so far turns out to
+   * be a preamble the model wrote before a tool call (brain.js: quietBefore tools): the
+   * half-sentence in the buffer must not merge into the answer that comes after. */
+  discard() {
+    const n = this.buf.length
+    this.buf = ''
+    return n
+  }
+
   /** Flush the remainder (the reply ended without a trailing boundary). */
   end() {
     if (this.closed) return []

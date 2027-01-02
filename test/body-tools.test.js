@@ -173,3 +173,134 @@ test('senseText with no ToF and a fallen duck still reads as a sentence', () => 
   assert.match(s, /电量：没读到/)
   assert.match(s, /前方 ToF：没读到/)
 })
+
+// ---------------------------------------------------------------- preamble before a tool call
+
+/** A speaker that models the real queue: q[0] is playing, the rest wait; dropQueued() keeps
+ *  q[0]; advance() is the player finishing a sentence. */
+function recordingSpeaker() {
+  const sp = speaker()
+  sp.q = []
+  sp.done = []
+  sp.enqueue = (s) => { sp.q.push(s) }
+  sp.dropQueued = (reason) => { const n = Math.max(0, sp.q.length - 1); sp.q = sp.q.slice(0, 1); sp.dropped = (sp.dropped ?? 0) + n; return n }
+  sp.advance = () => { if (sp.q.length) sp.done.push(sp.q.shift()) }
+  sp.halt = async () => { sp.q = []; return [] }
+  Object.defineProperty(sp, 'playing', { get: () => sp.q[0] ?? null })
+  return sp
+}
+const drain = (sp) => { while (sp.q.length) sp.advance() }
+const td = (delta, content) => ({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta }, message: { role: 'assistant', content } })
+const tcs = (name, content, contentIndex = 1) => ({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex }, message: { role: 'assistant', content } })
+const mend = (content) => ({ type: 'message_end', message: { role: 'assistant', content, stopReason: 'toolUse' } })
+/** Drive brain.say() with a scripted event stream, the way agent.test.js does. */
+async function drive(brain, script, text = '你还剩多少钱') {
+  brain.agent.prompt = async () => { for (const ev of script) brain._onEvent(ev) }
+  return brain.say(text)
+}
+
+test('quietBefore is a property of the read-only tools only', () => {
+  const { robot } = fakeRobot({ motion: true })
+  const b = brain({}, robot)
+  const q = Object.fromEntries(b.tools.map((t) => [t.name, t.quietBefore === true]))
+  assert.deepEqual(q, { duck_look: false, duck_sense: true, duck_battery: true, duck_approach: false, duck_back_off: false, duck_turn: false, duck_sidestep: false })
+  assert.match(b.tools.find((t) => t.name === 'duck_battery').description, /say nothing before the call/)
+})
+
+test('text streamed before duck_battery is not spoken; the sentence in flight is left to finish and logged', async () => {
+  const { robot } = fakeRobot()
+  const b = brain({}, robot)
+  const sp = recordingSpeaker()
+  b.speaker = sp
+  const warns = []
+  b.log = { ...LOG, warn: (ev, d) => warns.push([ev, d]), info: rec(), debug: rec(), error: rec(), req: rec(), res: rec(), log: rec() }
+  const pre = [{ type: 'text', text: '我瞅一眼电量。再等等' }]
+  await drive(b, [
+    td('我瞅一眼电量。', [{ type: 'text', text: '我瞅一眼电量。' }]),   // complete sentence: starts playing
+    td('再等等', pre),                                                     // buffered half-sentence
+    tcs('duck_battery', [...pre, { type: 'toolCall', id: 'c1', name: 'duck_battery', arguments: {} }]),
+    td('，马上。', [...pre, { type: 'toolCall', id: 'c1', name: 'duck_battery', arguments: {} }]), // same message after the call: muted
+    mend([...pre, { type: 'toolCall', id: 'c1', name: 'duck_battery', arguments: {} }]),
+    td('还剩七块七毛二，还够走。', [{ type: 'text', text: '还剩七块七毛二，还够走。' }]),          // the answer message: spoken
+    { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '还剩七块七毛二，还够走。' }], stopReason: 'stop' } },
+  ])
+  assert.deepEqual(sp.q, ['我瞅一眼电量。', '还剩七块七毛二，还够走。'], 'in flight: the preamble sentence; queued: the answer and nothing else')
+  assert.ok(!sp.q.some((s) => /再等等|马上/.test(s)), 'the buffered half-sentence did not merge into the answer')
+  drain(sp)
+  assert.deepEqual(sp.done, ['我瞅一眼电量。', '还剩七块七毛二，还够走。'])
+  assert.equal(b.preamblesDropped, 1)
+  const w = warns.find(([ev]) => ev === 'brain.preamble_dropped')
+  assert.ok(w, 'the drop is logged')
+  assert.deepEqual([w[1].tool, w[1].playing, w[1].buffered > 0], ['duck_battery', true, true])
+  assert.equal(b._mutePreamble, false, 'unmuted once the answer message began')
+})
+
+test('a second preamble sentence that is only queued is dropped outright', async () => {
+  const { robot } = fakeRobot()
+  const b = brain({}, robot)
+  const sp = recordingSpeaker()
+  b.speaker = sp
+  b.log = { ...LOG, warn: rec() }
+  const pre = [{ type: 'text', text: '我瞅一眼电量。马上就好。' }]
+  await drive(b, [
+    td('我瞅一眼电量。马上就好。', pre),
+    tcs('duck_sense', [...pre, { type: 'toolCall', id: 'c2', name: 'duck_sense', arguments: {} }]),
+    mend([...pre, { type: 'toolCall', id: 'c2', name: 'duck_sense', arguments: {} }]),
+    td('前面空着。', [{ type: 'text', text: '前面空着。' }]),
+    { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '前面空着。' }], stopReason: 'stop' } },
+  ])
+  assert.deepEqual(sp.q, ['我瞅一眼电量。', '前面空着。'], 'first sentence was already playing; the queued second one is gone')
+  drain(sp)
+  assert.deepEqual(sp.done, ['我瞅一眼电量。', '前面空着。'])
+  assert.equal(b.preamblesDropped, 1)
+})
+
+test('duck_look keeps its 「我看一下」: only quietBefore tools mute', async () => {
+  const { robot } = fakeRobot()
+  const b = brain({}, robot)
+  const sp = recordingSpeaker()
+  b.speaker = sp
+  b.log = { ...LOG, warn: rec() }
+  const pre = [{ type: 'text', text: '我看一下啊。' }, { type: 'toolCall', id: 'c3', name: 'duck_look', arguments: {} }]
+  await drive(b, [
+    td('我看一下啊。', [{ type: 'text', text: '我看一下啊。' }]),
+    tcs('duck_look', pre),
+    mend(pre),
+    td('桌上有三个杯子。', [{ type: 'text', text: '桌上有三个杯子。' }]),
+    { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '桌上有三个杯子。' }], stopReason: 'stop' } },
+  ])
+  assert.deepEqual(sp.q, ['我看一下啊。', '桌上有三个杯子。'])
+  drain(sp)
+  assert.deepEqual(sp.done, ['我看一下啊。', '桌上有三个杯子。'])
+  assert.equal(b.preamblesDropped, 0)
+  assert.equal(b._mutePreamble, false)
+})
+
+test('a new turn starts unmuted even if the last one ended mid-preamble', async () => {
+  const { robot } = fakeRobot()
+  const b = brain({}, robot)
+  const sp = recordingSpeaker()
+  b.speaker = sp
+  b.log = { ...LOG, warn: rec() }
+  const pre = [{ type: 'text', text: '等等。' }, { type: 'toolCall', id: 'c4', name: 'duck_battery', arguments: {} }]
+  await drive(b, [td('等等。', [{ type: 'text', text: '等等。' }]), tcs('duck_battery', pre), mend(pre)])
+  assert.equal(b._mutePreamble, true, 'turn ended while muted')
+  await drive(b, [td('你好呀。', [{ type: 'text', text: '你好呀。' }]), { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '你好呀。' }], stopReason: 'stop' } }], '你好')
+  drain(sp)
+  assert.equal(sp.done.at(-1), '你好呀。', 'the next turn speaks normally')
+})
+
+test('nothing said before the call: the backstay stays quiet and counts nothing', async () => {
+  const { robot } = fakeRobot()
+  const b = brain({}, robot)
+  const sp = recordingSpeaker()
+  b.speaker = sp
+  const warns = []
+  b.log = { ...LOG, warn: (ev, d) => warns.push([ev, d]), debug: rec() }
+  const tc = [{ type: 'toolCall', id: 'c5', name: 'duck_battery', arguments: {} }]
+  await drive(b, [tcs('duck_battery', tc, 0), mend(tc), td('只剩七块二，得加钱了。', [{ type: 'text', text: '只剩七块二，得加钱了。' }]), { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '只剩七块二，得加钱了。' }], stopReason: 'stop' } }])
+  drain(sp)
+  assert.deepEqual(sp.done, ['只剩七块二，得加钱了。'])
+  assert.equal(b.preamblesDropped, 0)
+  assert.ok(!warns.some(([ev]) => ev === 'brain.preamble_dropped'), 'no warn when there was nothing to drop')
+})
