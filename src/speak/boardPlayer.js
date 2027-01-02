@@ -83,6 +83,15 @@ export function makeBoardPlayer({ values, log, board, synth: synthOverride, daem
   }
   const vol = Number(values['audio.volume'])
   const playTimeout = Math.round(Number(values['transport.playTimeout'] ?? 60) * 1000)
+  // Which pitch shifter this player asked the worker to use, and whether that came from
+  // config or from dsp.js's default. Kept next to the failure log below because the two
+  // answers can disagree, and the disagreement is the diagnosis: dsp.js now names the binary
+  // that actually failed to spawn, and "the name that failed" is either `rubberband` (=> the
+  // package is not installed) or a path (=> `tts.rubberband` points at nothing). Measured
+  // 2027-01-02: with neither side printing a name, the ENOENT sentence cost a detour through
+  // dspRequestFor to work out which program had been asked for.
+  const rbConfigured = !!String(values['tts.rubberband'] || '')
+  const rbBinary = rbConfigured ? String(values['tts.rubberband']) : 'rubberband'
 
   /**
    * One sentence of audio, from the worker. A refusal is returned as a failure: the
@@ -93,7 +102,12 @@ export function makeBoardPlayer({ values, log, board, synth: synthOverride, daem
     if (synth) return { ...(await synth(text)), via: 'injected' }
     const d = await daemon.synth(text)
     if (d.ok) return { ok: true, wav: d.wav, ms: d.ms, seconds: d.seconds, via: 'daemon', reason: '' }
-    log?.warn?.('tts.synth_failed', { reason: d.reason, status: daemon.status?.() })
+    log?.warn?.('tts.synth_failed', {
+      reason: d.reason,
+      binary: rbBinary,
+      binary_from: rbConfigured ? 'config:tts.rubberband' : 'default',
+      status: daemon.status?.(),
+    })
     return { ok: false, wav: '', ms: d.ms, via: 'daemon', reason: d.reason || 'worker refused the request' }
   }
 
@@ -172,7 +186,7 @@ export function makeBoardPlayer({ values, log, board, synth: synthOverride, daem
       await daemon?.close?.()
     },
 
-    /** What the resident worker did: requests served, fallbacks taken, noise lines. */
+    /** What the resident worker did: requests served, sentences that produced no audio, noise lines. */
     daemonStatus() {
       return daemon ? (daemon.status?.() ?? { alive: false }) : null
     },

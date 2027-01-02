@@ -203,8 +203,9 @@ async function main(argv) {
       speaker.enqueue(text)
       await speaker.idle()
       const stats = speaker.stats()
-      // The resident worker's tally belongs in the same line: "it answered" and "it
-      // answered through the shell path five times" should not look the same.
+      // The resident worker's tally belongs in the same line: "it answered" and "it produced
+      // no audio for five sentences" should not look the same. This is where the `failed`
+      // count is visible to an operator (there is no shell path any more -- see ttsDaemon.js).
       log.info('cli.say.done', { ...stats, tts: speaker.daemonStatus?.() })
       await speaker.close?.()
       return stats.played > 0 ? 0 : 5

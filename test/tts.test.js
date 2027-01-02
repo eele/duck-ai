@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process'
 
 import { parseDaemonLine, TtsDaemon } from '../src/speak/ttsDaemon.js'
 import { synth } from '../src/speak/ttsClient.js'
-import { dspOptions, donald, DSP_DEFAULTS } from '../src/speak/dsp.js'
+import { dspOptions, donald, rubberband, DSP_DEFAULTS } from '../src/speak/dsp.js'
 import { applyGain } from '../src/speak/gain.js'
 import { encodeWav, floatToInt16, readWav, writeWav, peakOf } from '../src/audio/wav.js'
 import { makeBoardPlayer } from '../src/speak/boardPlayer.js'
@@ -86,6 +86,31 @@ test('synth: answers by id, and reports the file it produced', async () => {
   assert.equal(r.wav, out)
   assert.equal(r.md5, 'abc')
   assert.equal(d.status().ok, 1)
+  await d.close()
+})
+
+test('the tally counts a dead sentence as failed, and no longer as a fallback', async () => {
+  // `fallback` was the honest name while run_donald.sh existed as a second route to the voice.
+  // It doesn't (decision D12), so `fallback:5` on the console read as "five sentences took the
+  // slow route" while meaning "five sentences produced no audio at all" -- and it sent the
+  // reader looking for a code path that has been deleted. The key is renamed, and this
+  // negative assertion is what stops the pretty word from creeping back.
+  const spawnFn = fakeSpawn({
+    respond: (r) => (r.cmd === 'ping'
+      ? [{ id: r.id, ok: true }]
+      : [{ id: r.id, ok: false, err: 'rubberband 失败(binary=rubberband; error=ENOENT): spawnSync rubberband ENOENT' }]),
+  })
+  const d = new TtsDaemon({ worker: 'x.mjs', spawnFn, warm: false })
+  await d.start()
+  const r = await d.synth('你好，鸭子')
+  assert.equal(r.ok, false)
+  assert.match(r.reason, /ENOENT/, "the worker's own words, handed on")
+  const st = d.status()
+  assert.equal(st.requests, 1)
+  assert.equal(st.ok, 0)
+  assert.equal(st.failed, 1, 'a sentence with no audio behind it is counted as a failure')
+  assert.ok(!('fallback' in st), 'the old key described a route that no longer exists')
+  assert.equal(st.seconds, 0, 'and it contributes no audio seconds')
   await d.close()
 })
 
@@ -247,6 +272,38 @@ test('a refused synthesis is a failed sentence, never a silently skipped one', a
   assert.match(r.reason, /TTS 服务不可达/, "the worker's own words, not a paraphrase")
   assert.equal(board.puts.length, 0, 'nothing may be pushed for audio that was never made')
   assert.ok(seen.some(([e]) => e === 'tts.synth_failed'), 'the refusal is logged, not just returned')
+})
+
+test('a synth refusal names the pitch shifter on both sides of the answer', async () => {
+  // One ENOENT, two different fixes: rubberband-cli is not installed (the program asked for is
+  // the bare `rubberband`), or `tts.rubberband` points at a path that does not exist. The log
+  // line must carry enough to separate them without opening the code: the worker's own words
+  // now contain the program that failed to spawn (see dsp.js), and the player adds what config
+  // asked for -- including the case where config asked for nothing.
+  const seen = []
+  const log = { warn: (e, x) => seen.push([e, x]), debug() {}, info() {}, error() {} }
+  const refused = {
+    synth: async () => ({
+      ok: false, wav: '', ms: 1,
+      reason: 'rubberband 失败(binary=/opt/rb/rubberband; error=ENOENT): spawnSync /opt/rb/rubberband ENOENT',
+    }),
+    status: () => ({ alive: true }),
+  }
+
+  await makeBoardPlayer({ values, log, board: fakeBoard(), daemon: refused }).play('测试一下')
+  const [, unset] = seen.find(([e]) => e === 'tts.synth_failed')
+  assert.equal(unset.binary, 'rubberband')
+  assert.equal(unset.binary_from, 'default', 'an empty tts.rubberband has to read as "the default", not as blank')
+
+  seen.length = 0
+  await makeBoardPlayer({
+    values: { ...values, 'tts.rubberband': '/opt/rb/rubberband' },
+    log, board: fakeBoard(), daemon: refused,
+  }).play('测试一下')
+  const [, set] = seen.find(([e]) => e === 'tts.synth_failed')
+  assert.equal(set.binary, '/opt/rb/rubberband')
+  assert.equal(set.binary_from, 'config:tts.rubberband')
+  assert.match(set.reason, /binary=\/opt\/rb\/rubberband/, "the name the worker actually spawned survives into the log")
 })
 
 test('with a healthy worker the sentence is synthesised once and pushed once', async () => {
@@ -439,6 +496,18 @@ test('the DSP knobs reject names they do not have', () => {
   assert.equal(dspOptions({ noRubberband: true }).no_rubberband, true)
   assert.throws(() => dspOptions({ boost_f: 1, boostF: 2 }), /重复指定/)
   assert.equal(dspOptions({}).rasp, DSP_DEFAULTS.rasp)
+})
+
+test('rubberband() names the program it actually tried to run', () => {
+  // The whole diagnostic value of this message is the name. "程序没找到" and "你配的路径不存在"
+  // arrive as the same error code, and the worker ships the text to a log line verbatim.
+  const sr = 22050
+  const tone = Float64Array.from({ length: sr }, (v, i) => 0.4 * Math.sin(2 * Math.PI * 180 * i / sr))
+  assert.throws(
+    () => rubberband(tone, sr, 7, 1, { binary: '/nonexistent/duck-rb-probe' }),
+    (e) => /binary=\/nonexistent\/duck-rb-probe/.test(e.message) && /ENOENT/.test(e.message),
+    'the failing binary has to be in the message, not reconstructible only from config',
+  )
 })
 
 test('the render path is bit-reproducible, which is what the A/B evidence rests on', () => {

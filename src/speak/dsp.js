@@ -205,7 +205,16 @@ export function rubberband(x, sr, semitones, timing, { binary = 'rubberband' } =
     writeNormalizedWav(inp, x, sr)
     const r = spawnSync(binary, ['-q', '-3', '-p', semitones.toFixed(2), '-T', (1 / timing).toFixed(4), inp, outp], { encoding: 'utf-8' })
     if (r.error || r.status !== 0) {
-      throw new DspError(`rubberband 失败(${r.error?.code ?? r.status}): ${(r.stderr || r.error?.message || '').slice(0, 200)}`)
+      // Which binary is in the message on purpose. The failure an operator actually hits is
+      // ENOENT, and ENOENT has two causes with different fixes: the package is not installed,
+      // or `tts.rubberband` points somewhere that does not exist. Both reach the caller as one
+      // Chinese sentence from a worker process, and the only thing that tells them apart is the
+      // name that failed to spawn -- so it is printed here, at the place that knows it, instead
+      // of being reconstructed from config one layer up (measured 2027-01-02: reading the
+      // reason "rubberband 失败(ENOENT)" forced a detour through dspRequestFor to find out
+      // which program had been asked for).
+      const how = r.error ? `error=${r.error.code ?? r.error.name}` : `exit=${r.status}`
+      throw new DspError(`rubberband 失败(binary=${binary}; ${how}): ${(r.stderr || r.error?.message || '').slice(0, 200)}`)
     }
     const y = readWav(outp)
     if (y.sampleRate !== sr) throw new DspError(`采样率变了 ${sr}->${y.sampleRate}`)

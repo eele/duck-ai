@@ -18,10 +18,11 @@
  *
  * Failure model, because a synthesis worker must never be able to silence the duck:
  * a request that gets no answer, an answer that says `ok: false`, or a worker that
- * won't come up at all all end in `ok: false` to the caller, which then falls back to
- * the shell path. After `maxStarts` failed starts the resident path switches itself
- * off with one log line, rather than paying a doomed spawn in front of every sentence
- * for the rest of the evening.
+ * won't come up at all all end in `ok: false` to the caller, which then reports the
+ * sentence as a failure -- there is nothing behind it to fall back to (decision D12),
+ * which is why the tally below is called `failed` and not `fallback`. After `maxStarts`
+ * failed starts the resident path switches itself off with one log line, rather than
+ * paying a doomed spawn in front of every sentence for the rest of the evening.
  */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -95,7 +96,14 @@ export class TtsDaemon {
     this._id = 0
     this._starts = 0
     this._failedStarts = 0
-    this.statsInfo = { requests: 0, ok: 0, fallback: 0, ms: 0, seconds: 0 }
+    // `failed`, not `fallback`. The field was called `fallback` when a refused sentence
+    // really did fall through to run_donald.sh; that path is deleted (boardPlayer.js header,
+    // decision D12), so the old name described a route that no longer exists and pulled the
+    // person reading the log straight at it -- `fallback:5` reads as "five sentences took the
+    // slow route" when it means "five sentences produced no audio at all". Renamed, not
+    // aliased: an alias keeps the lie on the wire. test/tts.test.js asserts the old key is
+    // gone, because a field that means "failed" must not get to look like a remedy.
+    this.statsInfo = { requests: 0, ok: 0, failed: 0, ms: 0, seconds: 0 }
   }
 
   alive() {
@@ -169,13 +177,13 @@ export class TtsDaemon {
     this.statsInfo.requests += 1
     this.statsInfo.ms += ms
     if (!r.ok) {
-      this.statsInfo.fallback += 1
+      this.statsInfo.failed += 1
       // The worker's own words, not my paraphrase: "refused the request" told me
       // nothing while the daemon had already written the reason into `err`.
       return { ok: false, wav: '', ms, seconds: 0, md5: '', reason: r.err || r.reason || 'worker refused the request' }
     }
     if (!r.out || !fs.existsSync(r.out)) {
-      this.statsInfo.fallback += 1
+      this.statsInfo.failed += 1
       return { ok: false, wav: '', ms, seconds: 0, md5: '', reason: 'worker reported ok but the file is missing' }
     }
     this.statsInfo.ok += 1
